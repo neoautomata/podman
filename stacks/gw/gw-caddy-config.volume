@@ -1,0 +1,5 @@
+[Unit]
+Description=Caddy config volume for gateway
+
+[Volume]
+VolumeName=gw-caddy-config

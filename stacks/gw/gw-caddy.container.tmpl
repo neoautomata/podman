@@ -1,0 +1,56 @@
+[Unit]
+Description=Caddy Reverse Proxy
+Wants=caddy-custom-build.service gw-ts.service gw-wg.service
+After=caddy-custom-build.service gw-ts.service gw-wg.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=gw-caddy
+Image=localhost/caddy-cloudflare:latest
+AutoUpdate=local
+Pod=gw.pod
+
+# Privilege boundaries (NET_BIND_SERVICE allows ports 80 and 443).
+NoNewPrivileges=true
+DropCapability=ALL
+AddCapability=NET_BIND_SERVICE
+
+# Storage
+Volume=gw-caddy-data.volume:/data:Z
+Volume=gw-caddy-config.volume:/config:Z
+Volume={{.Home}}/config/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+Volume={{.Home}}/config/services:/etc/caddy/services:ro,Z
+Volume={{.Home}}/config/portal-links:/etc/caddy/portal-links:ro,Z
+
+# Secrets
+Secret=gw_cloudflare_api_token,type=env,target=CLOUDFLARE_API_TOKEN
+Secret=gw_google_client_id,type=env,target=GOOGLE_CLIENT_ID
+Secret=gw_google_client_secret,type=env,target=GOOGLE_CLIENT_SECRET
+Secret=gw_jwt_shared_key,type=env,target=JWT_SHARED_KEY
+
+# Environment (populated from /etc/podctl/vars.toml outside the repo)
+Environment="ADMIN_EMAIL={{.HostVars.admin_email}}"
+Environment="BASE_DOMAIN={{.HostVars.base_domain}}"
+Environment="SITE_DOMAIN={{.HostVars.site_domain}}"
+Environment="TAILNET_DOMAIN={{.HostVars.tailnet_domain}}"
+Environment="PARENT_EMAILS_REGEX={{.HostVars.parent_emails_regex}}"
+Environment="KID_EMAILS_REGEX={{.HostVars.kid_emails_regex}}"
+Environment="TRUSTED_PROXIES={{.HostVars.trusted_proxies}}"
+Environment="LOCAL_IP_CIDRS={{.HostVars.local_ip_cidrs}}"
+Environment="REMOTE_IP_CIDRS={{.HostVars.remote_ip_cidrs}}"
+
+# Health
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:2019/config/ || exit 1
+HealthInterval=1m
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target default.target

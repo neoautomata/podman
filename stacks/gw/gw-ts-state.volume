@@ -1,0 +1,5 @@
+[Unit]
+Description=Tailscale state volume for gateway
+
+[Volume]
+VolumeName=gw-ts-state

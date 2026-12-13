@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for VaultWarden
+
+[Pod]
+PodName=vw
+
+[Install]
+WantedBy=multi-user.target default.target

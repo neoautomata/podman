@@ -1,0 +1,32 @@
+[Unit]
+Description=WireGuard client for gateway
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=gw-wg
+Image=ghcr.io/linuxserver/wireguard:latest
+Pull=missing
+Pod=gw.pod
+
+# Kernel WireGuard capability and routing sysctl.
+AddCapability=NET_ADMIN
+Sysctl=net.ipv4.conf.all.src_valid_mark=1
+
+# Storage (place host-local wg0.conf with mode 0600 outside the repo).
+Volume={{.Home}}/config/wg0.conf:/config/wg0.conf:Z
+
+# Health
+HealthCmd=wg show wg0 peers || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target default.target

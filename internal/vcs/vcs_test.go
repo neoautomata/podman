@@ -1,0 +1,296 @@
+package vcs
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/podctl/podctl/internal/execx"
+)
+
+type mockVCSRunner struct {
+	calls        []string
+	dirty        bool
+	revStep      int
+	diffOut      string
+	jjBefore     string
+	jjParent     string
+	jjAfter      string
+	jjLogStep    int
+	fakeBinBytes []byte
+}
+
+func (m *mockVCSRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+func (m *mockVCSRunner) Run(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	cmd := name + " " + strings.Join(args, " ")
+	m.calls = append(m.calls, cmd)
+
+	if name == "git" {
+		switch args[0] {
+		case "status":
+			if m.dirty {
+				return execx.Result{Stdout: " M stacks/vw/stack.toml\n"}, nil
+			}
+			return execx.Result{}, nil
+		case "rev-parse":
+			m.revStep++
+			if m.revStep == 1 {
+				return execx.Result{Stdout: "aaa111\n"}, nil
+			}
+			return execx.Result{Stdout: "bbb222\n"}, nil
+		case "diff":
+			return execx.Result{Stdout: m.diffOut}, nil
+		}
+	}
+	if name == "jj" {
+		switch args[0] {
+		case "diff":
+			if len(args) == 2 && args[1] == "--summary" {
+				if m.dirty {
+					return execx.Result{Stdout: "M stacks/vw/stack.toml\n"}, nil
+				}
+				return execx.Result{}, nil
+			}
+			return execx.Result{Stdout: m.diffOut}, nil
+		case "log":
+			if len(args) >= 3 && args[1] == "-r" && args[2] == "@-" {
+				parent := m.jjParent
+				if parent == "" {
+					parent = "jj111"
+				}
+				return execx.Result{Stdout: parent + "\n"}, nil
+			}
+			m.jjLogStep++
+			if m.jjLogStep == 1 {
+				before := m.jjBefore
+				if before == "" {
+					before = "jj111"
+				}
+				return execx.Result{Stdout: before + "\n"}, nil
+			}
+			after := m.jjAfter
+			if after == "" {
+				after = "jj222"
+			}
+			return execx.Result{Stdout: after + "\n"}, nil
+		}
+	}
+	if name == "go" && len(args) >= 3 && args[0] == "build" && args[1] == "-o" {
+		outPath := args[2]
+		data := m.fakeBinBytes
+		if len(data) == 0 {
+			data = []byte("#!/bin/sh\necho fake-podctl\n")
+		}
+		if err := os.WriteFile(outPath, data, 0o755); err != nil {
+			return execx.Result{}, err
+		}
+	}
+	return execx.Result{}, nil
+}
+
+func (m *mockVCSRunner) RunAsUser(ctx context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	return m.Run(ctx, opts, name, args...)
+}
+
+func TestDetectAndSyncGitAndJJ(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if Detect(gitDir) != KindGit {
+		t.Fatalf("expected KindGit, got %s", Detect(gitDir))
+	}
+
+	rDirty := &mockVCSRunner{dirty: true}
+	if _, err := Sync(context.Background(), rDirty, gitDir, "main", false); err == nil {
+		t.Fatal("expected dirty git working tree error")
+	}
+
+	rGit := &mockVCSRunner{diffOut: "internal/cli/cli.go\nstacks/vw/stack.toml\n"}
+	res, err := Sync(context.Background(), rGit, gitDir, "release/v1", false)
+	if err != nil || !res.AnyChanged || !res.GoChanged {
+		t.Fatalf("unexpected git sync result: %+v err=%v", res, err)
+	}
+	sawPull := false
+	for _, c := range rGit.calls {
+		if c == "git pull --ff-only origin release/v1" {
+			sawPull = true
+		}
+	}
+	if !sawPull {
+		t.Fatalf("expected git pull with branch, got calls: %v", rGit.calls)
+	}
+
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if Detect(jjDir) != KindJJ {
+		t.Fatalf("expected KindJJ, got %s", Detect(jjDir))
+	}
+	rJJ := &mockVCSRunner{
+		jjBefore: "jj111",
+		jjParent: "jj111",
+		jjAfter:  "jj222",
+		diffOut:  "M stacks/vw/stack.toml\n",
+	}
+	resJJ, err := Sync(context.Background(), rJJ, jjDir, "main", false)
+	if err != nil || !resJJ.AnyChanged || resJJ.GoChanged {
+		t.Fatalf("unexpected jj sync result: %+v err=%v", resJJ, err)
+	}
+	sawNew := false
+	for _, c := range rJJ.calls {
+		if c == "jj new -- main" {
+			sawNew = true
+		}
+	}
+	if !sawNew {
+		t.Fatalf("expected jj new -- main, got calls: %v", rJJ.calls)
+	}
+}
+
+func TestSyncJJNoOpAndRenameDetection(t *testing.T) {
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// No-op sync: bookmark did not move and @- matches bookmark.
+	rNoOp := &mockVCSRunner{
+		jjBefore: "jj111",
+		jjParent: "jj111",
+		jjAfter:  "jj111",
+	}
+	res, err := Sync(context.Background(), rNoOp, jjDir, "main", false)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if res.AnyChanged || res.GoChanged {
+		t.Fatalf("expected no changes on jj no-op sync, got %+v", res)
+	}
+	for _, c := range rNoOp.calls {
+		if strings.HasPrefix(c, "jj new") {
+			t.Fatalf("unexpected jj new call on no-op sync: %v", rNoOp.calls)
+		}
+	}
+
+	// Rename detection in jj diff --summary.
+	rRename := &mockVCSRunner{
+		jjBefore: "jj111",
+		jjParent: "jj111",
+		jjAfter:  "jj222",
+		diffOut:  "R internal/cli/{old.go => new.go}\n",
+	}
+	resRename, err := Sync(context.Background(), rRename, jjDir, "main", false)
+	if err != nil {
+		t.Fatalf("Sync rename failed: %v", err)
+	}
+	if !resRename.AnyChanged || !resRename.GoChanged {
+		t.Fatalf("expected GoChanged=true for renamed Go file, got %+v", resRename)
+	}
+}
+
+func TestSyncInvalidBranch(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	badBranches := []string{
+		"-main",
+		"--upload-pack=evil",
+		"main..dev",
+		"main branch",
+		"main;id",
+		"bad$branch",
+		"   ",
+	}
+	for _, branch := range badBranches {
+		r := &mockVCSRunner{}
+		if _, err := Sync(context.Background(), r, gitDir, branch, false); err == nil {
+			t.Errorf("Sync with invalid branch %q succeeded, want error", branch)
+		}
+		if len(r.calls) != 0 {
+			t.Errorf("Sync ran commands for invalid branch %q: %v", branch, r.calls)
+		}
+	}
+}
+
+func TestHasGoSourceChange(t *testing.T) {
+	cases := []struct {
+		name    string
+		summary string
+		want    bool
+	}{
+		{name: "git go file", summary: "internal/cli/cli.go\n", want: true},
+		{name: "jj brace rename in internal", summary: "R internal/cli/{old.go => new.go}\n", want: true},
+		{name: "jj top-level brace rename go file", summary: "R {old.go => new.go}\n", want: true},
+		{name: "jj rename non-go file", summary: "R stacks/vw/{a.toml => b.toml}\n", want: false},
+		{name: "jj modified go.mod", summary: "M go.mod\n", want: true},
+		{name: "jj modified stack file", summary: "M stacks/vw/stack.toml\n", want: false},
+		{name: "empty summary", summary: "\n   \n", want: false},
+	}
+	for _, tc := range cases {
+		if got := hasGoSourceChange(tc.summary); got != tc.want {
+			t.Errorf("%s: hasGoSourceChange(%q) = %v, want %v", tc.name, tc.summary, got, tc.want)
+		}
+	}
+}
+
+func TestSelfBuild(t *testing.T) {
+	repoDir := t.TempDir()
+	outDir := t.TempDir()
+	binPath := filepath.Join(outDir, "podctl")
+	wantBytes := []byte("fake-compiled-podctl-binary")
+
+	r := &mockVCSRunner{fakeBinBytes: wantBytes}
+	if err := SelfBuild(context.Background(), r, repoDir, binPath, false); err != nil {
+		t.Fatalf("SelfBuild failed: %v", err)
+	}
+
+	sawTest := false
+	sawBuild := false
+	for _, c := range r.calls {
+		if c == "go test -race ./..." {
+			sawTest = true
+		}
+		if strings.HasPrefix(c, "go build -o ") && strings.HasSuffix(c, " ./cmd/podctl") {
+			sawBuild = true
+		}
+	}
+	if !sawTest {
+		t.Fatalf("expected go test -race ./..., got calls: %v", r.calls)
+	}
+	if !sawBuild {
+		t.Fatalf("expected go build ./cmd/podctl, got calls: %v", r.calls)
+	}
+
+	gotBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read installed binary: %v", err)
+	}
+	if string(gotBytes) != string(wantBytes) {
+		t.Fatalf("installed binary content = %q, want %q", string(gotBytes), string(wantBytes))
+	}
+	info, err := os.Stat(binPath)
+	if err != nil {
+		t.Fatalf("stat installed binary: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("installed binary mode = %o, want 0755", info.Mode().Perm())
+	}
+
+	// Verify skipTests skips go test.
+	rSkip := &mockVCSRunner{fakeBinBytes: []byte("second-build")}
+	if err := SelfBuild(context.Background(), rSkip, repoDir, binPath, true); err != nil {
+		t.Fatalf("SelfBuild(skipTests=true) failed: %v", err)
+	}
+	for _, c := range rSkip.calls {
+		if strings.HasPrefix(c, "go test") {
+			t.Fatalf("unexpected go test call when skipTests=true: %v", rSkip.calls)
+		}
+	}
+}

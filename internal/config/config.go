@@ -1,0 +1,683 @@
+// Package config loads and validates host configuration, host variables, and stack manifests.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/podctl/podctl/internal/fsutil"
+)
+
+const (
+	DefaultConfigPath = "/etc/podctl/config.toml"
+	DefaultVarsPath   = "/etc/podctl/vars.toml"
+	DefaultStateDir   = "/var/lib/podctl/state"
+	DefaultBinPath    = "/usr/local/bin/podctl"
+)
+
+var (
+	validUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	validStackRe    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSlotRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+)
+
+// HostConfig stores host-local paths outside the public repository.
+type HostConfig struct {
+	RepoPath string `toml:"repo_path"`
+	StateDir string `toml:"state_dir"`
+	VarsPath string `toml:"vars_path"`
+	BinPath  string `toml:"bin_path"`
+}
+
+// HostVars stores non-secret host-specific template values outside the repository.
+type HostVars struct {
+	Global map[string]string            `toml:"global"`
+	Stacks map[string]map[string]string `toml:"stacks"`
+}
+
+// SecretSpec declares a required Podman secret for a stack.
+type SecretSpec struct {
+	Name      string `toml:"name"`
+	Prompt    string `toml:"prompt"`
+	Sensitive bool   `toml:"sensitive"`
+	Pattern   string `toml:"pattern"`
+}
+
+// HostVarSpec declares a required host-local variable stored in /etc/podctl/vars.toml.
+type HostVarSpec struct {
+	Name      string `toml:"name"`
+	Prompt    string `toml:"prompt"`
+	Sensitive bool   `toml:"sensitive"`
+	Pattern   string `toml:"pattern"`
+}
+
+// TemplateSpec declares a Go text/template rendered into the stack user's home directory.
+type TemplateSpec struct {
+	Src      string `toml:"src"`
+	Dest     string `toml:"dest"`
+	Mode     string `toml:"mode"`
+	OnChange string `toml:"on_change"`
+}
+
+// DropSlotSpec declares a receiver directory where other stacks can drop config snippets.
+type DropSlotSpec struct {
+	Dir         string   `toml:"dir"`
+	FileMode    string   `toml:"file_mode"`
+	ValidateCmd []string `toml:"validate_cmd"`
+	ReloadCmd   []string `toml:"reload_cmd"`
+}
+
+// DropSpec declares a snippet rendered from this stack into another stack's drop slot.
+type DropSpec struct {
+	TargetStack string `toml:"target_stack"`
+	Slot        string `toml:"slot"`
+	Filename    string `toml:"filename"`
+	Src         string `toml:"src"`
+}
+
+// UpdateImageSpec defines one container image tracked by the delayed updater.
+type UpdateImageSpec struct {
+	Repo       string `toml:"repo"`
+	LocalImage string `toml:"local_image"`
+	TagPattern string `toml:"tag_pattern"`
+	Service    string `toml:"service"`
+}
+
+// UpdateSpec configures automatic image updates for a stack.
+type UpdateSpec struct {
+	Mode       string            `toml:"mode"`
+	MinAgeDays int               `toml:"min_age_days"`
+	Images     []UpdateImageSpec `toml:"images"`
+}
+
+// PortRedirectSpec declares a host nftables port redirect for rootless containers.
+type PortRedirectSpec struct {
+	Protocol string `toml:"protocol"`
+	FromPort int    `toml:"from_port"`
+	ToPort   int    `toml:"to_port"`
+}
+
+// Stack represents a validated stack.toml manifest and its source directory.
+type Stack struct {
+	Name                string                  `toml:"name"`
+	Description         string                  `toml:"description"`
+	User                string                  `toml:"user"`
+	Rootful             bool                    `toml:"rootful"`
+	MinUnprivilegedPort int                     `toml:"min_unprivileged_port"`
+	PortRedirects       []PortRedirectSpec      `toml:"port_redirects"`
+	PrimaryUnit         string                  `toml:"primary_unit"`
+	StartUnits          []string                `toml:"start_units"`
+	Units               []string                `toml:"units"`
+	Vars                map[string]string       `toml:"vars"`
+	Secrets             []SecretSpec            `toml:"secrets"`
+	HostVars            []HostVarSpec           `toml:"host_vars"`
+	Templates           []TemplateSpec          `toml:"templates"`
+	DropSlots           map[string]DropSlotSpec `toml:"drop_slots"`
+	Drops               []DropSpec              `toml:"drops"`
+	Update              UpdateSpec              `toml:"update"`
+
+	Dir string `toml:"-"`
+}
+
+// ValidateUsername validates that a Linux username is valid and not root.
+func ValidateUsername(username string) error {
+	if username == "" || username == "root" {
+		return fmt.Errorf("username must be a non-root Linux account: %q", username)
+	}
+	if !validUsernameRe.MatchString(username) {
+		return fmt.Errorf("invalid Linux username: %q", username)
+	}
+	return nil
+}
+
+// LoadHostConfig loads /etc/podctl/config.toml and applies defaults for omitted fields.
+func LoadHostConfig(path string) (HostConfig, error) {
+	cfg := HostConfig{
+		StateDir: DefaultStateDir,
+		VarsPath: DefaultVarsPath,
+		BinPath:  DefaultBinPath,
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return cfg, nil
+		}
+		return cfg, fmt.Errorf("read host config %s: %w", path, err)
+	}
+	meta, err := toml.Decode(string(data), &cfg)
+	if err != nil {
+		return cfg, fmt.Errorf("parse host config %s: %w", path, err)
+	}
+	if len(meta.Undecoded()) > 0 {
+		return cfg, fmt.Errorf("unknown keys in %s: %v", path, meta.Undecoded())
+	}
+	if cfg.StateDir == "" {
+		cfg.StateDir = DefaultStateDir
+	}
+	if cfg.VarsPath == "" {
+		cfg.VarsPath = DefaultVarsPath
+	}
+	if cfg.BinPath == "" {
+		cfg.BinPath = DefaultBinPath
+	}
+	return cfg, nil
+}
+
+// LoadHostVars loads host-specific variables from path. Missing files return empty maps.
+func LoadHostVars(path string) (HostVars, error) {
+	hv := HostVars{
+		Global: make(map[string]string),
+		Stacks: make(map[string]map[string]string),
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return hv, nil
+		}
+		return hv, fmt.Errorf("read host vars %s: %w", path, err)
+	}
+	meta, err := toml.Decode(string(data), &hv)
+	if err != nil {
+		return hv, fmt.Errorf("parse host vars %s: %w", path, err)
+	}
+	if len(meta.Undecoded()) > 0 {
+		return hv, fmt.Errorf("unknown keys in %s: %v", path, meta.Undecoded())
+	}
+	if hv.Global == nil {
+		hv.Global = make(map[string]string)
+	}
+	if hv.Stacks == nil {
+		hv.Stacks = make(map[string]map[string]string)
+	}
+	return hv, nil
+}
+
+// SaveHostVars writes host-specific variables atomically with 0600 permissions.
+func SaveHostVars(path string, hv HostVars) error {
+	var buf bytes.Buffer
+	enc := toml.NewEncoder(&buf)
+	if err := enc.Encode(hv); err != nil {
+		return fmt.Errorf("encode host vars: %w", err)
+	}
+	_, err := fsutil.WriteFileAtomic(path, buf.Bytes(), 0o600)
+	if err != nil {
+		return fmt.Errorf("save host vars %s: %w", path, err)
+	}
+	return nil
+}
+
+// Get returns a stack-scoped variable or the global variable.
+func (hv HostVars) Get(stackName, key string) (string, bool) {
+	if m, ok := hv.Stacks[stackName]; ok {
+		if val, exists := m[key]; exists {
+			return val, true
+		}
+	}
+	val, ok := hv.Global[key]
+	return val, ok
+}
+
+// Set stores a stack-scoped host variable.
+func (hv *HostVars) Set(stackName, key, val string) {
+	if hv.Stacks == nil {
+		hv.Stacks = make(map[string]map[string]string)
+	}
+	if hv.Stacks[stackName] == nil {
+		hv.Stacks[stackName] = make(map[string]string)
+	}
+	hv.Stacks[stackName][key] = val
+}
+
+// LoadStack reads and validates one stack.toml manifest.
+func LoadStack(stackDir string) (*Stack, error) {
+	manifestPath := filepath.Join(stackDir, "stack.toml")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("read stack manifest %s: %w", manifestPath, err)
+	}
+	var st Stack
+	meta, err := toml.Decode(string(data), &st)
+	if err != nil {
+		return nil, fmt.Errorf("parse stack manifest %s: %w", manifestPath, err)
+	}
+	if len(meta.Undecoded()) > 0 {
+		return nil, fmt.Errorf("unknown keys in %s: %v", manifestPath, meta.Undecoded())
+	}
+	st.Dir = stackDir
+	if st.Name == "" {
+		st.Name = filepath.Base(stackDir)
+	}
+	if st.User == "" {
+		if st.Rootful {
+			st.User = "root"
+		} else {
+			st.User = st.Name
+		}
+	}
+	if st.Update.Mode == "" {
+		st.Update.Mode = "delayed"
+	}
+	if !meta.IsDefined("update", "min_age_days") && st.Update.Mode == "delayed" {
+		st.Update.MinAgeDays = 7
+	}
+	for i := range st.PortRedirects {
+		if st.PortRedirects[i].Protocol == "" {
+			st.PortRedirects[i].Protocol = "tcp"
+		}
+	}
+	if err := st.Validate(); err != nil {
+		return nil, fmt.Errorf("validate stack %s: %w", st.Name, err)
+	}
+	return &st, nil
+}
+
+// EffectiveStartUnits returns the systemd units that control this stack's lifecycle.
+func (s *Stack) EffectiveStartUnits() []string {
+	if len(s.StartUnits) > 0 {
+		return append([]string(nil), s.StartUnits...)
+	}
+	if s.PrimaryUnit != "" {
+		return []string{s.PrimaryUnit}
+	}
+	return nil
+}
+
+// ParseFileMode parses an octal permission string such as "0644".
+func ParseFileMode(modeStr string, fallback fs.FileMode) (fs.FileMode, error) {
+	if modeStr == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseUint(modeStr, 8, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid octal file mode %q: %w", modeStr, err)
+	}
+	if v > 0o777 {
+		return 0, fmt.Errorf("file mode %q exceeds 0777", modeStr)
+	}
+	return fs.FileMode(v), nil
+}
+
+func validateUnitName(unit string) error {
+	if unit == "" || strings.HasPrefix(unit, "-") || strings.Contains(unit, "/") || strings.Contains(unit, "..") || strings.ContainsAny(unit, " \t\r\n") {
+		return fmt.Errorf("invalid systemd unit name: %q", unit)
+	}
+	return nil
+}
+
+func validateRelativePath(p string) error {
+	if p == "" || filepath.IsAbs(p) {
+		return fmt.Errorf("path must be relative: %q", p)
+	}
+	clean := filepath.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("path must stay inside its base directory: %q", p)
+	}
+	return nil
+}
+
+// Validate validates stack manifest invariants, source files, and network static IPs.
+func (s *Stack) Validate() error {
+	if !validStackRe.MatchString(s.Name) {
+		return fmt.Errorf("invalid stack name: %q", s.Name)
+	}
+	if s.Rootful {
+		if s.User != "root" {
+			return fmt.Errorf("rootful stack must use user root, got %q", s.User)
+		}
+	} else {
+		if err := ValidateUsername(s.User); err != nil {
+			return err
+		}
+	}
+	if s.MinUnprivilegedPort < 0 || s.MinUnprivilegedPort > 65535 {
+		return fmt.Errorf("min_unprivileged_port must be between 0 and 65535, got %d", s.MinUnprivilegedPort)
+	}
+	seenRedirects := make(map[string]struct{}, len(s.PortRedirects))
+	for _, r := range s.PortRedirects {
+		proto := r.Protocol
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" && proto != "udp" {
+			return fmt.Errorf("port_redirects protocol must be tcp or udp, got %q", proto)
+		}
+		if r.FromPort < 1 || r.FromPort > 65535 {
+			return fmt.Errorf("port_redirects from_port must be between 1 and 65535, got %d", r.FromPort)
+		}
+		if r.ToPort < 1 || r.ToPort > 65535 {
+			return fmt.Errorf("port_redirects to_port must be between 1 and 65535, got %d", r.ToPort)
+		}
+		if r.FromPort == r.ToPort {
+			return fmt.Errorf("port_redirects from_port and to_port must differ: %d", r.FromPort)
+		}
+		key := fmt.Sprintf("%s:%d", proto, r.FromPort)
+		if _, dup := seenRedirects[key]; dup {
+			return fmt.Errorf("duplicate port_redirects entry for %s", key)
+		}
+		seenRedirects[key] = struct{}{}
+	}
+	if len(s.Units) == 0 {
+		return errors.New("stack must declare at least one Quadlet unit in units")
+	}
+	startUnits := s.EffectiveStartUnits()
+	if len(startUnits) == 0 {
+		return errors.New("stack must set primary_unit or start_units")
+	}
+	for _, u := range startUnits {
+		if err := validateUnitName(u); err != nil {
+			return fmt.Errorf("start unit %q: %w", u, err)
+		}
+	}
+
+	for _, u := range s.Units {
+		if err := validateRelativePath(u); err != nil {
+			return fmt.Errorf("unit %q: %w", u, err)
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir, u)); err != nil {
+			return fmt.Errorf("missing unit file %s: %w", u, err)
+		}
+	}
+
+	for _, sec := range s.Secrets {
+		if sec.Name == "" {
+			return errors.New("secret name cannot be empty")
+		}
+		if sec.Pattern != "" {
+			if _, err := regexp.Compile(sec.Pattern); err != nil {
+				return fmt.Errorf("secret %s invalid pattern: %w", sec.Name, err)
+			}
+		}
+	}
+
+	for _, hv := range s.HostVars {
+		if hv.Name == "" {
+			return errors.New("host_var name cannot be empty")
+		}
+		if hv.Pattern != "" {
+			if _, err := regexp.Compile(hv.Pattern); err != nil {
+				return fmt.Errorf("host_var %s invalid pattern: %w", hv.Name, err)
+			}
+		}
+	}
+
+	for _, tmpl := range s.Templates {
+		if err := validateRelativePath(tmpl.Src); err != nil {
+			return fmt.Errorf("template src %q: %w", tmpl.Src, err)
+		}
+		if err := validateRelativePath(tmpl.Dest); err != nil {
+			return fmt.Errorf("template dest %q: %w", tmpl.Dest, err)
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir, tmpl.Src)); err != nil {
+			return fmt.Errorf("missing template file %s: %w", tmpl.Src, err)
+		}
+		if _, err := ParseFileMode(tmpl.Mode, 0o644); err != nil {
+			return fmt.Errorf("template %s: %w", tmpl.Src, err)
+		}
+		switch tmpl.OnChange {
+		case "", "restart", "reload", "none":
+		default:
+			return fmt.Errorf("template %s invalid on_change %q", tmpl.Src, tmpl.OnChange)
+		}
+	}
+
+	for slotName, slot := range s.DropSlots {
+		if !validSlotRe.MatchString(slotName) {
+			return fmt.Errorf("invalid drop slot name: %q", slotName)
+		}
+		if err := validateRelativePath(slot.Dir); err != nil {
+			return fmt.Errorf("drop slot %s dir: %w", slotName, err)
+		}
+		if _, err := ParseFileMode(slot.FileMode, 0o644); err != nil {
+			return fmt.Errorf("drop slot %s file_mode: %w", slotName, err)
+		}
+	}
+
+	for _, drop := range s.Drops {
+		if !validStackRe.MatchString(drop.TargetStack) {
+			return fmt.Errorf("drop target_stack invalid: %q", drop.TargetStack)
+		}
+		if drop.TargetStack == s.Name {
+			return fmt.Errorf("drop cannot target its own stack %q", s.Name)
+		}
+		if !validSlotRe.MatchString(drop.Slot) {
+			return fmt.Errorf("drop slot invalid: %q", drop.Slot)
+		}
+		if err := validateRelativePath(drop.Filename); err != nil {
+			return fmt.Errorf("drop filename %q: %w", drop.Filename, err)
+		}
+		if err := validateRelativePath(drop.Src); err != nil {
+			return fmt.Errorf("drop src %q: %w", drop.Src, err)
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir, drop.Src)); err != nil {
+			return fmt.Errorf("missing drop file %s: %w", drop.Src, err)
+		}
+	}
+
+	switch s.Update.Mode {
+	case "delayed", "podman", "none":
+	default:
+		return fmt.Errorf("invalid update.mode %q (expected delayed, podman, or none)", s.Update.Mode)
+	}
+	if s.Update.MinAgeDays < 0 {
+		return fmt.Errorf("update.min_age_days must be non-negative, got %d", s.Update.MinAgeDays)
+	}
+	for _, img := range s.Update.Images {
+		if img.Repo == "" || img.LocalImage == "" || img.TagPattern == "" || img.Service == "" {
+			return errors.New("update.images entries require repo, local_image, tag_pattern, and service")
+		}
+		if err := validateUnitName(img.Service); err != nil {
+			return fmt.Errorf("update.images %s service: %w", img.Repo, err)
+		}
+		if _, err := regexp.Compile(img.TagPattern); err != nil {
+			return fmt.Errorf("update.images %s invalid tag_pattern: %w", img.Repo, err)
+		}
+	}
+
+	return s.validateMixedNetworks()
+}
+
+// validateMixedNetworks validates container unit Network= and IP= declarations for
+// duplicate static IPs and missing .network units.
+func (s *Stack) validateMixedNetworks() error {
+	unitSet := make(map[string]struct{}, len(s.Units))
+	for _, u := range s.Units {
+		unitSet[strings.TrimSuffix(u, ".tmpl")] = struct{}{}
+	}
+
+	seenIPs := make(map[string]string)
+	for _, u := range s.Units {
+		trimmed := strings.TrimSuffix(u, ".tmpl")
+		if !strings.HasSuffix(trimmed, ".container") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.Dir, u))
+		if err != nil {
+			return fmt.Errorf("read container unit %s: %w", u, err)
+		}
+		var networks []string
+		var topLevelIPs []string
+		inContainer := false
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+				inContainer = line == "[Container]"
+				continue
+			}
+			if !inContainer {
+				continue
+			}
+			if strings.HasPrefix(line, "Network=") {
+				netVal := strings.TrimPrefix(line, "Network=")
+				parts := strings.SplitN(netVal, ":", 2)
+				netName := parts[0]
+				networks = append(networks, netVal)
+				if strings.HasSuffix(netName, ".network") {
+					if _, ok := unitSet[netName]; !ok {
+						return fmt.Errorf("container %s references undeclared network unit %s", u, netName)
+					}
+				}
+				if len(parts) == 2 {
+					for _, opt := range strings.Split(parts[1], ",") {
+						var ip string
+						if v, ok := strings.CutPrefix(opt, "ip="); ok {
+							ip = v
+						} else if v, ok := strings.CutPrefix(opt, "ip6="); ok {
+							ip = v
+						}
+						if ip != "" {
+							key := netName + "|" + ip
+							if prev, dup := seenIPs[key]; dup {
+								return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netName, prev, u)
+							}
+							seenIPs[key] = u
+						}
+					}
+				}
+			} else if v, ok := strings.CutPrefix(line, "IP="); ok && v != "" {
+				topLevelIPs = append(topLevelIPs, v)
+			} else if v, ok := strings.CutPrefix(line, "IP6="); ok && v != "" {
+				topLevelIPs = append(topLevelIPs, v)
+			}
+		}
+		if len(topLevelIPs) > 0 {
+			if len(networks) > 1 {
+				return fmt.Errorf("container %s cannot use top-level IP= with multiple Network= entries. Use Network=<net>:ip=<addr>", u)
+			}
+			netKey := "default"
+			if len(networks) == 1 {
+				netKey = strings.SplitN(networks[0], ":", 2)[0]
+			}
+			for _, ip := range topLevelIPs {
+				key := netKey + "|" + ip
+				if prev, dup := seenIPs[key]; dup {
+					return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netKey, prev, u)
+				}
+				seenIPs[key] = u
+			}
+		}
+	}
+	return nil
+}
+
+// DiscoverStacks loads all stacks under <repoPath>/stacks/*.
+func DiscoverStacks(repoPath string) (map[string]*Stack, error) {
+	stacksDir := filepath.Join(repoPath, "stacks")
+	entries, err := os.ReadDir(stacksDir)
+	if err != nil {
+		return nil, fmt.Errorf("read stacks directory %s: %w", stacksDir, err)
+	}
+	result := make(map[string]*Stack)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		manifest := filepath.Join(stacksDir, entry.Name(), "stack.toml")
+		if _, err := os.Stat(manifest); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect %s: %w", manifest, err)
+		}
+		st, err := LoadStack(filepath.Join(stacksDir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := result[st.Name]; exists {
+			return nil, fmt.Errorf("duplicate stack name: %s", st.Name)
+		}
+		result[st.Name] = st
+	}
+	return result, nil
+}
+
+// TopologicalOrder returns stacks ordered so drop receivers apply before drop providers.
+func TopologicalOrder(stacks map[string]*Stack, filter []string) ([]*Stack, error) {
+	selected := make(map[string]*Stack)
+	if len(filter) == 0 {
+		for k, v := range stacks {
+			selected[k] = v
+		}
+	} else {
+		for _, name := range filter {
+			st, ok := stacks[name]
+			if !ok {
+				return nil, fmt.Errorf("unknown stack: %s", name)
+			}
+			selected[name] = st
+		}
+	}
+
+	// Validate every drop target exists in the full repository map.
+	for _, st := range selected {
+		for _, drop := range st.Drops {
+			target, ok := stacks[drop.TargetStack]
+			if !ok {
+				return nil, fmt.Errorf("stack %s drops into unknown target stack %s", st.Name, drop.TargetStack)
+			}
+			if _, ok := target.DropSlots[drop.Slot]; !ok {
+				return nil, fmt.Errorf("stack %s drops into unknown slot %s on stack %s", st.Name, drop.Slot, drop.TargetStack)
+			}
+		}
+	}
+
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	marks := make(map[string]int, len(selected))
+	var order []*Stack
+
+	names := make([]string, 0, len(selected))
+	for name := range selected {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch marks[name] {
+		case visiting:
+			return fmt.Errorf("cyclic drop dependency involving stack %s", name)
+		case visited:
+			return nil
+		}
+		marks[name] = visiting
+		st := selected[name]
+		deps := make([]string, 0, len(st.Drops))
+		for _, d := range st.Drops {
+			if _, inSelected := selected[d.TargetStack]; inSelected {
+				deps = append(deps, d.TargetStack)
+			}
+		}
+		sort.Strings(deps)
+		for _, dep := range deps {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		marks[name] = visited
+		order = append(order, st)
+		return nil
+	}
+
+	for _, name := range names {
+		if err := visit(name); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
+}

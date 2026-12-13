@@ -1,0 +1,48 @@
+[Unit]
+Description=Tailscale for Caddy reverse proxy gateway
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=gw-ts
+Image=ghcr.io/tailscale/tailscale:stable
+Pull=missing
+Pod=gw.pod
+
+# Privilege boundaries and kernel TUN device for WireGuard.
+NoNewPrivileges=true
+DropCapability=ALL
+AddDevice=/dev/net/tun:/dev/net/tun
+AddCapability=NET_ADMIN
+AddCapability=NET_RAW
+
+# Storage
+Volume=gw-ts-state.volume:/var/lib/tailscale:Z
+
+# Secrets
+Secret=gw_ts_authkey
+
+# Environment
+Environment=TS_AUTHKEY=file:/run/secrets/gw_ts_authkey
+Environment=TS_USERSPACE=false
+Environment=TS_AUTH_ONCE=true
+Environment=TS_STATE_DIR=/var/lib/tailscale
+Environment=TS_HOSTNAME=gw
+Environment=TS_EXTRA_ARGS=--advertise-tags=tag:gw
+Environment=TS_ENABLE_HEALTH_CHECK=true
+Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:8080
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target default.target

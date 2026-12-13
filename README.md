@@ -1,0 +1,100 @@
+# podctl
+
+`podctl` is a Go CLI tool that manages multiple rootless Podman Quadlet stacks on one Linux host.
+It runs as `root` to orchestrate isolated, per-stack Linux users without storing sensitive host data in this public repository.
+
+## Architecture
+
+Each stack under `stacks/<name>/` defines a `stack.toml` manifest alongside its Quadlet units, Go templates, and cross-stack config drops.
+
+```mermaid
+flowchart TD
+    Repo["Git / Jujutsu Repo"] --> Bin["podctl (root binary)"]
+    Bin --> U1["User: gw (rootless, ports 80/443)"]
+    Bin --> U2["User: vw (rootless)"]
+    Bin -. "Drops vw/vw.caddy as gw" .-> U1
+    U2 --> Pod["vw Pod / Mixed Networks"]
+```
+
+Key design choices:
+
+- **One rootless user per stack**: `podctl` creates missing accounts with a `nologin` shell, locked password, `0700` home directory, `subuid`/`subgid` ranges, user lingering, and `user@<uid>.service`.
+- **Unprivileged file writes**: `podctl` checks all ancestor path components for symlinks. It then streams file bytes over standard input to `runuser`, so `root` never writes inside a user-owned directory.
+- **Zero secrets in the repo**: Secrets live in each user's Podman secret store, and non-secret host values live in `/etc/podctl/vars.toml` (`0600`).
+- **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `caddy`'s `sites.d`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
+- **Mixed-network topologies**: `podctl` supports both shared `.pod` stacks and multi-network stacks with `Internal=true` networks for internet-isolated containers.
+- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 in Go and selects the newest SemVer release aged 7 days or more. It pulls by immutable `@sha256:...` digest and reverts on restart failure. The `podctl-update-<stack>.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
+
+## Prerequisites
+
+- Linux with systemd and Podman 5.0 or newer (Quadlet `.pod` units require Podman 5.0+).
+- Go 1.27.5 or newer (to build `podctl` on the host).
+- `/dev/net/tun` for Tailscale containers.
+- `dbus-user-session` on minimal Debian or Ubuntu hosts for the systemd user bus (`/run/user/<uid>/bus`).
+
+## Bootstrap Installation
+
+Clone this repository and run `install.sh` as `root`:
+
+```bash
+sudo ./install.sh
+```
+
+`install.sh` runs `go test -race ./...`, compiles `./cmd/podctl`, installs `/usr/local/bin/podctl`, and writes `/etc/podctl/config.toml` pointing to this repository.
+Re-running `install.sh` rebuilds the binary and preserves an existing `/etc/podctl/config.toml`.
+
+Check host prerequisites. Next, apply the `gw` and `vw` stacks:
+
+```bash
+sudo podctl doctor
+sudo podctl diff
+sudo podctl apply
+```
+
+## Common Commands
+
+List containers across all managed rootless users:
+
+```bash
+sudo podctl ps
+sudo podctl --json ps
+```
+
+Check systemd units, stream logs, or restart a stack:
+
+```bash
+sudo podctl status
+sudo podctl logs -f vw vw-vw
+sudo podctl restart vw
+```
+
+Pull repository updates via `git` or `jj`, rebuild `podctl` if Go files changed, and reconcile stacks:
+
+```bash
+sudo podctl sync
+```
+
+Check or run 7-day delayed image updates:
+
+```bash
+sudo podctl update check
+sudo podctl update run vw
+```
+
+Run the full unit and integration test suite:
+
+```bash
+./tests.sh
+```
+
+## Documentation
+
+- [User Guide](docs/USER_GUIDE.md): Full CLI reference, `stack.toml` schema, templates, cross-stack drops, mixed networks, secrets, and troubleshooting.
+- [Agent Guide](AGENTS.md): Repository map, package boundaries, testing commands, and engineering rules for AI coding agents.
+
+## Security Model
+
+- **Rootless isolation**: Stacks run under unprivileged user accounts by default. Installing a stack under `root` requires `rootful = true` in `stack.toml` and `--rootful` on the CLI.
+- **Symlink confinement**: `podctl` rejects symlink or non-directory ancestor paths before creating, updating, or removing files.
+- **Secret streaming**: Secrets stream over standard input to `podman secret create` and never appear in process arguments or unit files.
+- **Cross-stack trust boundary**: One stack user cannot read or write another stack user's home directory. `podctl` renders snippets from the trusted repository and writes them as the receiving user.

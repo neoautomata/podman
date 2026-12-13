@@ -1,0 +1,158 @@
+{
+	email {$ADMIN_EMAIL}
+
+	order authenticate before respond
+	order authorize before basicauth
+
+	security {
+		oauth identity provider google {
+			realm google
+			driver google
+			client_id {env.GOOGLE_CLIENT_ID}
+			client_secret {env.GOOGLE_CLIENT_SECRET}
+			scopes openid email profile
+		}
+
+		authentication portal google_portal {
+			crypto default token lifetime 28800
+			crypto key sign-verify {env.JWT_SHARED_KEY}
+			enable identity provider google
+			cookie domain {$BASE_DOMAIN}
+
+			transform user {
+				match realm google
+				match email {$ADMIN_EMAIL}
+				action add role authp/user
+				action add role authp/parent
+				action add role authp/admin
+			}
+
+			transform user {
+				match realm google
+				regex match email {$PARENT_EMAILS_REGEX}
+				action add role authp/user
+				action add role authp/parent
+			}
+
+			transform user {
+				match realm google
+				regex match email {$KID_EMAILS_REGEX}
+				action add role authp/user
+				action add role authp/kid
+			}
+
+			ui {
+				auto_redirect_url redirect_url
+				links {
+					"My Identity" "/whoami" icon "las la-user"
+					"Connection Type" "https://gw.{$SITE_DOMAIN}" icon "las la-network-wired"
+				}
+			}
+
+			import /etc/caddy/portal-links/*/*.caddy
+		}
+
+		authorization policy google_auth {
+			set auth url https://auth.{$SITE_DOMAIN}/oauth2/google
+			crypto key verify {env.JWT_SHARED_KEY}
+			allow roles authp/admin authp/user authp/parent authp/kid
+			validate bearer header
+			inject headers with claims
+		}
+	}
+
+	servers {
+		trusted_proxies static {$TRUSTED_PROXIES}
+	}
+}
+
+# --- Shared Snippets ---
+
+(wildcard_tls) {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+}
+
+(named_matchers) {
+	@localnet remote_ip {$LOCAL_IP_CIDRS}
+	@tailnet remote_ip {$REMOTE_IP_CIDRS}
+	@external {
+		not remote_ip {$LOCAL_IP_CIDRS} {$REMOTE_IP_CIDRS}
+	}
+}
+
+(client_cert) {
+	tls {
+		client_auth {
+			mode verify_if_given
+			trust_pool file /data/certs/private-ca.crt
+		}
+	}
+}
+
+(ts_upstream) {
+	dynamic a {args[0]}.{$TAILNET_DOMAIN} {args[1]} {
+		resolvers 100.100.100.100
+		refresh 1m
+	}
+}
+
+# Reusable HTTP->local-only proxy (replaces repeated http:// blocks)
+(http_local_ts_proxy) {
+	http://{args[0]}.{$SITE_DOMAIN} {
+		import named_matchers
+
+		handle @localnet {
+			reverse_proxy {
+				import ts_upstream {args[1]} {args[2]}
+			}
+		}
+
+		handle {
+			redir https://{host}{uri} permanent
+		}
+	}
+}
+
+# --- Core Sites (Auth & Connection Check) ---
+
+auth.{$SITE_DOMAIN} {
+	import wildcard_tls
+
+	@has_redir_query query redirect_url=*
+	header @has_redir_query Set-Cookie "post_auth_redirect={query.redirect_url}; Path=/; Domain={$BASE_DOMAIN}; Max-Age=300; HttpOnly; SameSite=Lax"
+
+	@authenticated_with_stash {
+		expression {http.auth.user.id} != ""
+		header_regexp post_auth_cookie Cookie post_auth_redirect=([^;]+)
+		not path /oauth2/*
+	}
+	route @authenticated_with_stash {
+		header Set-Cookie "post_auth_redirect=; Path=/; Domain={$BASE_DOMAIN}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; SameSite=Lax"
+		redir {re.post_auth_cookie.1} 307
+	}
+
+	authenticate with google_portal
+}
+
+gw.{$SITE_DOMAIN} {
+	import wildcard_tls
+	import named_matchers
+
+	handle @localnet {
+		respond "Internal connection" 200
+	}
+
+	handle @tailnet {
+		respond "Tailscale connection" 200
+	}
+
+	handle {
+		authorize with google_auth
+		respond "Internet connection" 200
+	}
+}
+
+# --- Per-Service Configs ---
+import /etc/caddy/services/*/*.caddy

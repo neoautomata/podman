@@ -1,0 +1,492 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/oci"
+	"github.com/podctl/podctl/internal/updater"
+)
+
+type cliMockRunner struct {
+	calls      []string
+	homeDir    string
+	goChanged  bool
+	runFn      func(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error)
+	runAsUsrFn func(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error)
+}
+
+func (m *cliMockRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+func (m *cliMockRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, name+" "+strings.Join(args, " "))
+	if m.runFn != nil {
+		return m.runFn(ctx, opts, name, args...)
+	}
+	home := m.homeDir
+	if home == "" {
+		home = "/home/vw"
+	}
+	switch name {
+	case "getent":
+		if len(args) >= 2 && args[len(args)-1] == "vw" {
+			return execx.Result{Stdout: fmt.Sprintf("vw:x:1001:1001::%s:/usr/sbin/nologin\n", home)}, nil
+		}
+		return execx.Result{ExitCode: 2}, errors.New("exit status 2")
+	case "podman":
+		if len(args) == 1 && args[0] == "--version" {
+			return execx.Result{Stdout: "podman version 5.3.0\n"}, nil
+		}
+	case "systemctl":
+		if len(args) >= 2 && args[0] == "is-active" {
+			return execx.Result{Stdout: "active\n"}, nil
+		}
+		return execx.Result{}, nil
+	case "loginctl":
+		if len(args) >= 1 && args[0] == "show-user" {
+			return execx.Result{Stdout: "yes\n"}, nil
+		}
+		return execx.Result{}, nil
+	case "git":
+		if len(args) >= 1 {
+			switch args[0] {
+			case "status":
+				return execx.Result{Stdout: ""}, nil
+			case "rev-parse":
+				if m.goChanged && strings.Count(strings.Join(m.calls, "\n"), "git rev-parse") > 1 {
+					return execx.Result{Stdout: "222222222222\n"}, nil
+				}
+				return execx.Result{Stdout: "111111111111\n"}, nil
+			case "pull":
+				return execx.Result{}, nil
+			case "diff":
+				if m.goChanged {
+					return execx.Result{Stdout: "cmd/podctl/main.go\n"}, nil
+				}
+				return execx.Result{Stdout: "stacks/vw/stack.toml\n"}, nil
+			}
+		}
+	case "go":
+		if len(args) >= 3 && args[0] == "build" && args[1] == "-o" {
+			if err := os.WriteFile(args[2], []byte("#!/bin/sh\n"), 0o755); err != nil {
+				return execx.Result{}, err
+			}
+		}
+		return execx.Result{}, nil
+	}
+	return execx.Result{}, nil
+}
+
+func (m *cliMockRunner) RunAsUser(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, fmt.Sprintf("[%s] %s %s", user.Name, name, strings.Join(args, " ")))
+	if m.runAsUsrFn != nil {
+		return m.runAsUsrFn(ctx, user, opts, name, args...)
+	}
+	if name == "podman" && len(args) > 0 {
+		switch args[0] {
+		case "ps":
+			return execx.Result{Stdout: `[{"Id":"abcdef1234567890","Names":["vw-vw"],"State":"running","Status":"Up 1h","Health":"healthy","Image":"docker.io/vaultwarden/server:latest"}]`}, nil
+		case "secret":
+			return execx.Result{}, nil
+		case "volume":
+			if len(args) >= 2 && args[1] == "export" && opts.Stdout != nil {
+				_, err := opts.Stdout.Write([]byte("vol-tar-bytes"))
+				return execx.Result{}, err
+			}
+			if len(args) >= 2 && args[1] == "import" && opts.Stdin != nil {
+				_, err := io.ReadAll(opts.Stdin)
+				return execx.Result{}, err
+			}
+		case "image":
+			return execx.Result{ExitCode: 1}, errors.New("not found")
+		}
+	}
+	if name == "systemctl" {
+		if strings.Contains(strings.Join(args, " "), "show") {
+			return execx.Result{Stdout: "active\nrunning\n"}, nil
+		}
+		return execx.Result{Stdout: "active\n"}, nil
+	}
+	if name == "bash" && len(args) >= 4 && args[0] == "-c" {
+		dst := args[3]
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return execx.Result{}, err
+		}
+		data, err := io.ReadAll(opts.Stdin)
+		if err != nil {
+			return execx.Result{}, err
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return execx.Result{}, err
+		}
+		return execx.Result{}, nil
+	}
+	return execx.Result{}, nil
+}
+
+type staticPrompter struct {
+	val       string
+	lastSens  bool
+	lastLabel string
+}
+
+func (p *staticPrompter) Prompt(label string, sensitive bool) (string, error) {
+	p.lastLabel = label
+	p.lastSens = sensitive
+	return p.val, nil
+}
+
+type stubSelector struct{}
+
+func (stubSelector) SelectEligible(_ context.Context, _ string, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	return oci.Candidate{
+		Tag:    "1.32.0",
+		Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}, nil
+}
+
+func makeTestRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	stackDir := filepath.Join(repo, "stacks", "vw")
+	if err := os.MkdirAll(stackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unit := "[Container]\nImage=docker.io/vaultwarden/server:latest\n"
+	if err := os.WriteFile(filepath.Join(stackDir, "vw-vw.container"), []byte(unit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `
+name = "vw"
+primary_unit = "vw-vw.service"
+units = ["vw-vw.container"]
+
+[[secrets]]
+name = "vw_domain"
+prompt = "Domain"
+sensitive = false
+pattern = "^[a-z0-9.-]+$"
+
+[update]
+mode = "none"
+min_age_days = 7
+
+[[update.images]]
+repo = "docker.io/vaultwarden/server"
+local_image = "localhost/vaultwarden:stable"
+tag_pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+service = "vw-vw.service"
+`
+	if err := os.WriteFile(filepath.Join(stackDir, "stack.toml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+
+func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Runner:   &cliMockRunner{},
+		Selector: stubSelector{},
+		Stdin:    strings.NewReader(""),
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	}
+
+	if code := app.Run(context.Background(), []string{"version"}); code != 0 || !strings.Contains(stdout.String(), "podctl") {
+		t.Fatalf("version failed: code=%d out=%q", code, stdout.String())
+	}
+
+	for _, helpArg := range []string{"--help", "-h", "help"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{helpArg}); code != 0 {
+			t.Fatalf("%s exited %d, stderr=%q", helpArg, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Usage: podctl") {
+			t.Fatalf("%s did not print usage to stdout: %q", helpArg, stdout.String())
+		}
+		if strings.Contains(stderr.String(), "[ERROR]") {
+			t.Fatalf("%s printed [ERROR] on stderr: %q", helpArg, stderr.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run(context.Background(), []string{"--config", filepath.Join(t.TempDir(), "missing.toml"), "apply", "--help"}); code != 0 {
+		t.Fatalf("apply --help exited %d, stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "[ERROR]") {
+		t.Fatalf("apply --help printed [ERROR]: %q", stderr.String())
+	}
+}
+
+func TestCLICommandsEndToEnd(t *testing.T) {
+	repo := makeTestRepo(t)
+	homeDir := t.TempDir()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	varsPath := filepath.Join(t.TempDir(), "vars.toml")
+	binPath := filepath.Join(t.TempDir(), "podctl")
+	cfgContent := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\nbin_path = %q\n", repo, stateDir, varsPath, binPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &cliMockRunner{homeDir: homeDir}
+	prompter := &staticPrompter{val: "vault.example.test"}
+
+	runCLI := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Prompter: prompter,
+			Stdin:    strings.NewReader("stdin-data"),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		fullArgs := append([]string{"--config", cfgPath}, args...)
+		code := app.Run(context.Background(), fullArgs)
+		return code, stdout.String(), stderr.String()
+	}
+
+	// diff --json
+	code, out, errOut := runCLI("--json", "diff")
+	if code != 0 {
+		t.Fatalf("diff --json failed: code=%d stderr=%q", code, errOut)
+	}
+	var report map[string]any
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("diff --json emitted invalid JSON: %v\n%s", err, out)
+	}
+
+	// apply
+	if code, _, errOut = runCLI("apply"); code != 0 {
+		t.Fatalf("apply failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// ps --json
+	code, out, errOut = runCLI("--json", "ps")
+	if code != 0 {
+		t.Fatalf("ps --json failed: code=%d stderr=%q", code, errOut)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 || rows[0]["name"] != "vw-vw" {
+		t.Fatalf("unexpected ps JSON: %s err=%v", out, err)
+	}
+
+	// status
+	code, out, errOut = runCLI("status")
+	if code != 0 || !strings.Contains(out, "vw-vw.service") {
+		t.Fatalf("status failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+
+	// start / stop / restart
+	for _, act := range []string{"start", "stop", "restart"} {
+		if code, _, errOut = runCLI(act, "vw"); code != 0 {
+			t.Fatalf("%s failed: code=%d stderr=%q", act, code, errOut)
+		}
+	}
+
+	// logs happy path and -n 0 rejection
+	if code, _, errOut = runCLI("logs", "-n", "20", "vw"); code != 0 {
+		t.Fatalf("logs failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, _ = runCLI("logs", "-n", "0", "vw"); code == 0 {
+		t.Fatal("expected logs -n 0 to fail")
+	}
+
+	// exec
+	if code, _, errOut = runCLI("exec", "vw", "vw-vw", "--", "id"); code != 0 {
+		t.Fatalf("exec failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// secret list (and trailing arg rejection)
+	if code, out, errOut = runCLI("secret", "list", "vw"); code != 0 || !strings.Contains(out, "vw_domain") {
+		t.Fatalf("secret list failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, _, _ = runCLI("secret", "list", "vw", "extra"); code == 0 {
+		t.Fatal("expected secret list with trailing arg to fail")
+	}
+
+	// secret set honors Sensitive=false and Pattern validation
+	prompter.val = "vault.example.test"
+	if code, _, errOut = runCLI("secret", "set", "vw", "vw_domain"); code != 0 {
+		t.Fatalf("secret set valid value failed: code=%d stderr=%q", code, errOut)
+	}
+	if prompter.lastSens {
+		t.Fatal("expected secret set to honor Sensitive=false from stack.toml")
+	}
+	prompter.val = "INVALID SPACE!"
+	if code, _, _ = runCLI("secret", "set", "vw", "vw_domain"); code == 0 {
+		t.Fatal("expected secret set to reject value failing stack.toml pattern")
+	}
+
+	// volume export & import
+	archivePath := filepath.Join(t.TempDir(), "vol.tar")
+	if code, _, errOut = runCLI("volume", "export", "vw", "vw_data", archivePath); code != 0 {
+		t.Fatalf("volume export failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut = runCLI("volume", "import", "vw", "vw_data", archivePath); code != 0 {
+		t.Fatalf("volume import failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// update check --json must emit valid JSON on stdout with no [INFO] lines
+	code, out, errOut = runCLI("--json", "update", "check")
+	if code != 0 {
+		t.Fatalf("update check --json failed: code=%d stderr=%q", code, errOut)
+	}
+	if strings.Contains(out, "[INFO]") {
+		t.Fatalf("update check --json leaked [INFO] to stdout: %q", out)
+	}
+	var updResults []updater.Result
+	if err := json.Unmarshal([]byte(out), &updResults); err != nil || len(updResults) != 1 || updResults[0].Action != "would-update" {
+		t.Fatalf("unexpected update check JSON: %s err=%v", out, err)
+	}
+
+	// self-build (and trailing arg rejection)
+	if code, out, errOut = runCLI("self-build", "--skip-tests"); code != 0 || !strings.Contains(errOut, binPath) {
+		t.Fatalf("self-build failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if code, _, _ = runCLI("self-build", "extra"); code == 0 {
+		t.Fatal("expected self-build with trailing arg to fail")
+	}
+
+	// doctor (and trailing arg rejection)
+	if code, _, _ = runCLI("doctor", "extra"); code == 0 {
+		t.Fatal("expected doctor with trailing arg to fail")
+	}
+	// doctor may report /dev/net/tun missing in sandbox, so just verify JSON output is valid.
+	_, out, _ = runCLI("--json", "doctor")
+	var docChecks []map[string]any
+	if err := json.Unmarshal([]byte(out), &docChecks); err != nil || len(docChecks) == 0 {
+		t.Fatalf("doctor --json emitted invalid JSON: %v\n%s", err, out)
+	}
+
+	// remove
+	if code, _, errOut = runCLI("remove", "vw"); code != 0 {
+		t.Fatalf("remove failed: code=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestSyncReexecsRebuiltBinaryAndCleanJSON(t *testing.T) {
+	repo := makeTestRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	varsPath := filepath.Join(t.TempDir(), "vars.toml")
+	binPath := filepath.Join(t.TempDir(), "podctl")
+	cfgContent := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\nbin_path = %q\n", repo, stateDir, varsPath, binPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no Go change emits clean JSON on stdout", func(t *testing.T) {
+		runner := &cliMockRunner{homeDir: homeDir, goChanged: false}
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Prompter: &staticPrompter{val: "vault.example.test"},
+			Stdin:    strings.NewReader(""),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		code := app.Run(context.Background(), []string{"--config", cfgPath, "--json", "sync"})
+		if code != 0 {
+			t.Fatalf("sync --json failed: code=%d stderr=%q", code, stderr.String())
+		}
+		if strings.Contains(stdout.String(), "[INFO]") {
+			t.Fatalf("sync --json leaked [INFO] to stdout: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "[INFO] Synced") {
+			t.Fatalf("expected [INFO] Synced on stderr, got %q", stderr.String())
+		}
+		var report map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("sync --json emitted invalid JSON: %v\n%s", err, stdout.String())
+		}
+	})
+
+	t.Run("Go change rebuilds and re-execs new binary", func(t *testing.T) {
+		var reexecCall string
+		base := &cliMockRunner{homeDir: homeDir, goChanged: true}
+		runner := &cliMockRunner{
+			homeDir:   homeDir,
+			goChanged: true,
+			runFn: func(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == binPath {
+					reexecCall = name + " " + strings.Join(args, " ")
+					if _, err := opts.Stdout.Write([]byte(`{"changes":[]}`)); err != nil {
+						return execx.Result{}, err
+					}
+					return execx.Result{}, nil
+				}
+				return base.Run(ctx, opts, name, args...)
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Stdin:    strings.NewReader(""),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		code := app.Run(context.Background(), []string{
+			"--config", cfgPath,
+			"--repo", repo,
+			"--state-dir", stateDir,
+			"--vars", varsPath,
+			"--json",
+			"sync", "--skip-tests", "--rootful", "vw",
+		})
+		if code != 0 {
+			t.Fatalf("sync with Go change failed: code=%d stderr=%q", code, stderr.String())
+		}
+		if reexecCall == "" {
+			t.Fatal("expected rebuilt binary to be executed")
+		}
+		for _, want := range []string{"--config " + cfgPath, "--repo " + repo, "--state-dir " + stateDir, "--vars " + varsPath, "--json", "apply", "--rootful", "vw"} {
+			if !strings.Contains(reexecCall, want) {
+				t.Fatalf("expected %q in reexec args, got: %s", want, reexecCall)
+			}
+		}
+		var report map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("re-exec sync --json invalid JSON: %v\n%s", err, stdout.String())
+		}
+	})
+}
+
+func TestTTYPrompterRejectsDevNull(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer func() {
+		// Ignore close error on read-only /dev/null descriptor.
+		_ = f.Close()
+	}()
+
+	var errBuf bytes.Buffer
+	p := &TTYPrompter{In: f, Err: &errBuf}
+	if _, err := p.Prompt("vw_secret", true); err == nil {
+		t.Fatal("expected TTYPrompter to reject /dev/null via TCGETS")
+	}
+}

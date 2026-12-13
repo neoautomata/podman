@@ -1,0 +1,26 @@
+vw.{$SITE_DOMAIN} {
+	import wildcard_tls
+	import named_matchers
+	import client_cert
+
+	route {
+		@has_cert expression {http.request.tls.client.subject} != "" && {http.request.tls.client.subject} != null
+
+		handle @has_cert {
+			reverse_proxy {
+				import ts_upstream vw 80
+			}
+		}
+
+		handle @external {
+			authorize with google_auth
+			reverse_proxy {
+				import ts_upstream vw 80
+			}
+		}
+
+		reverse_proxy {
+			import ts_upstream vw 80
+		}
+	}
+}

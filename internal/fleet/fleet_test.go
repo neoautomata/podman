@@ -1,0 +1,581 @@
+package fleet
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/podctl/podctl/internal/config"
+	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/state"
+	"github.com/podctl/podctl/internal/sysuser"
+)
+
+type mockFleetRunner struct {
+	calls     []string
+	lookErr   map[string]error
+	runFn     func(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error)
+	runUserFn func(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error)
+}
+
+func (m *mockFleetRunner) LookPath(file string) (string, error) {
+	if m.lookErr != nil {
+		if err, ok := m.lookErr[file]; ok {
+			return "", err
+		}
+	}
+	return "/usr/bin/" + file, nil
+}
+
+func (m *mockFleetRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, name+" "+strings.Join(args, " "))
+	if m.runFn != nil {
+		return m.runFn(ctx, opts, name, args...)
+	}
+	switch name {
+	case "getent":
+		if len(args) >= 2 {
+			target := args[len(args)-1]
+			if target == "caddy" {
+				return execx.Result{Stdout: "caddy:x:1001:1001::/home/caddy:/usr/sbin/nologin\n"}, nil
+			}
+			if target == "vw" {
+				return execx.Result{Stdout: "vw:x:1002:1002::/home/vw:/usr/sbin/nologin\n"}, nil
+			}
+		}
+		return execx.Result{ExitCode: 2}, errors.New("exit status 2")
+	case "podman":
+		if len(args) > 0 && args[0] == "--version" {
+			return execx.Result{Stdout: "podman version 5.3.0\n"}, nil
+		}
+	case "systemctl":
+		if len(args) >= 2 && args[0] == "is-active" {
+			return execx.Result{Stdout: "active\n"}, nil
+		}
+	}
+	return execx.Result{}, nil
+}
+
+func (m *mockFleetRunner) RunAsUser(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, fmt.Sprintf("[%s] %s %s", user.Name, name, strings.Join(args, " ")))
+	if m.runUserFn != nil {
+		return m.runUserFn(ctx, user, opts, name, args...)
+	}
+	if name == "podman" && len(args) > 0 && args[0] == "ps" {
+		if user.Name == "caddy" {
+			return execx.Result{Stdout: `[{"Id":"111111111111aaaa","Names":["caddy"],"State":"running","Status":"Up 2h","Health":"healthy","Image":"docker.io/library/caddy:2"}]`}, nil
+		}
+		if user.Name == "vw" {
+			return execx.Result{Stdout: `[{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running","Status":"Up 2h","Health":"healthy","Image":"ghcr.io/tailscale/tailscale:stable"},{"Id":"333333333333cccc","Names":["vw-vw"],"State":"running","Status":"Up 2h","Health":"healthy","Image":"docker.io/vaultwarden/server:latest"}]`}, nil
+		}
+	}
+	if name == "systemctl" {
+		if strings.Contains(strings.Join(args, " "), "show") {
+			return execx.Result{Stdout: "active\nrunning\n"}, nil
+		}
+		return execx.Result{Stdout: "active\n"}, nil
+	}
+	if name == "podman" && len(args) >= 3 && args[0] == "secret" && args[1] == "inspect" {
+		return execx.Result{}, nil
+	}
+	return execx.Result{}, nil
+}
+
+func newTestManager(t *testing.T, r *mockFleetRunner) *Manager {
+	t.Helper()
+	return &Manager{
+		Runner:      r,
+		Provisioner: sysuser.NewProvisioner(r),
+		StateStore:  state.NewStore(t.TempDir()),
+	}
+}
+
+func TestPSAggregatesAcrossMultipleRootlessUsers(t *testing.T) {
+	r := &mockFleetRunner{}
+	m := newTestManager(t, r)
+
+	stacks := map[string]*config.Stack{
+		"caddy": {Name: "caddy", User: "caddy", PrimaryUnit: "caddy.service"},
+		"vw":    {Name: "vw", User: "vw", PrimaryUnit: "vw-pod.service", Secrets: []config.SecretSpec{{Name: "vw_domain"}}},
+	}
+
+	rows, err := m.PS(context.Background(), stacks, nil)
+	if err != nil {
+		t.Fatalf("PS failed: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 containers across caddy+vw, got %d: %+v", len(rows), rows)
+	}
+	if rows[0].User != "caddy" || rows[1].User != "vw" || rows[2].User != "vw" {
+		t.Fatalf("unexpected container user aggregation: %+v", rows)
+	}
+
+	statuses, err := m.Status(context.Background(), stacks, nil)
+	if err != nil || len(statuses) != 2 || statuses[0].Active != "active" {
+		t.Fatalf("unexpected statuses: %+v err=%v", statuses, err)
+	}
+	// Verify system-level systemctl was used for delayed podctl-update timer.
+	joinedCalls := strings.Join(r.calls, "\n")
+	if !strings.Contains(joinedCalls, "systemctl is-active podctl-update-caddy.timer") {
+		t.Fatalf("expected system systemctl query for podctl-update timer, got:\n%s", joinedCalls)
+	}
+
+	secList, err := m.SecretList(context.Background(), stacks["vw"])
+	if err != nil || len(secList) != 1 || !secList[0].Exists {
+		t.Fatalf("unexpected secret list: %+v err=%v", secList, err)
+	}
+
+	if err := m.Control(context.Background(), stacks["vw"], "restart"); err != nil {
+		t.Fatalf("Control restart failed: %v", err)
+	}
+	if err := m.Control(context.Background(), stacks["vw"], "invalid"); err == nil {
+		t.Fatal("expected error for invalid control action")
+	}
+}
+
+func TestEmptyPSAndStatusSerializeAsJSONArray(t *testing.T) {
+	r := &mockFleetRunner{}
+	m := newTestManager(t, r)
+	stacks := map[string]*config.Stack{
+		"unprovisioned": {Name: "unprovisioned", User: "missinguser", PrimaryUnit: "app.service"},
+	}
+
+	rows, err := m.PS(context.Background(), stacks, nil)
+	if err != nil {
+		t.Fatalf("PS failed: %v", err)
+	}
+	b, err := json.Marshal(rows)
+	if err != nil || string(b) != "[]" {
+		t.Fatalf("expected empty PS JSON [], got %q err=%v", string(b), err)
+	}
+
+	statuses, err := m.Status(context.Background(), stacks, nil)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	b, err = json.Marshal(statuses)
+	if err != nil || string(b) != "[]" {
+		t.Fatalf("expected empty Status JSON [], got %q err=%v", string(b), err)
+	}
+}
+
+func TestResolveTargetsReturnsLookupError(t *testing.T) {
+	r := &mockFleetRunner{
+		runFn: func(_ context.Context, _ execx.RunOptions, name string, _ ...string) (execx.Result, error) {
+			if name == "getent" {
+				return execx.Result{ExitCode: 1}, errors.New("getent internal failure")
+			}
+			return execx.Result{}, nil
+		},
+	}
+	m := newTestManager(t, r)
+	stacks := map[string]*config.Stack{
+		"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service"},
+	}
+	if _, err := m.PS(context.Background(), stacks, nil); err == nil {
+		t.Fatal("expected lookup error to propagate instead of being swallowed")
+	}
+}
+
+func TestStatusTimerModesAndErrors(t *testing.T) {
+	t.Run("podman mode queries user timer and handles inactive exit 3", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		r.runUserFn = func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "systemctl" && strings.Contains(strings.Join(args, " "), "is-active") {
+				return execx.Result{Stdout: "inactive\n", ExitCode: 3}, errors.New("exit status 3")
+			}
+			if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
+				return execx.Result{Stdout: "active\nrunning\n"}, nil
+			}
+			return execx.Result{}, nil
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "podman"}},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Timer != "inactive" || got[0].TimerUnit != "podman-auto-update.timer" {
+			t.Fatalf("unexpected status: %+v", got)
+		}
+	})
+
+	t.Run("system timer execution error propagates", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		r.runFn = func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "getent" {
+				return execx.Result{Stdout: "vw:x:1002:1002::/home/vw:/usr/sbin/nologin\n"}, nil
+			}
+			if name == "systemctl" {
+				return execx.Result{ExitCode: 1}, errors.New("dbus unavailable")
+			}
+			return execx.Result{}, nil
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
+		}
+		if _, err := m.Status(context.Background(), stacks, nil); err == nil {
+			t.Fatal("expected systemctl error to propagate")
+		}
+	})
+
+	t.Run("systemctl show error propagates", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		r.runUserFn = func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
+				return execx.Result{ExitCode: 1}, errors.New("runuser failed")
+			}
+			return execx.Result{}, nil
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "none"}},
+		}
+		if _, err := m.Status(context.Background(), stacks, nil); err == nil {
+			t.Fatal("expected systemctl show error to propagate")
+		}
+	})
+
+	t.Run("cancelled context returns error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		m := newTestManager(t, &mockFleetRunner{})
+		if _, err := m.Status(ctx, map[string]*config.Stack{}, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestPSErrorPaths(t *testing.T) {
+	stacks := map[string]*config.Stack{
+		"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service"},
+	}
+
+	t.Run("podman ps command error", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				return execx.Result{ExitCode: 125}, errors.New("podman failed")
+			},
+		}
+		m := newTestManager(t, r)
+		if _, err := m.PS(context.Background(), stacks, nil); err == nil {
+			t.Fatal("expected PS error")
+		}
+	})
+
+	t.Run("invalid JSON from podman ps", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				return execx.Result{Stdout: "{bad-json"}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		if _, err := m.PS(context.Background(), stacks, nil); err == nil {
+			t.Fatal("expected JSON parse error")
+		}
+	})
+}
+
+func TestLogsBuildsJournalctlArgs(t *testing.T) {
+	r := &mockFleetRunner{}
+	m := newTestManager(t, r)
+	st := &config.Stack{
+		Name:  "vw",
+		User:  "vw",
+		Units: []string{"vw-internal.network", "vw-ts.container", "vw-vw.container"},
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := m.Logs(context.Background(), st, "", true, 50, "1h ago", &out, &errBuf); err != nil {
+		t.Fatalf("Logs stack-wide failed: %v", err)
+	}
+	wantAll := "[vw] journalctl --user -u vw-ts.service -u vw-vw.service -f -n 50 --since 1h ago"
+	if got := r.calls[len(r.calls)-1]; got != wantAll {
+		t.Fatalf("unexpected journalctl call:\ngot:  %s\nwant: %s", got, wantAll)
+	}
+
+	if err := m.Logs(context.Background(), st, "vw-vw", false, 10, "", &out, &errBuf); err != nil {
+		t.Fatalf("Logs single container failed: %v", err)
+	}
+	wantOne := "[vw] journalctl --user -u vw-vw.service -n 10"
+	if got := r.calls[len(r.calls)-1]; got != wantOne {
+		t.Fatalf("unexpected single-container journalctl call:\ngot:  %s\nwant: %s", got, wantOne)
+	}
+}
+
+func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
+	r := &mockFleetRunner{}
+	m := newTestManager(t, r)
+	st := &config.Stack{Name: "vw", User: "vw"}
+
+	var out, errBuf bytes.Buffer
+	if err := m.Exec(context.Background(), st, "vw-vw", []string{"sh", "-c", "cat"}, strings.NewReader("hi"), &out, &errBuf); err != nil {
+		t.Fatalf("Exec with stdin failed: %v", err)
+	}
+	wantWithStdin := "[vw] podman exec -i vw-vw sh -c cat"
+	if got := r.calls[len(r.calls)-1]; got != wantWithStdin {
+		t.Fatalf("expected -i flag with stdin:\ngot:  %s\nwant: %s", got, wantWithStdin)
+	}
+
+	if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("Exec without stdin failed: %v", err)
+	}
+	wantNoStdin := "[vw] podman exec vw-vw id"
+	if got := r.calls[len(r.calls)-1]; got != wantNoStdin {
+		t.Fatalf("did not expect -i flag without stdin:\ngot:  %s\nwant: %s", got, wantNoStdin)
+	}
+
+	if err := m.Exec(context.Background(), st, "vw-vw", nil, nil, &out, &errBuf); err == nil {
+		t.Fatal("expected error for empty exec command")
+	}
+}
+
+func TestSecretListAndSet(t *testing.T) {
+	st := &config.Stack{
+		Name:    "vw",
+		User:    "vw",
+		Secrets: []config.SecretSpec{{Name: "present"}, {Name: "absent"}},
+	}
+
+	t.Run("distinguishes missing secret from execution failure", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, _ string, args ...string) (execx.Result, error) {
+				if len(args) == 3 && args[2] == "absent" {
+					return execx.Result{ExitCode: 125, Stderr: "Error: no such secret: absent"}, errors.New("exit status 125")
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		got, err := m.SecretList(context.Background(), st)
+		if err != nil {
+			t.Fatalf("SecretList failed: %v", err)
+		}
+		if len(got) != 2 || !got[0].Exists || got[1].Exists {
+			t.Fatalf("unexpected SecretList result: %+v", got)
+		}
+	})
+
+	t.Run("propagates runuser failure", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				return execx.Result{ExitCode: 126, Stderr: "runuser: permission denied"}, errors.New("exit status 126")
+			},
+		}
+		m := newTestManager(t, r)
+		if _, err := m.SecretList(context.Background(), st); err == nil {
+			t.Fatal("expected runuser failure to propagate")
+		}
+	})
+
+	t.Run("SecretSet streams value on stdin", func(t *testing.T) {
+		var captured string
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				data, err := io.ReadAll(opts.Stdin)
+				if err != nil {
+					return execx.Result{}, err
+				}
+				captured = string(data)
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		if err := m.SecretSet(context.Background(), st, "present", "s3cr3t"); err != nil {
+			t.Fatalf("SecretSet failed: %v", err)
+		}
+		if captured != "s3cr3t" {
+			t.Fatalf("expected secret streamed on stdin, got %q", captured)
+		}
+	})
+}
+
+func TestVolumeExportHardening(t *testing.T) {
+	st := &config.Stack{Name: "vw", User: "vw"}
+
+	t.Run("happy path atomic 0600 export", func(t *testing.T) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "vol.tar")
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
+				if strings.Join(args, " ") != "volume export -- vw_data" {
+					return execx.Result{}, fmt.Errorf("unexpected args: %v", args)
+				}
+				_, err := opts.Stdout.Write([]byte("tar-archive-bytes"))
+				return execx.Result{}, err
+			},
+		}
+		m := newTestManager(t, r)
+		if err := m.VolumeExport(context.Background(), st, "vw_data", dst); err != nil {
+			t.Fatalf("VolumeExport failed: %v", err)
+		}
+		data, err := os.ReadFile(dst)
+		if err != nil || string(data) != "tar-archive-bytes" {
+			t.Fatalf("unexpected export contents: %q err=%v", string(data), err)
+		}
+		info, err := os.Stat(dst)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 mode, got %v err=%v", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("rejects invalid volume names and symlink targets", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real.tar")
+		if err := os.WriteFile(realFile, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symFile := filepath.Join(dir, "link.tar")
+		if err := os.Symlink(realFile, symFile); err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t, &mockFleetRunner{})
+
+		for _, badVol := range []string{"", "-flag", "--output=x", "a/b"} {
+			if err := m.VolumeExport(context.Background(), st, badVol, filepath.Join(dir, "out.tar")); err == nil {
+				t.Fatalf("expected error for volume name %q", badVol)
+			}
+		}
+		if err := m.VolumeExport(context.Background(), st, "vw_data", symFile); err == nil {
+			t.Fatal("expected error for symlink export target")
+		}
+		if err := m.VolumeExport(context.Background(), st, "vw_data", dir); err == nil {
+			t.Fatal("expected error for directory export target")
+		}
+	})
+
+	t.Run("cleans up temp file on export failure", func(t *testing.T) {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "failed.tar")
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if _, err := opts.Stdout.Write([]byte("partial")); err != nil {
+					return execx.Result{ExitCode: 1}, err
+				}
+				return execx.Result{ExitCode: 1}, errors.New("podman export failed")
+			},
+		}
+		m := newTestManager(t, r)
+		if err := m.VolumeExport(context.Background(), st, "vw_data", dst); err == nil {
+			t.Fatal("expected export failure")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected temp file cleanup, found leftover entries: %v", entries)
+		}
+	})
+}
+
+func TestVolumeImportHardening(t *testing.T) {
+	st := &config.Stack{Name: "vw", User: "vw"}
+
+	t.Run("happy path streams regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "in.tar")
+		if err := os.WriteFile(src, []byte("archive-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var captured string
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
+				if strings.Join(args, " ") != "volume import -- vw_data -" {
+					return execx.Result{}, fmt.Errorf("unexpected args: %v", args)
+				}
+				b, err := io.ReadAll(opts.Stdin)
+				captured = string(b)
+				return execx.Result{}, err
+			},
+		}
+		m := newTestManager(t, r)
+		if err := m.VolumeImport(context.Background(), st, "vw_data", src); err != nil {
+			t.Fatalf("VolumeImport failed: %v", err)
+		}
+		if captured != "archive-data" {
+			t.Fatalf("unexpected imported bytes: %q", captured)
+		}
+	})
+
+	t.Run("rejects symlink, FIFO, and invalid volume names", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "real.tar")
+		if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(dir, "sym.tar")
+		if err := os.Symlink(src, sym); err != nil {
+			t.Fatal(err)
+		}
+		fifo := filepath.Join(dir, "pipe.tar")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("mkfifo failed: %v", err)
+		}
+
+		m := newTestManager(t, &mockFleetRunner{})
+		if err := m.VolumeImport(context.Background(), st, "-bad", src); err == nil {
+			t.Fatal("expected error for flag-like volume name")
+		}
+		if err := m.VolumeImport(context.Background(), st, "a/b", src); err == nil {
+			t.Fatal("expected error for slash in volume name")
+		}
+		if err := m.VolumeImport(context.Background(), st, "vw_data", sym); err == nil {
+			t.Fatal("expected error for symlink input")
+		}
+		if err := m.VolumeImport(context.Background(), st, "vw_data", fifo); err == nil {
+			t.Fatal("expected error for FIFO input")
+		}
+	})
+}
+
+func TestDoctorAndParsePodmanMajor(t *testing.T) {
+	r := &mockFleetRunner{
+		lookErr: map[string]error{"runuser": errors.New("not found")},
+	}
+	m := newTestManager(t, r)
+	checks := m.Doctor(context.Background())
+	if len(checks) < 10 {
+		t.Fatalf("expected at least 10 doctor checks, got %d", len(checks))
+	}
+	foundRunuserFail := false
+	foundPodmanOK := false
+	for _, c := range checks {
+		if c.Name == "cmd:runuser" && !c.OK {
+			foundRunuserFail = true
+		}
+		if c.Name == "podman-version" && c.OK {
+			foundPodmanOK = true
+		}
+	}
+	if !foundRunuserFail || !foundPodmanOK {
+		t.Fatalf("unexpected doctor checks: %+v", checks)
+	}
+
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"podman version 5.3.0", 5},
+		{"podman version 4.9.3", 4},
+		{"5.0.0-rc1", 5},
+		{"no version here", 0},
+		{"", 0},
+	}
+	for _, tc := range cases {
+		if got := parsePodmanMajor(tc.in); got != tc.want {
+			t.Errorf("parsePodmanMajor(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}

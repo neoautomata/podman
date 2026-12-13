@@ -1,0 +1,254 @@
+// Package sysuser provisions and hardens dedicated Linux users for rootless Podman stacks.
+package sysuser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/podctl/podctl/internal/config"
+	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/fsutil"
+)
+
+const (
+	subIDBlockSize = 65536
+	subIDMinStart  = 100000
+)
+
+// Provisioner creates and hardens rootless service accounts.
+type Provisioner struct {
+	Runner     execx.Runner
+	SubUIDFile string
+	SubGIDFile string
+}
+
+// NewProvisioner returns a Provisioner using standard /etc/subuid and /etc/subgid paths.
+func NewProvisioner(runner execx.Runner) *Provisioner {
+	return &Provisioner{
+		Runner:     runner,
+		SubUIDFile: "/etc/subuid",
+		SubGIDFile: "/etc/subgid",
+	}
+}
+
+// Lookup reads an existing user account via getent passwd.
+func (p *Provisioner) Lookup(ctx context.Context, username string) (execx.TargetUser, bool, error) {
+	// Run returns a value Result with ExitCode populated even when err is non-nil.
+	// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
+	res, err := p.Runner.Run(ctx, execx.RunOptions{}, "getent", "passwd", "--", username)
+	if err != nil {
+		if res.ExitCode == 2 {
+			return execx.TargetUser{}, false, nil
+		}
+		return execx.TargetUser{}, false, fmt.Errorf("lookup user %s: %w", username, err)
+	}
+	user, err := ParsePasswdEntry(res.Stdout)
+	if err != nil {
+		return execx.TargetUser{}, false, fmt.Errorf("parse passwd entry for %s: %w", username, err)
+	}
+	return user, true, nil
+}
+
+// ParsePasswdEntry parses one colon-delimited passwd line into a TargetUser.
+func ParsePasswdEntry(line string) (execx.TargetUser, error) {
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(line), "\n")
+	firstLine = strings.TrimRight(firstLine, "\r")
+	fields := strings.Split(firstLine, ":")
+	if len(fields) < 6 {
+		return execx.TargetUser{}, fmt.Errorf("malformed passwd entry: %q", line)
+	}
+	uid, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return execx.TargetUser{}, fmt.Errorf("invalid UID %q: %w", fields[2], err)
+	}
+	gid, err := strconv.Atoi(fields[3])
+	if err != nil {
+		return execx.TargetUser{}, fmt.Errorf("invalid GID %q: %w", fields[3], err)
+	}
+	if uid < 0 || gid < 0 || fields[0] == "" || fields[5] == "" {
+		return execx.TargetUser{}, fmt.Errorf("invalid passwd entry: %q", firstLine)
+	}
+	return execx.TargetUser{
+		Name: fields[0],
+		UID:  uid,
+		GID:  gid,
+		Home: fields[5],
+	}, nil
+}
+
+// Ensure idempotently creates, hardens, allocates subids for, lingers, and starts
+// user@<uid>.service for a dedicated rootless account.
+func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool) (execx.TargetUser, error) {
+	if rootful {
+		return execx.TargetUser{
+			Name: "root",
+			UID:  0,
+			GID:  0,
+			Home: "/root",
+		}, nil
+	}
+
+	if err := config.ValidateUsername(username); err != nil {
+		return execx.TargetUser{}, err
+	}
+
+	user, exists, err := p.Lookup(ctx, username)
+	if err != nil {
+		return execx.TargetUser{}, err
+	}
+
+	created := false
+	if !exists {
+		shell := findNologinShell()
+		_, err := p.Runner.Run(ctx, execx.RunOptions{},
+			"useradd",
+			"--create-home",
+			"--shell", shell,
+			"--comment", fmt.Sprintf("podctl rootless service user (%s)", username),
+			"--", username,
+		)
+		if err != nil {
+			return execx.TargetUser{}, fmt.Errorf("create user %s: %w", username, err)
+		}
+		created = true
+		user, exists, err = p.Lookup(ctx, username)
+		if err != nil {
+			return execx.TargetUser{}, err
+		}
+		if !exists {
+			return execx.TargetUser{}, fmt.Errorf("user %s not found after creation", username)
+		}
+	}
+
+	if user.UID == 0 {
+		return execx.TargetUser{}, fmt.Errorf("target user %s must not have UID 0", username)
+	}
+	if err := fsutil.ValidateTargetHome(user.Home); err != nil {
+		return execx.TargetUser{}, err
+	}
+
+	if created {
+		if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "passwd", "-l", "--", username); err != nil {
+			return execx.TargetUser{}, fmt.Errorf("lock password for %s: %w", username, err)
+		}
+		if err := os.Chmod(user.Home, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return execx.TargetUser{}, fmt.Errorf("restrict home directory %s: %w", user.Home, err)
+		}
+	} else if _, err := os.Stat(user.Home); errors.Is(err, fs.ErrNotExist) {
+		_, err = p.Runner.Run(ctx, execx.RunOptions{},
+			"install", "-d",
+			"-o", strconv.Itoa(user.UID),
+			"-g", strconv.Itoa(user.GID),
+			"-m", "0700",
+			"--", user.Home,
+		)
+		if err != nil {
+			return execx.TargetUser{}, fmt.Errorf("create missing home directory %s: %w", user.Home, err)
+		}
+	}
+
+	if err := p.ensureSubIDs(ctx, user); err != nil {
+		return execx.TargetUser{}, err
+	}
+	if err := p.ensureLinger(ctx, user.Name); err != nil {
+		return execx.TargetUser{}, err
+	}
+	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "systemctl", "start", fmt.Sprintf("user@%d.service", user.UID)); err != nil {
+		return execx.TargetUser{}, fmt.Errorf("start user systemd manager for %s: %w", user.Name, err)
+	}
+
+	return user, nil
+}
+
+func (p *Provisioner) ensureSubIDs(ctx context.Context, user execx.TargetUser) error {
+	if err := p.ensureSubIDFile(ctx, p.SubUIDFile, "--add-subuids", user); err != nil {
+		return err
+	}
+	return p.ensureSubIDFile(ctx, p.SubGIDFile, "--add-subgids", user)
+}
+
+func (p *Provisioner) ensureSubIDFile(ctx context.Context, filePath, flag string, user execx.TargetUser) error {
+	present, nextStart, err := InspectSubIDFile(filePath, user.Name, user.UID)
+	if err != nil {
+		return err
+	}
+	if present {
+		return nil
+	}
+	end := int64(nextStart) + subIDBlockSize - 1
+	if nextStart < 0 || end > math.MaxUint32 {
+		return fmt.Errorf("subid range %d-%d exceeds uint32 maximum for %s", nextStart, end, user.Name)
+	}
+	rangeArg := fmt.Sprintf("%d-%d", nextStart, end)
+	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "usermod", flag, rangeArg, "--", user.Name); err != nil {
+		return fmt.Errorf("allocate %s %s for %s: %w", flag, rangeArg, user.Name, err)
+	}
+	return nil
+}
+
+// InspectSubIDFile reports whether username or uid already has a range and computes
+// the next non-overlapping starting ID.
+func InspectSubIDFile(filePath, username string, uid int) (bool, int, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, subIDMinStart, nil
+		}
+		return false, 0, fmt.Errorf("read %s: %w", filePath, err)
+	}
+	uidStr := strconv.Itoa(uid)
+	maxEnd := subIDMinStart
+	found := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) < 3 {
+			continue
+		}
+		start, err1 := strconv.Atoi(parts[1])
+		count, err2 := strconv.Atoi(parts[2])
+		if err1 == nil && err2 == nil && start >= 0 && count > 0 {
+			if (parts[0] == username || parts[0] == uidStr) && count >= subIDBlockSize {
+				found = true
+			}
+			end := int64(start) + int64(count)
+			if end > int64(math.MaxInt) {
+				return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
+			}
+			if int(end) > maxEnd {
+				maxEnd = int(end)
+			}
+		}
+	}
+	return found, maxEnd, nil
+}
+
+func (p *Provisioner) ensureLinger(ctx context.Context, username string) error {
+	res, err := p.Runner.Run(ctx, execx.RunOptions{}, "loginctl", "show-user", "-p", "Linger", "--value", "--", username)
+	if err == nil && execx.TrimOutput(res.Stdout) == "yes" {
+		return nil
+	}
+	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "loginctl", "enable-linger", "--", username); err != nil {
+		return fmt.Errorf("enable lingering for %s: %w", username, err)
+	}
+	return nil
+}
+
+func findNologinShell() string {
+	for _, candidate := range []string{"/usr/sbin/nologin", "/sbin/nologin"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return filepath.Clean(candidate)
+		}
+	}
+	return "/bin/false"
+}

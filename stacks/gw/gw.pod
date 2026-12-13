@@ -1,0 +1,10 @@
+[Unit]
+Description=Pod for Caddy reverse proxy gateway
+
+[Pod]
+PodName=gw
+PublishPort=8080:80
+PublishPort=8443:443
+
+[Install]
+WantedBy=multi-user.target default.target

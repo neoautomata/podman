@@ -1,0 +1,394 @@
+package oci
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func writeResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if _, err := io.WriteString(w, body); err != nil {
+		t.Errorf("write test response: %v", err)
+	}
+}
+
+func writeResponsef(t *testing.T, w http.ResponseWriter, format string, args ...any) {
+	t.Helper()
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		t.Errorf("write test response: %v", err)
+	}
+}
+
+func TestClientSelectEligibleWithAuthPaginationAndMultiArch(t *testing.T) {
+	const (
+		digestTooNew = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		digestExact  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		platDigest   = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+		cfgNew       = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		cfgExact     = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+	)
+
+	var tokenHits atomic.Int32
+	var sawPageSize atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			writeResponse(t, w, `{"token":"test-bearer-token"}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer test-bearer-token" {
+			w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry",scope="repository:org/app:pull"`, srv.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		switch r.URL.Path {
+		case "/v2/org/app/tags/list":
+			if r.URL.Query().Get("page") == "2" {
+				writeResponse(t, w, `{"tags":["v1.10.0","v1.9.5","latest","unstable"]}`)
+				return
+			}
+			if r.URL.Query().Get("n") == "1000" {
+				sawPageSize.Store(true)
+			}
+			w.Header().Set("Link", `</v2/org/app/tags/list?page=2>; rel="next"`)
+			writeResponse(t, w, `{"tags":["v1.8.0","v1.11.0"]}`)
+
+		case "/v2/org/app/manifests/v1.11.0":
+			// Single-arch manifest, 6d23h59m59s old (1 second too new).
+			w.Header().Set("Docker-Content-Digest", digestTooNew)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfgNew)
+
+		case "/v2/org/app/manifests/v1.10.0":
+			// Multi-arch OCI index, exact 7d old -> must be selected over v1.9.5.
+			w.Header().Set("Docker-Content-Digest", digestExact)
+			writeResponsef(t, w, `{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"amd64"}}]}`, platDigest)
+
+		case "/v2/org/app/manifests/" + platDigest:
+			w.Header().Set("Docker-Content-Digest", platDigest)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfgExact)
+
+		case "/v2/org/app/blobs/" + cfgNew:
+			writeResponse(t, w, `{"created":"2026-12-05T00:00:01Z"}`)
+
+		case "/v2/org/app/blobs/" + cfgExact:
+			writeResponse(t, w, `{"created":"2026-12-05T00:00:00Z"}`)
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	client := &Client{
+		HTTPClient: srv.Client(),
+		Scheme:     "http",
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+	}
+
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	cand, err := client.SelectEligible(context.Background(), host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("SelectEligible failed: %v", err)
+	}
+	if cand.Tag != "v1.10.0" || cand.Digest != digestExact {
+		t.Fatalf("unexpected candidate: %+v", cand)
+	}
+	if !sawPageSize.Load() {
+		t.Fatal("expected tags/list request to include n=1000")
+	}
+	if got := tokenHits.Load(); got != 1 {
+		t.Fatalf("expected 1 cached token fetch, got %d", got)
+	}
+}
+
+func TestNewClientAndRedirectPolicy(t *testing.T) {
+	c := NewClient()
+	if c.HTTPClient == nil {
+		t.Fatal("NewClient returned nil HTTPClient")
+	}
+	if c.HTTPClient.Timeout != 30*time.Second {
+		t.Fatalf("expected 30s timeout, got %s", c.HTTPClient.Timeout)
+	}
+	if c.HTTPClient.CheckRedirect == nil {
+		t.Fatal("NewClient did not configure CheckRedirect")
+	}
+	if c.Scheme != "https" || c.TargetOS != "linux" {
+		t.Fatalf("unexpected client defaults: %+v", c)
+	}
+
+	httpsReq, err := http.NewRequest(http.MethodGet, "https://registry.example/v2/org/app/blobs/sha256:abc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpsReq.Header.Set("Authorization", "Bearer secret")
+
+	downgradeReq, err := http.NewRequest(http.MethodGet, "http://registry.example/blob", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HTTPClient.CheckRedirect(downgradeReq, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected HTTPS to HTTP downgrade redirect to fail")
+	}
+
+	crossHostReq, err := http.NewRequest(http.MethodGet, "https://cdn.example/blob", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossHostReq.Header.Set("Authorization", "Bearer secret")
+	if err := c.HTTPClient.CheckRedirect(crossHostReq, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("expected cross-host HTTPS redirect to succeed: %v", err)
+	}
+	if got := crossHostReq.Header.Get("Authorization"); got != "" {
+		t.Fatalf("expected Authorization header stripped on cross-host redirect, got %q", got)
+	}
+
+	sameHostReq, err := http.NewRequest(http.MethodGet, "https://registry.example/v2/other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHostReq.Header.Set("Authorization", "Bearer secret")
+	if err := c.HTTPClient.CheckRedirect(sameHostReq, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("expected same-host HTTPS redirect to succeed: %v", err)
+	}
+	if got := sameHostReq.Header.Get("Authorization"); got != "Bearer secret" {
+		t.Fatalf("expected Authorization header kept on same-host redirect, got %q", got)
+	}
+}
+
+func TestClientNilHTTPClientWithBearerAuth(t *testing.T) {
+	const (
+		digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		cfg    = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			writeResponse(t, w, `{"access_token":"nil-client-token"}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer nil-client-token" {
+			// Include leading whitespace to test trimmed challenge slicing.
+			w.Header().Set("Www-Authenticate", fmt.Sprintf(`   Bearer realm="%s/token",service="reg"`, srv.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/org/app/tags/list":
+			writeResponse(t, w, `{"tags":["v1.0.0"]}`)
+		case "/v2/org/app/manifests/v1.0.0":
+			w.Header().Set("Docker-Content-Digest", digest)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg)
+		case "/v2/org/app/blobs/" + cfg:
+			writeResponse(t, w, `{"created":"2026-12-01T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	client := &Client{
+		Scheme:     "http",
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+	}
+
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	cand, err := client.SelectEligible(context.Background(), host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, 24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("SelectEligible with nil HTTPClient failed: %v", err)
+	}
+	if cand.Tag != "v1.0.0" || cand.Digest != digest {
+		t.Fatalf("unexpected candidate: %+v", cand)
+	}
+}
+
+func TestParseRepo(t *testing.T) {
+	validCases := []struct {
+		repo     string
+		wantHost string
+		wantPath string
+	}{
+		{repo: "nginx", wantHost: "registry-1.docker.io", wantPath: "library/nginx"},
+		{repo: "vaultwarden/server", wantHost: "registry-1.docker.io", wantPath: "vaultwarden/server"},
+		{repo: "docker.io/vaultwarden/server", wantHost: "registry-1.docker.io", wantPath: "vaultwarden/server"},
+		{repo: "docker.io/nginx", wantHost: "registry-1.docker.io", wantPath: "library/nginx"},
+		{repo: "index.docker.io/nginx", wantHost: "registry-1.docker.io", wantPath: "library/nginx"},
+		{repo: "ghcr.io/tailscale/tailscale", wantHost: "ghcr.io", wantPath: "tailscale/tailscale"},
+		{repo: "localhost/myapp", wantHost: "localhost", wantPath: "myapp"},
+		{repo: "localhost:5000/org/app", wantHost: "localhost:5000", wantPath: "org/app"},
+		{repo: "127.0.0.1:5000/org/app", wantHost: "127.0.0.1:5000", wantPath: "org/app"},
+	}
+	for _, tc := range validCases {
+		host, path, err := ParseRepo(tc.repo)
+		if err != nil {
+			t.Errorf("ParseRepo(%q) returned error: %v", tc.repo, err)
+			continue
+		}
+		if host != tc.wantHost || path != tc.wantPath {
+			t.Errorf("ParseRepo(%q) = (%q, %q), want (%q, %q)", tc.repo, host, path, tc.wantHost, tc.wantPath)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"ghcr.io/",
+		"docker.io/",
+		"localhost:5000/",
+		"vaultwarden/server:latest",
+		"nginx:1.25",
+		"ghcr.io/org/app?foo=1",
+		"ghcr.io/org/app#frag",
+		"ghcr.io/org/../secret",
+		"../secret",
+		"ghcr.io/org//app",
+		"ghcr.io/org/app@sha256:abc",
+		"/org/app",
+		":5000/org/app",
+	}
+	for _, repo := range invalidCases {
+		if host, path, err := ParseRepo(repo); err == nil {
+			t.Errorf("ParseRepo(%q) succeeded with (%q, %q), want error", repo, host, path)
+		}
+	}
+}
+
+func TestParseNextLinkSecurity(t *testing.T) {
+	got, err := parseNextLink(`</v2/org/app/tags/list?page=2>; rel="next"`, "https", "ghcr.io")
+	if err != nil || got != "https://ghcr.io/v2/org/app/tags/list?page=2" {
+		t.Fatalf("unexpected relative link parse: got=%q err=%v", got, err)
+	}
+
+	got, err = parseNextLink(`<https://ghcr.io/v2/org/app/tags/list?page=2>; rel="next"`, "https", "ghcr.io")
+	if err != nil || got != "https://ghcr.io/v2/org/app/tags/list?page=2" {
+		t.Fatalf("unexpected same-host link parse: got=%q err=%v", got, err)
+	}
+
+	badLinks := []string{
+		`<https://evil.example/v2/org/app/tags/list?page=2>; rel="next"`,
+		`<http://ghcr.io/v2/org/app/tags/list?page=2>; rel="next"`,
+		`<//evil.example/v2/org/app/tags/list?page=2>; rel="next"`,
+		`<https://user@ghcr.io/v2/org/app/tags/list?page=2>; rel="next"`,
+		`<relative/path>; rel="next"`,
+	}
+	for _, hdr := range badLinks {
+		if next, err := parseNextLink(hdr, "https", "ghcr.io"); err == nil {
+			t.Errorf("parseNextLink(%q) succeeded with %q, want error", hdr, next)
+		}
+	}
+}
+
+func TestFetchBearerTokenRealmValidation(t *testing.T) {
+	c := &Client{Scheme: "https"}
+	badChallenges := []string{
+		`Basic realm="https://auth.example/token"`,
+		`Bearer realm="http://auth.example/token"`,
+		`Bearer realm="/token"`,
+		`Bearer realm="https://user:pass@auth.example/token"`,
+	}
+	for _, ch := range badChallenges {
+		if _, err := c.fetchBearerToken(context.Background(), ch); err == nil {
+			t.Errorf("fetchBearerToken(%q) succeeded, want error", ch)
+		}
+	}
+}
+
+func TestListTagsRejectsTooManyPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `</v2/org/app/tags/list?page=next>; rel="next"`)
+		writeResponse(t, w, `{"tags":["v1.0.0"]}`)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+	if _, err := c.listTags(context.Background(), u.Host, "org/app", make(map[string]string)); err == nil {
+		t.Fatal("expected error when tags list exceeds maxTagListPages")
+	}
+}
+
+func TestInspectTagRejectsInvalidDigests(t *testing.T) {
+	const validDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	var badPathCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/org/app/manifests/v1.0.0":
+			w.Header().Set("Docker-Content-Digest", validDigest)
+			writeResponse(t, w, `{"manifests":[{"digest":"../evil","platform":{"os":"linux","architecture":"amd64"}}]}`)
+		case "/v2/org/app/manifests/v2.0.0":
+			w.Header().Set("Docker-Content-Digest", validDigest)
+			writeResponse(t, w, `{"config":{"digest":"../etc/passwd"}}`)
+		default:
+			badPathCalled.Store(true)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{
+		HTTPClient: srv.Client(),
+		Scheme:     "http",
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+	}
+
+	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v1.0.0", nil); err == nil {
+		t.Fatal("expected error for invalid platform digest")
+	}
+	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v2.0.0", nil); err == nil {
+		t.Fatal("expected error for invalid config digest")
+	}
+	if badPathCalled.Load() {
+		t.Fatal("registry client requested URL built from invalid digest")
+	}
+}
+
+func TestReadBodyLimitedAndContextCancel(t *testing.T) {
+	if _, err := readBodyLimited(strings.NewReader("123456"), 5); err == nil {
+		t.Fatal("expected oversized response error")
+	}
+	got, err := readBodyLimited(strings.NewReader("12345"), 5)
+	if err != nil || string(got) != "12345" {
+		t.Fatalf("unexpected readBodyLimited result: %q err=%v", string(got), err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/org/app/tags/list" {
+			writeResponse(t, w, `{"tags":["v1.0.0","v1.1.0"]}`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+	if _, err := c.SelectEligible(ctx, host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, time.Hour, time.Now()); err == nil {
+		t.Fatal("expected error for cancelled context")
+	}
+}

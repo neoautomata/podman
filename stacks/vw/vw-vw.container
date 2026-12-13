@@ -1,0 +1,43 @@
+[Unit]
+Description=VaultWarden Server
+After=vw-ts.service
+Wants=vw-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vw-vw
+Image=docker.io/vaultwarden/server:latest
+Pull=missing
+Pod=vw.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+# Allow VaultWarden to bind to port 80 in rootful mode.
+AddCapability=NET_BIND_SERVICE
+
+# Storage
+Volume=vw-data.volume:/data:Z
+
+# Secrets
+Secret=vw_admin_token,type=env,target=ADMIN_TOKEN
+Secret=vw_domain,type=env,target=DOMAIN
+
+# Environment
+Environment=SIGNUPS_ALLOWED=false
+
+# Health
+HealthCmd=/healthcheck.sh
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

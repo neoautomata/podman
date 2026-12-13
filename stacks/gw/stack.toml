@@ -1,0 +1,143 @@
+name = "gw"
+description = "Caddy reverse proxy gateway with CoreDNS, Tailscale, and WireGuard"
+user = "gw"
+rootful = false
+primary_unit = "gw-pod.service"
+
+units = [
+  "gw.pod",
+  "caddy-custom.build.tmpl",
+  "caddy-custom.containerfile",
+  "gw-caddy-data.volume",
+  "gw-caddy-config.volume",
+  "gw-ts-state.volume",
+  "gw-caddy.container.tmpl",
+  "gw-dns.container.tmpl",
+  "gw-ts.container",
+  "gw-wg.container.tmpl",
+]
+
+[[port_redirects]]
+protocol = "tcp"
+from_port = 80
+to_port = 8080
+
+[[port_redirects]]
+protocol = "tcp"
+from_port = 443
+to_port = 8443
+
+[[secrets]]
+name = "gw_ts_authkey"
+prompt = "Tailscale auth key for gw"
+sensitive = true
+
+[[secrets]]
+name = "gw_cloudflare_api_token"
+prompt = "Cloudflare DNS API token"
+sensitive = true
+
+[[secrets]]
+name = "gw_google_client_id"
+prompt = "Google OAuth2 client ID"
+sensitive = true
+
+[[secrets]]
+name = "gw_google_client_secret"
+prompt = "Google OAuth2 client secret"
+sensitive = true
+
+[[secrets]]
+name = "gw_jwt_shared_key"
+prompt = "Caddy security JWT shared key"
+sensitive = true
+
+[[host_vars]]
+name = "admin_email"
+prompt = "Admin email for ACME and auth portal"
+sensitive = false
+
+[[host_vars]]
+name = "base_domain"
+prompt = "Cookie base domain (for example example.com)"
+sensitive = false
+
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+
+[[host_vars]]
+name = "tailnet_domain"
+prompt = "Tailscale MagicDNS suffix (for example tail12345.ts.net)"
+sensitive = false
+
+[[host_vars]]
+name = "gw_tailscale_ip"
+prompt = "Gateway Tailscale IPv4 address (for example 100.64.0.10)"
+sensitive = false
+
+[[host_vars]]
+name = "parent_emails_regex"
+prompt = "Regex matching parent emails for authp/parent role"
+sensitive = false
+
+[[host_vars]]
+name = "kid_emails_regex"
+prompt = "Regex matching kid emails for authp/kid role"
+sensitive = false
+
+[[host_vars]]
+name = "trusted_proxies"
+prompt = "Space-separated trusted proxy CIDRs for Caddy"
+sensitive = false
+
+[[host_vars]]
+name = "local_ip_cidrs"
+prompt = "Space-separated local LAN CIDRs for @localnet matcher"
+sensitive = false
+
+[[host_vars]]
+name = "remote_ip_cidrs"
+prompt = "Space-separated Tailscale CIDRs for @tailnet matcher"
+sensitive = false
+
+[[templates]]
+src = "templates/Caddyfile"
+dest = "config/Caddyfile"
+mode = "0644"
+on_change = "reload"
+
+[[templates]]
+src = "templates/Corefile.tmpl"
+dest = "config/Corefile"
+mode = "0644"
+on_change = "restart"
+
+[drop_slots.services]
+dir = "config/services"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
+reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
+
+[drop_slots.portal_links]
+dir = "config/portal-links"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
+reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "gw-ts.service"
+
+[[update.images]]
+repo = "docker.io/coredns/coredns"
+local_image = "docker.io/coredns/coredns:latest"
+tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
+service = "gw-dns.service"

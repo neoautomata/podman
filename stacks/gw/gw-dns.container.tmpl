@@ -1,0 +1,28 @@
+[Unit]
+Description=CoreDNS server for gateway
+Wants=gw-ts.service gw-wg.service
+After=gw-ts.service gw-wg.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=gw-dns
+Image=docker.io/coredns/coredns:latest
+Pull=missing
+Pod=gw.pod
+Exec=-conf /Corefile
+
+# Privilege boundaries (NET_BIND_SERVICE allows DNS port 53).
+NoNewPrivileges=true
+DropCapability=ALL
+AddCapability=NET_BIND_SERVICE
+
+# Storage
+Volume={{.Home}}/config/Corefile:/Corefile:ro,Z
+
+[Service]
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target default.target

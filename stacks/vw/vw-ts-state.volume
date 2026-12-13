@@ -1,0 +1,5 @@
+[Unit]
+Description=Tailscale state volume for VaultWarden
+
+[Volume]
+VolumeName=vw-ts-state

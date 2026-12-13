@@ -1,0 +1,163 @@
+// Package execx runs host and target-user commands with clean environments.
+package execx
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// TargetUser identifies a Linux account for unprivileged command execution.
+type TargetUser struct {
+	Name string
+	UID  int
+	GID  int
+	Home string
+}
+
+// RunOptions configures command execution.
+type RunOptions struct {
+	Dir    string
+	Env    []string
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// Result holds captured command output and exit status.
+type Result struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
+}
+
+// Runner executes host and per-user commands.
+type Runner interface {
+	LookPath(file string) (string, error)
+	Run(ctx context.Context, opts RunOptions, name string, args ...string) (Result, error)
+	RunAsUser(ctx context.Context, user TargetUser, opts RunOptions, name string, args ...string) (Result, error)
+}
+
+// OSRunner executes real OS subprocesses.
+type OSRunner struct{}
+
+// NewOSRunner returns a real subprocess runner.
+func NewOSRunner() *OSRunner {
+	return &OSRunner{}
+}
+
+// LookPath checks whether an executable exists on PATH.
+func (r *OSRunner) LookPath(file string) (string, error) {
+	return exec.LookPath(file)
+}
+
+// Run executes a command directly under the current user.
+func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args ...string) (Result, error) {
+	// OSRunner.Run is the argv-only subprocess boundary and does not invoke a shell.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = opts.Dir
+	if len(opts.Env) > 0 {
+		cmd.Env = append(os.Environ(), opts.Env...)
+	}
+	cmd.Stdin = opts.Stdin
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	if opts.Stdout != nil {
+		cmd.Stdout = opts.Stdout
+	} else {
+		cmd.Stdout = &stdoutBuf
+	}
+	if opts.Stderr != nil {
+		cmd.Stderr = opts.Stderr
+	} else {
+		cmd.Stderr = &stderrBuf
+	}
+
+	err := cmd.Run()
+	res := Result{
+		Stdout: stdoutBuf.String(),
+		Stderr: stderrBuf.String(),
+	}
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			res.ExitCode = exitErr.ExitCode()
+		} else {
+			res.ExitCode = -1
+		}
+		return res, fmt.Errorf("run %s: %w", name, err)
+	}
+	return res, nil
+}
+
+// RunAsUser executes a command as the target user with isolated XDG and runtime paths.
+func (r *OSRunner) RunAsUser(ctx context.Context, user TargetUser, opts RunOptions, name string, args ...string) (Result, error) {
+	if user.UID < 0 {
+		return Result{ExitCode: -1}, fmt.Errorf("invalid target UID %d for user %q", user.UID, user.Name)
+	}
+	if name == "" {
+		return Result{ExitCode: -1}, fmt.Errorf("command name is empty")
+	}
+	if strings.HasPrefix(name, "-") || strings.Contains(name, "=") {
+		return Result{ExitCode: -1}, fmt.Errorf("invalid command name %q", name)
+	}
+	if user.UID == 0 {
+		if user.Name != "root" {
+			return Result{ExitCode: -1}, fmt.Errorf("refusing UID 0 execution for non-root user %q", user.Name)
+		}
+		return r.Run(ctx, opts, name, args...)
+	}
+	if user.Name == "" {
+		return Result{ExitCode: -1}, fmt.Errorf("target user name is empty for UID %d", user.UID)
+	}
+	runArgs := buildRunUserArgs(user, opts.Env, name, args...)
+	runOpts := opts
+	runOpts.Env = nil
+	return r.Run(ctx, runOpts, "runuser", runArgs...)
+}
+
+// BuildRunUserArgs builds the argv slice for runuser with isolated user environment variables.
+func BuildRunUserArgs(user TargetUser, name string, args ...string) []string {
+	return buildRunUserArgs(user, nil, name, args...)
+}
+
+func buildRunUserArgs(user TargetUser, env []string, name string, args ...string) []string {
+	runtimeDir := filepath.Join("/run/user", strconv.Itoa(user.UID))
+	out := []string{
+		"-u", user.Name,
+		"--",
+		"env",
+		"-u", "TMPDIR",
+		// End env options before HOME= because GNU env stops option parsing at NAME=VALUE.
+		"--",
+		"HOME=" + user.Home,
+		"XDG_CONFIG_HOME=" + filepath.Join(user.Home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(user.Home, ".local", "share"),
+		"XDG_CACHE_HOME=" + filepath.Join(user.Home, ".cache"),
+		"XDG_STATE_HOME=" + filepath.Join(user.Home, ".local", "state"),
+		"XDG_RUNTIME_DIR=" + runtimeDir,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(runtimeDir, "bus"),
+	}
+	out = append(out, env...)
+	out = append(out, name)
+	return append(out, args...)
+}
+
+// SystemctlArgs prefixes systemctl arguments with --user for non-root users.
+func SystemctlArgs(user TargetUser, args ...string) []string {
+	if user.UID == 0 {
+		return append([]string(nil), args...)
+	}
+	return append([]string{"--user"}, args...)
+}
+
+// TrimOutput removes surrounding whitespace from captured output.
+func TrimOutput(s string) string {
+	return strings.TrimSpace(s)
+}
