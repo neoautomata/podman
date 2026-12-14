@@ -49,7 +49,7 @@
 				}
 			}
 
-			import /etc/caddy/portal-links/*/*.caddy
+			import /etc/caddy/portal-links/*.caddy
 		}
 
 		authorization policy google_auth {
@@ -115,44 +115,52 @@
 	}
 }
 
-# --- Core Sites (Auth & Connection Check) ---
+# --- Wildcard Site (Single Certificate for *.{$SITE_DOMAIN}) ---
 
-auth.{$SITE_DOMAIN} {
+*.{$SITE_DOMAIN} {
 	import wildcard_tls
+	import client_cert
 
-	@has_redir_query query redirect_url=*
-	header @has_redir_query Set-Cookie "post_auth_redirect={query.redirect_url}; Path=/; Domain={$BASE_DOMAIN}; Max-Age=300; HttpOnly; SameSite=Lax"
+	@auth host auth.{$SITE_DOMAIN}
+	handle @auth {
+		@has_redir_query query redirect_url=*
+		header @has_redir_query Set-Cookie "post_auth_redirect={query.redirect_url}; Path=/; Domain={$BASE_DOMAIN}; Max-Age=300; HttpOnly; SameSite=Lax"
 
-	@authenticated_with_stash {
-		expression {http.auth.user.id} != ""
-		header_regexp post_auth_cookie Cookie post_auth_redirect=([^;]+)
-		not path /oauth2/*
-	}
-	route @authenticated_with_stash {
-		header Set-Cookie "post_auth_redirect=; Path=/; Domain={$BASE_DOMAIN}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; SameSite=Lax"
-		redir {re.post_auth_cookie.1} 307
-	}
+		@authenticated_with_stash {
+			expression {http.auth.user.id} != ""
+			header_regexp post_auth_cookie Cookie post_auth_redirect=([^;]+)
+			not path /oauth2/*
+		}
+		route @authenticated_with_stash {
+			header Set-Cookie "post_auth_redirect=; Path=/; Domain={$BASE_DOMAIN}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; SameSite=Lax"
+			redir {re.post_auth_cookie.1} 307
+		}
 
-	authenticate with google_portal
-}
-
-gw.{$SITE_DOMAIN} {
-	import wildcard_tls
-	import named_matchers
-
-	handle @localnet {
-		respond "Internal connection" 200
+		authenticate with google_portal
 	}
 
-	handle @tailnet {
-		respond "Tailscale connection" 200
+	@gw host gw.{$SITE_DOMAIN}
+	handle @gw {
+		import named_matchers
+
+		handle @localnet {
+			respond "Internal connection" 200
+		}
+
+		handle @tailnet {
+			respond "Tailscale connection" 200
+		}
+
+		handle {
+			authorize with google_auth
+			respond "Internet connection" 200
+		}
 	}
+
+	# --- Per-Service Configs ---
+	import /etc/caddy/services/*.caddy
 
 	handle {
-		authorize with google_auth
-		respond "Internet connection" 200
+		abort
 	}
 }
-
-# --- Per-Service Configs ---
-import /etc/caddy/services/*/*.caddy

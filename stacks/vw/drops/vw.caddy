@@ -1,10 +1,9 @@
-vw.{$SITE_DOMAIN} {
-	import wildcard_tls
+@vw host vw.{$SITE_DOMAIN}
+handle @vw {
 	import named_matchers
-	import client_cert
 
 	route {
-		@has_cert expression {http.request.tls.client.subject} != "" && {http.request.tls.client.subject} != null
+		@has_cert expression `{http.request.tls.client.subject} != null && ({http.request.tls.client.subject} == "CN=vw.{$SITE_DOMAIN}" || {http.request.tls.client.subject}.startsWith("CN=vw.{$SITE_DOMAIN},"))`
 
 		handle @has_cert {
 			reverse_proxy {

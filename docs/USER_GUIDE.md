@@ -98,22 +98,24 @@ A provider stack (such as `vw`) drops a templated snippet into that slot under `
 [[drops]]
 target_stack = "gw"
 slot = "services"
-filename = "vw/vw.caddy"
+filename = "vw.caddy"
 src = "drops/vw.caddy"
 
 [[drops]]
 target_stack = "gw"
 slot = "portal_links"
-filename = "vw/links.caddy"
+filename = "vw.caddy"
 src = "drops/vw-links.caddy"
 ```
 
 Use `match role authp/user` for general portal links, `match role authp/parent` for parent links, and `match role authp/admin` for admin links inside `portal_links` snippets.
+`gw` serves all subdomains under one wildcard certificate (`*.{$SITE_DOMAIN}`).
+Each `services` drop defines a host matcher and `handle` block (for example, `@vw host vw.{$SITE_DOMAIN}`).
 
 When `podctl apply` runs:
 
 1. `podctl` orders `gw` before `vw`.
-1. It renders `vw.caddy` and writes `vw/vw.caddy` inside `gw`'s `config/services/` directory as user `gw`.
+1. It renders `vw.caddy` and writes `vw.caddy` inside `gw`'s `config/services/` directory as user `gw`.
 1. If any drop changed or `podctl` pruned a drop, `podctl` runs `validate_cmd`.
 1. If validation fails, `podctl` restores the previous snippet and exits non-zero.
 1. If validation passes, `podctl` runs `reload_cmd`.

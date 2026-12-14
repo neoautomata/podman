@@ -12,7 +12,7 @@ flowchart TD
     Repo["Git / Jujutsu Repo"] --> Bin["podctl (root binary)"]
     Bin --> U1["User: gw (rootless, ports 80/443)"]
     Bin --> U2["User: vw (rootless)"]
-    Bin -. "Drops vw/vw.caddy as gw" .-> U1
+    Bin -. "Drops vw.caddy as gw" .-> U1
     U2 --> Pod["vw Pod / Mixed Networks"]
 ```
 

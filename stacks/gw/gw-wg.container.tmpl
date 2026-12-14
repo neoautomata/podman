@@ -9,7 +9,9 @@ Image=ghcr.io/linuxserver/wireguard:latest
 Pull=missing
 Pod=gw.pod
 
-# Kernel WireGuard capability and routing sysctl.
+# Kernel WireGuard capability, TUN fallback device, and routing sysctl.
+NoNewPrivileges=true
+AddDevice=/dev/net/tun:/dev/net/tun
 AddCapability=NET_ADMIN
 Sysctl=net.ipv4.conf.all.src_valid_mark=1
 

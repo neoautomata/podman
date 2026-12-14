@@ -702,14 +702,14 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 		t.Fatalf("unexpected Corefile:\n%s", coreText)
 	}
 
-	// Verify vw dropped into gw/config/services/vw/vw.caddy and gw/config/portal-links/vw/links.caddy.
-	vwDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "vw", "vw.caddy"))
-	if err != nil || !strings.Contains(string(vwDrop), "vw.{$SITE_DOMAIN}") {
+	// Verify vw dropped into gw/config/services/vw.caddy and gw/config/portal-links/vw.caddy.
+	vwDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "vw.caddy"))
+	if err != nil || !strings.Contains(string(vwDrop), "@vw host vw.{$SITE_DOMAIN}") {
 		t.Fatalf("unexpected vw.caddy drop:\n%s\nerr=%v", string(vwDrop), err)
 	}
-	vwLinksDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "portal-links", "vw", "links.caddy"))
+	vwLinksDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "portal-links", "vw.caddy"))
 	if err != nil || !strings.Contains(string(vwLinksDrop), `ui link "VaultWarden"`) {
-		t.Fatalf("unexpected vw links.caddy drop:\n%s\nerr=%v", string(vwLinksDrop), err)
+		t.Fatalf("unexpected vw portal-links drop:\n%s\nerr=%v", string(vwLinksDrop), err)
 	}
 	if !strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy validate --config /etc/caddy/Caddyfile") ||
 		!strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy reload --config /etc/caddy/Caddyfile") {

@@ -361,6 +361,61 @@ EOF
   assert_contains "$post_remove_calls" "podman[caddy] exec caddy caddy reload" "caddy reload called after remove vw"
   pass "e2e_remove_prunes_cross_stack_drop"
 
+  if command -v caddy >/dev/null 2>&1; then
+    printf '==> Validating gw Caddyfile and vw drops with caddy validate\n'
+    local caddy_dir="$TEST_ROOT/caddy_validate"
+    mkdir -p "$caddy_dir/services" "$caddy_dir/portal-links" "$caddy_dir/certs"
+    openssl req -x509 -newkey rsa:2048 \
+      -keyout "$caddy_dir/certs/ca.key" \
+      -out "$caddy_dir/certs/private-ca.crt" \
+      -days 1 -nodes -subj "/CN=podctl-test-ca" >/dev/null 2>&1
+    sed \
+      -e "s|/etc/caddy/services/\\*.caddy|$caddy_dir/services/*.caddy|g" \
+      -e "s|/etc/caddy/portal-links/\\*.caddy|$caddy_dir/portal-links/*.caddy|g" \
+      -e "s|/data/certs/private-ca.crt|$caddy_dir/certs/private-ca.crt|g" \
+      "$REPO_DIR/stacks/gw/templates/Caddyfile" >"$caddy_dir/Caddyfile"
+
+    local dummy_cf_token=""
+    local dummy_jwt_key=""
+    dummy_cf_token="$(printf '%040d' 0)"
+    dummy_jwt_key="$(printf '%032d' 0)"
+
+    # Validate empty drop directories first (fresh gw deploy with no provider stacks).
+    ADMIN_EMAIL="admin@example.test" \
+      BASE_DOMAIN="example.test" \
+      SITE_DOMAIN="home.example.test" \
+      TAILNET_DOMAIN="tail0000.ts.net" \
+      PARENT_EMAILS_REGEX='^parent@example\.test$' \
+      KID_EMAILS_REGEX='^kid@example\.test$' \
+      TRUSTED_PROXIES="100.64.0.0/10 192.168.1.0/24" \
+      LOCAL_IP_CIDRS="192.168.1.0/24 10.0.0.0/8" \
+      REMOTE_IP_CIDRS="100.64.0.0/10" \
+      CLOUDFLARE_API_TOKEN="$dummy_cf_token" \
+      GOOGLE_CLIENT_ID="google-test-id" \
+      GOOGLE_CLIENT_SECRET="google-test-secret" \
+      JWT_SHARED_KEY="$dummy_jwt_key" \
+      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >/dev/null 2>&1
+
+    # Validate with vw route and portal-link drops installed.
+    cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
+    cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
+    ADMIN_EMAIL="admin@example.test" \
+      BASE_DOMAIN="example.test" \
+      SITE_DOMAIN="home.example.test" \
+      TAILNET_DOMAIN="tail0000.ts.net" \
+      PARENT_EMAILS_REGEX='^parent@example\.test$' \
+      KID_EMAILS_REGEX='^kid@example\.test$' \
+      TRUSTED_PROXIES="100.64.0.0/10 192.168.1.0/24" \
+      LOCAL_IP_CIDRS="192.168.1.0/24 10.0.0.0/8" \
+      REMOTE_IP_CIDRS="100.64.0.0/10" \
+      CLOUDFLARE_API_TOKEN="$dummy_cf_token" \
+      GOOGLE_CLIENT_ID="google-test-id" \
+      GOOGLE_CLIENT_SECRET="google-test-secret" \
+      JWT_SHARED_KEY="$dummy_jwt_key" \
+      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >/dev/null 2>&1
+    pass "e2e_caddy_validate_gw_and_vw"
+  fi
+
   printf 'All integration and unit tests passed.\n'
 }
 

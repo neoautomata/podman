@@ -56,26 +56,31 @@ sensitive = true
 name = "admin_email"
 prompt = "Admin email for ACME and auth portal"
 sensitive = false
+pattern = '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$'
 
 [[host_vars]]
 name = "base_domain"
 prompt = "Cookie base domain (for example example.com)"
 sensitive = false
+pattern = '^[^[:space:]/]+$'
 
 [[host_vars]]
 name = "site_domain"
 prompt = "Primary site domain (for example home.example.com)"
 sensitive = false
+pattern = '^[^[:space:]/]+$'
 
 [[host_vars]]
 name = "tailnet_domain"
 prompt = "Tailscale MagicDNS suffix (for example tail12345.ts.net)"
 sensitive = false
+pattern = '^[^[:space:]/]+$'
 
 [[host_vars]]
 name = "gw_tailscale_ip"
 prompt = "Gateway Tailscale IPv4 address (for example 100.64.0.10)"
 sensitive = false
+pattern = '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
 [[host_vars]]
 name = "parent_emails_regex"

@@ -31,13 +31,13 @@ pattern = '^https?://[^[:space:]/]+(/[^[:space:]]*)?$'
 [[drops]]
 target_stack = "gw"
 slot = "services"
-filename = "vw/vw.caddy"
+filename = "vw.caddy"
 src = "drops/vw.caddy"
 
 [[drops]]
 target_stack = "gw"
 slot = "portal_links"
-filename = "vw/links.caddy"
+filename = "vw.caddy"
 src = "drops/vw-links.caddy"
 
 [update]
