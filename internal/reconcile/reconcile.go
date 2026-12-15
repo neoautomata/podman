@@ -1013,6 +1013,15 @@ func (e *Engine) validateAndReloadReceivers(
 		targets = append(targets, dirtyReceiverTarget{key: key, slot: slot, user: targetUser})
 	}
 
+	if noStart {
+		for _, t := range targets {
+			if len(t.slot.ValidateCmd) > 0 || len(t.slot.ReloadCmd) > 0 {
+				e.logf("[WARN] Skipping drop validation and reload for %s slot %s because --no-start is set.\n", t.key.stack, t.key.slot)
+			}
+		}
+		return nil
+	}
+
 	// Validate all dirty receiver slots before reloading any receiver.
 	for _, t := range targets {
 		if len(t.slot.ValidateCmd) == 0 {
@@ -1022,10 +1031,6 @@ func (e *Engine) validateAndReloadReceivers(
 			e.logf("[ERROR] Validation failed for %s slot %s. Reverting drop changes.\n", t.key.stack, t.key.slot)
 			return fmt.Errorf("validate drop slot %s/%s: %w", t.key.stack, t.key.slot, valErr)
 		}
-	}
-
-	if noStart {
-		return nil
 	}
 
 	for _, t := range targets {

@@ -923,6 +923,66 @@ func TestReloadFailureRevertsAllDrops(t *testing.T) {
 	}
 }
 
+func TestApplyNoStartSkipsDropValidationAndReload(t *testing.T) {
+	repo := buildTestRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	// Simulate the receiver container not existing yet when --no-start is used.
+	runner.validateFail = true
+	store := state.NewStore(stateDir)
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: store,
+		Prompter: mapPrompter{values: map[string]string{
+			"vw_admin_token": "super-secret-token",
+			"public_host":    "vault.example.test",
+		}},
+		Out: &out,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+		NoStart:    true,
+	}); err != nil {
+		t.Fatalf("Apply with NoStart failed: %v", err)
+	}
+
+	dropFile := filepath.Join(homes, "caddy", "config", "sites.d", "10-vw.caddy")
+	if _, statErr := os.Stat(dropFile); statErr != nil {
+		t.Fatalf("expected staged drop %s to exist after --no-start, err=%v", dropFile, statErr)
+	}
+	vwState, err := store.Load("vw")
+	if err != nil || vwState == nil {
+		t.Fatalf("expected vw state persisted after --no-start, err=%v", err)
+	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "validate") || strings.Contains(call, "reload") && !strings.Contains(call, "daemon-reload") {
+			t.Fatalf("did not expect validate or reload call during --no-start, saw: %s", call)
+		}
+	}
+	if !strings.Contains(out.String(), "Skipping drop validation and reload") {
+		t.Fatalf("expected warning in output, got: %s", out.String())
+	}
+}
+
 func TestMidApplyFailureRevertsDropsAndPreservesEarlierState(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
