@@ -106,6 +106,9 @@ func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args .
 		} else {
 			res.ExitCode = -1
 		}
+		if detail := TrimOutput(res.Stderr); detail != "" {
+			return res, fmt.Errorf("run %s: %w: %s", name, err, detail)
+		}
 		return res, fmt.Errorf("run %s: %w", name, err)
 	}
 	return res, nil
@@ -143,6 +146,10 @@ func (r *OSRunner) RunAsUser(ctx context.Context, user TargetUser, opts RunOptio
 	runArgs := buildRunUserArgs(user, opts.Env, name, args...)
 	runOpts := opts
 	runOpts.Env = nil
+	// Run inside user.Home by default so commands do not fail when the caller cwd is root-only.
+	if runOpts.Dir == "" {
+		runOpts.Dir = user.Home
+	}
 	return r.Run(ctx, runOpts, "runuser", runArgs...)
 }
 

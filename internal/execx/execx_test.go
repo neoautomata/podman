@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -58,6 +59,14 @@ func TestOSRunnerRun(t *testing.T) {
 	res, err = r.Run(context.Background(), RunOptions{}, "sh", "-c", "exit 7")
 	if err == nil || res.ExitCode != 7 {
 		t.Fatalf("expected exit 7 error, got res=%+v err=%v", res, err)
+	}
+
+	res, err = r.Run(context.Background(), RunOptions{}, "sh", "-c", "echo 'permission denied' >&2; exit 125")
+	if err == nil || res.ExitCode != 125 {
+		t.Fatalf("expected exit 125 error, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected stderr detail in error, got %q", err.Error())
 	}
 }
 
@@ -253,4 +262,120 @@ func TestOSRunnerRunCancelsProcessGroup(t *testing.T) {
 	// Ignore SIGKILL errors because the child may have already exited and the test fails next.
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("grandchild process %d remained alive after context cancellation", childPID)
+}
+
+func TestOSRunnerRunAsUserDefaultsDirToHome(t *testing.T) {
+	binDir := t.TempDir()
+	fakeRunUser := filepath.Join(binDir, "runuser")
+	script := "#!/bin/sh\npwd\n"
+	if err := os.WriteFile(fakeRunUser, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake runuser: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	callerDir := t.TempDir()
+	if err := os.Chmod(callerDir, 0o700); err != nil {
+		t.Fatalf("chmod callerDir: %v", err)
+	}
+	t.Chdir(callerDir)
+
+	homeDir := t.TempDir()
+	explicitDir := t.TempDir()
+	u := TargetUser{Name: "gw", UID: 1002, GID: 1002, Home: homeDir}
+	r := NewOSRunner()
+
+	res, err := r.RunAsUser(context.Background(), u, RunOptions{}, "podman", "info")
+	if err != nil {
+		t.Fatalf("RunAsUser default dir failed: %v", err)
+	}
+	if TrimOutput(res.Stdout) != homeDir {
+		t.Fatalf("expected cwd %q, got %q", homeDir, TrimOutput(res.Stdout))
+	}
+
+	res, err = r.RunAsUser(context.Background(), u, RunOptions{Dir: explicitDir}, "podman", "info")
+	if err != nil {
+		t.Fatalf("RunAsUser explicit dir failed: %v", err)
+	}
+	if TrimOutput(res.Stdout) != explicitDir {
+		t.Fatalf("expected explicit cwd %q, got %q", explicitDir, TrimOutput(res.Stdout))
+	}
+
+	rootRes, err := r.RunAsUser(context.Background(), TargetUser{Name: "root", UID: 0}, RunOptions{}, "pwd")
+	if err != nil {
+		t.Fatalf("RunAsUser root default dir failed: %v", err)
+	}
+	if TrimOutput(rootRes.Stdout) != callerDir {
+		t.Fatalf("expected root cwd %q, got %q", callerDir, TrimOutput(rootRes.Stdout))
+	}
+}
+
+func TestOSRunnerRunAsUserFromRootOnlyDir(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to test real runuser privilege drop from a root-only cwd")
+	}
+	r := NewOSRunner()
+	if _, err := r.LookPath("runuser"); err != nil {
+		t.Skip("runuser not found on PATH")
+	}
+
+	acct, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skipf("lookup nobody user: %v", err)
+	}
+	uid, err := strconv.Atoi(acct.Uid)
+	if err != nil || uid <= 0 {
+		t.Fatalf("unexpected nobody UID %q: %v", acct.Uid, err)
+	}
+	gid, err := strconv.Atoi(acct.Gid)
+	if err != nil || gid <= 0 {
+		t.Fatalf("unexpected nobody GID %q: %v", acct.Gid, err)
+	}
+
+	// Create baseDir directly under /tmp so the unprivileged user can traverse into userHome
+	// (t.TempDir() creates a 0700 parent directory owned by root).
+	baseDir, err := os.MkdirTemp("", "podctl-execx-test-*")
+	if err != nil {
+		t.Fatalf("mkdir temp baseDir: %v", err)
+	}
+	t.Cleanup(func() {
+		// Ignore cleanup errors after the test completes.
+		_ = os.RemoveAll(baseDir)
+	})
+	if err := os.Chmod(baseDir, 0o755); err != nil {
+		t.Fatalf("chmod baseDir: %v", err)
+	}
+	rootOnlyDir := filepath.Join(baseDir, "root-only")
+	if err := os.Mkdir(rootOnlyDir, 0o700); err != nil {
+		t.Fatalf("mkdir rootOnlyDir: %v", err)
+	}
+	userHome := filepath.Join(baseDir, "user-home")
+	if err := os.Mkdir(userHome, 0o700); err != nil {
+		t.Fatalf("mkdir userHome: %v", err)
+	}
+	if err := os.Chown(userHome, uid, gid); err != nil {
+		t.Fatalf("chown userHome: %v", err)
+	}
+
+	// Simulate running podctl as root from a 0700 directory such as /root/workspace.
+	t.Chdir(rootOnlyDir)
+	target := TargetUser{Name: acct.Username, UID: uid, GID: gid, Home: userHome}
+
+	// Confirm the failure condition: forcing the root-only cwd fails with stderr surfaced.
+	failRes, err := r.RunAsUser(context.Background(), target, RunOptions{Dir: rootOnlyDir}, "sh", "-c", "cd . && pwd")
+	if err == nil {
+		t.Fatal("expected error when target user runs in root-only directory")
+	}
+	failStderr := TrimOutput(failRes.Stderr)
+	if failStderr == "" || !strings.Contains(err.Error(), failStderr) {
+		t.Fatalf("expected non-empty stderr surfaced in error, got stderr=%q err=%v", failStderr, err)
+	}
+
+	// Default behavior switches into userHome and succeeds cleanly.
+	res, err := r.RunAsUser(context.Background(), target, RunOptions{}, "sh", "-c", "cd . && pwd")
+	if err != nil {
+		t.Fatalf("RunAsUser from root-only cwd failed: %v", err)
+	}
+	if TrimOutput(res.Stdout) != userHome {
+		t.Fatalf("expected target cwd %q, got %q", userHome, TrimOutput(res.Stdout))
+	}
 }

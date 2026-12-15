@@ -554,6 +554,18 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     printf '[SKIP] e2e_caddy_validate_gw_and_vw (caddy binary not found)\n'
   fi
 
+  if [[ "$(id -u)" -eq 0 ]]; then
+    printf '==> Running privileged runuser root-only cwd test\n'
+    (cd "$REPO_DIR" && go test -race -count=1 -run TestOSRunnerRunAsUserFromRootOnlyDir ./internal/execx)
+    pass "e2e_runuser_from_root_only_cwd"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    printf '==> Running privileged runuser root-only cwd test via sudo\n'
+    (cd "$REPO_DIR" && sudo -n env "PATH=$PATH" go test -race -count=1 -run TestOSRunnerRunAsUserFromRootOnlyDir ./internal/execx)
+    pass "e2e_runuser_from_root_only_cwd"
+  else
+    printf '[SKIP] e2e_runuser_from_root_only_cwd (root or passwordless sudo not available)\n'
+  fi
+
   printf 'All integration and unit tests passed.\n'
 }
 
