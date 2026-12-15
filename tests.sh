@@ -494,13 +494,14 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     printf '==> Validating gw Caddyfile and vw drops with caddy validate\n'
     local caddy_dir="$TEST_ROOT/caddy_validate"
     local caddy_log="$TEST_ROOT/caddy_validate.log"
-    mkdir -p "$caddy_dir/services" "$caddy_dir/portal-links" "$caddy_dir/certs"
+    mkdir -p "$caddy_dir/services" "$caddy_dir/http-services" "$caddy_dir/portal-links" "$caddy_dir/certs"
     openssl req -x509 -newkey rsa:2048 \
       -keyout "$caddy_dir/certs/ca.key" \
       -out "$caddy_dir/certs/private-ca.crt" \
       -days 1 -nodes -subj "/CN=podctl-test-ca" >/dev/null 2>&1
     sed \
       -e "s|/etc/caddy/services/\\*.caddy|$caddy_dir/services/*.caddy|g" \
+      -e "s|/etc/caddy/http-services/\\*.caddy|$caddy_dir/http-services/*.caddy|g" \
       -e "s|/etc/caddy/portal-links/\\*.caddy|$caddy_dir/portal-links/*.caddy|g" \
       -e "s|/data/certs/private-ca.crt|$caddy_dir/certs/private-ca.crt|g" \
       "$REPO_DIR/stacks/gw/templates/Caddyfile" >"$caddy_dir/Caddyfile"
@@ -529,9 +530,10 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
       fail "caddy validate failed on base gw Caddyfile"
     fi
 
-    # Validate with vw route and portal-link drops installed.
+    # Validate with vw route, portal-link, and sample http-service drops installed.
     cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
+    printf 'import http_local_ts_proxy testapp testapp 8080\n' >"$caddy_dir/http-services/testapp.caddy"
     if ! ADMIN_EMAIL="admin@example.test" \
       BASE_DOMAIN="example.test" \
       SITE_DOMAIN="home.example.test" \

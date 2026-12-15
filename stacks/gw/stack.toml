@@ -130,6 +130,12 @@ file_mode = "0644"
 validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
 reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
 
+[drop_slots.http_services]
+dir = "config/http-services"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
+reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
+
 [drop_slots.portal_links]
 dir = "config/portal-links"
 file_mode = "0644"

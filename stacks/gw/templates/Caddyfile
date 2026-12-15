@@ -163,3 +163,6 @@
 		abort
 	}
 }
+
+# --- Per-Service HTTP Configs ---
+import /etc/caddy/http-services/*.caddy
