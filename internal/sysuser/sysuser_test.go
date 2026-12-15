@@ -101,6 +101,29 @@ func TestInspectSubIDFile(t *testing.T) {
 	}
 }
 
+func TestInspectSubIDFileOverflow(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{name: "sum overflows int", line: "alice:9223372036854775807:65536\n"},
+		{name: "start overflows int", line: "alice:99999999999999999999:65536\n"},
+		{name: "count overflows int", line: "alice:100000:99999999999999999999\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "subuid")
+			if err := os.WriteFile(path, []byte(tc.line), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := InspectSubIDFile(path, "vw", 1001)
+			if err == nil || !strings.Contains(err.Error(), "overflows") {
+				t.Fatalf("expected overflow error for %q, got %v", tc.line, err)
+			}
+		})
+	}
+}
+
 func TestNewProvisionerAndParsePasswdEntry(t *testing.T) {
 	r := &fakeRunner{passwdEntry: map[string]string{}}
 	p := NewProvisioner(r)
@@ -194,9 +217,127 @@ func TestProvisionerEnsureAndIdempotency(t *testing.T) {
 		}
 	}
 
+	// Second Ensure call must be idempotent once user, subids, and linger exist.
+	if err := os.WriteFile(subuid, []byte("alice:100000:65536\nvw:165536:65536\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subgid, []byte("alice:100000:65536\nvw:165536:65536\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.lingerYes = true
+	r.calls = nil
+
+	user2, err := p.Ensure(context.Background(), "vw", false)
+	if err != nil {
+		t.Fatalf("second Ensure call failed: %v", err)
+	}
+	if user2 != user {
+		t.Fatalf("expected identical user on rerun: got %+v want %+v", user2, user)
+	}
+	secondCalls := strings.Join(r.calls, "\n")
+	for _, call := range r.calls {
+		for _, forbidden := range []string{"useradd ", "passwd ", "usermod ", "loginctl enable-linger "} {
+			if strings.HasPrefix(call, forbidden) {
+				t.Fatalf("second Ensure call must not run %q, calls:\n%s", strings.TrimSpace(forbidden), secondCalls)
+			}
+		}
+	}
+	if !strings.Contains(secondCalls, "systemctl start user@1001.service") {
+		t.Fatalf("expected systemctl start on second Ensure, calls:\n%s", secondCalls)
+	}
+
 	// Reject UID-0 alias account.
 	r.passwdEntry["toor"] = "toor:x:0:0:root:/root:/bin/bash"
 	if _, err := p.Ensure(context.Background(), "toor", false); err == nil || !strings.Contains(err.Error(), "UID 0") {
 		t.Fatalf("expected UID 0 rejection, got %v", err)
 	}
+}
+
+func TestEnsureExistingUserHomeHardening(t *testing.T) {
+	t.Run("hardens existing 0755 home to 0700", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "vw")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"vw": fmt.Sprintf("vw:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+			lingerYes: true,
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "vw", false); err != nil {
+			t.Fatalf("Ensure existing user failed: %v", err)
+		}
+		info, err := os.Stat(home)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("expected 0700 home after Ensure, got %v err=%v", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("creates missing home for existing user", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "missing-home")
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"vw": fmt.Sprintf("vw:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+			lingerYes: true,
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "vw", false); err != nil {
+			t.Fatalf("Ensure existing user with missing home failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "install -d -o 1001 -g 1001 -m 0700 -- "+home) {
+			t.Fatalf("expected install -d call for missing home, got:\n%s", joined)
+		}
+	})
+
+	t.Run("returns non-ErrNotExist stat error", func(t *testing.T) {
+		tmp := t.TempDir()
+		blocker := filepath.Join(tmp, "notadir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		home := filepath.Join(blocker, "vw")
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("vw:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"vw": fmt.Sprintf("vw:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+			lingerYes: true,
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "vw", false); err == nil {
+			t.Fatal("expected error when os.Stat fails with ENOTDIR")
+		}
+	})
 }

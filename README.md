@@ -10,10 +10,10 @@ Each stack under `stacks/<name>/` defines a `stack.toml` manifest alongside its 
 ```mermaid
 flowchart TD
     Repo["Git / Jujutsu Repo"] --> Bin["podctl (root binary)"]
-    Bin --> U1["User: gw (rootless, ports 80/443)"]
+    Bin --> U1["User: gw (rootless, ports 80/443 via nftables)"]
     Bin --> U2["User: vw (rootless)"]
-    Bin -. "Drops vw.caddy as gw" .-> U1
-    U2 --> Pod["vw Pod / Mixed Networks"]
+    Bin -. "Drops services and portal_links as gw" .-> U1
+    U2 --> Pod["vw Pod (vw-ts and vw-vw)"]
 ```
 
 Key design choices:
@@ -21,9 +21,9 @@ Key design choices:
 - **One rootless user per stack**: `podctl` creates missing accounts with a `nologin` shell, locked password, `0700` home directory, `subuid`/`subgid` ranges, user lingering, and `user@<uid>.service`.
 - **Unprivileged file writes**: `podctl` checks all ancestor path components for symlinks. It then streams file bytes over standard input to `runuser`, so `root` never writes inside a user-owned directory.
 - **Zero secrets in the repo**: Secrets live in each user's Podman secret store, and non-secret host values live in `/etc/podctl/vars.toml` (`0600`).
-- **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `caddy`'s `sites.d`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
+- **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `gw`'s `services` and `portal_links`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
 - **Mixed-network topologies**: `podctl` supports both shared `.pod` stacks and multi-network stacks with `Internal=true` networks for internet-isolated containers.
-- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 in Go and selects the newest SemVer release aged 7 days or more. It pulls by immutable `@sha256:...` digest and reverts on restart failure. The `podctl-update-<stack>.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
+- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
 
 ## Prerequisites
 

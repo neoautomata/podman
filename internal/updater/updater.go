@@ -13,16 +13,25 @@ import (
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/fsutil"
+	"github.com/podctl/podctl/internal/gomod"
 	"github.com/podctl/podctl/internal/oci"
 )
 
-const maxStateFileBytes = 64 * 1024
+const (
+	maxStateFileBytes = 64 * 1024
+	// DefaultPullTimeout bounds each podman pull so one stalled registry cannot block all stacks.
+	DefaultPullTimeout = 5 * time.Minute
+	// DefaultBuildTimeout bounds each podman build for custom Containerfile updates.
+	DefaultBuildTimeout = 15 * time.Minute
+)
 
 // Options controls an update run.
 type Options struct {
-	MinAgeDays *int
-	DryRun     bool
-	StateDir   string
+	MinAgeDays   *int
+	DryRun       bool
+	StateDir     string
+	PullTimeout  time.Duration
+	BuildTimeout time.Duration
 }
 
 // Result summarizes one image update check or execution.
@@ -36,21 +45,23 @@ type Result struct {
 	ErrorDetail string `json:"error,omitempty"`
 }
 
-// Updater coordinates OCI registry checks with rootless Podman and systemd restarts.
+// Updater coordinates OCI registry and Go module checks with rootless Podman and systemd restarts.
 type Updater struct {
-	Runner   execx.Runner
-	Selector oci.Selector
-	Now      func() time.Time
-	Out      io.Writer
+	Runner         execx.Runner
+	Selector       oci.Selector
+	ModuleSelector gomod.Selector
+	Now            func() time.Time
+	Out            io.Writer
 }
 
-// New returns an Updater with default clock.
+// New returns an Updater with default clock and Go module proxy client.
 func New(runner execx.Runner, selector oci.Selector, out io.Writer) *Updater {
 	return &Updater{
-		Runner:   runner,
-		Selector: selector,
-		Now:      time.Now,
-		Out:      out,
+		Runner:         runner,
+		Selector:       selector,
+		ModuleSelector: gomod.NewClient(),
+		Now:            time.Now,
+		Out:            out,
 	}
 }
 
@@ -62,6 +73,23 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	}
 	if minAgeDays < 0 {
 		return nil, fmt.Errorf("min age days must be non-negative: %d", minAgeDays)
+	}
+	if minAgeDays > config.MaxMinAgeDays {
+		return nil, fmt.Errorf("min age days exceeds maximum %d: %d", config.MaxMinAgeDays, minAgeDays)
+	}
+	pullTimeout := opts.PullTimeout
+	if pullTimeout < 0 {
+		return nil, fmt.Errorf("pull timeout must be non-negative: %s", pullTimeout)
+	}
+	if pullTimeout == 0 {
+		pullTimeout = DefaultPullTimeout
+	}
+	buildTimeout := opts.BuildTimeout
+	if buildTimeout < 0 {
+		return nil, fmt.Errorf("build timeout must be non-negative: %s", buildTimeout)
+	}
+	if buildTimeout == 0 {
+		buildTimeout = DefaultBuildTimeout
 	}
 	minAge := time.Duration(minAgeDays) * 24 * time.Hour
 	now := u.Now().UTC()
@@ -78,7 +106,14 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	var results []Result
 	var errs []error
 	for _, img := range st.Update.Images {
-		res, err := u.updateOneImage(ctx, st.Name, user, img, minAge, now, stateDir, opts.DryRun)
+		res, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, now, stateDir, opts.DryRun)
+		results = append(results, res)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, build := range st.Update.Builds {
+		res, err := u.updateOneBuild(ctx, st.Name, user, build, minAge, buildTimeout, now, stateDir, opts.DryRun)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
@@ -96,6 +131,7 @@ func (u *Updater) updateOneImage(
 	user execx.TargetUser,
 	img config.UpdateImageSpec,
 	minAge time.Duration,
+	pullTimeout time.Duration,
 	now time.Time,
 	stateDir string,
 	dryRun bool,
@@ -143,10 +179,13 @@ func (u *Updater) updateOneImage(
 
 	digestRef := fmt.Sprintf("%s@%s", img.Repo, cand.Digest)
 	u.logf("[INFO] Pulling %s:%s (%s) for %s/%s\n", img.Repo, cand.Tag, cand.Digest, stackName, img.Service)
-	if _, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "pull", "--quiet", digestRef); err != nil {
+	pullCtx, cancelPull := context.WithTimeout(ctx, pullTimeout)
+	_, pullErr := u.Runner.RunAsUser(pullCtx, user, execx.RunOptions{}, "podman", "pull", "--quiet", digestRef)
+	cancelPull()
+	if pullErr != nil {
 		res.Action = "error"
-		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("pull %s: %w", digestRef, err)
+		res.ErrorDetail = pullErr.Error()
+		return res, fmt.Errorf("pull %s: %w", digestRef, pullErr)
 	}
 
 	if _, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", digestRef, img.LocalImage); err != nil {
@@ -158,45 +197,12 @@ func (u *Updater) updateOneImage(
 	newIDRes, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
 		"podman", "image", "inspect", "--format", "{{.Id}}", img.LocalImage)
 	if err != nil {
-		res.Action = "error"
-		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("inspect updated image %s: %w", img.LocalImage, err)
+		return u.rollbackImageTag(ctx, user, img.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", img.LocalImage, err))
 	}
 	newID := execx.TrimOutput(newIDRes.Stdout)
 
-	activeArgs := execx.SystemctlArgs(user, "is-active", "--quiet", img.Service)
-	if _, activeErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", activeArgs...); activeErr == nil {
-		u.logf("[INFO] Restarting %s/%s\n", stackName, img.Service)
-		restartArgs := execx.SystemctlArgs(user, "restart", img.Service)
-		if _, restartErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", restartArgs...); restartErr != nil {
-			u.logf("[ERROR] Restart failed for %s/%s\n", stackName, img.Service)
-			wrappedRestart := fmt.Errorf("restart %s after update: %w", img.Service, restartErr)
-			if prevID == "" {
-				res.Action = "error"
-				res.ErrorDetail = restartErr.Error()
-				return res, wrappedRestart
-			}
-			u.logf("[WARN] Restoring %s to previous image %s\n", img.LocalImage, prevID)
-			if _, rbTagErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", prevID, img.LocalImage); rbTagErr != nil {
-				u.logf("[ERROR] Rollback tag failed for %s: %v\n", img.LocalImage, rbTagErr)
-				rbErr := fmt.Errorf("rollback tag %s to %s: %w", img.LocalImage, prevID, rbTagErr)
-				joined := errors.Join(wrappedRestart, rbErr)
-				res.Action = "rollback-failed"
-				res.ErrorDetail = joined.Error()
-				return res, joined
-			}
-			if _, rbRestartErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
-				u.logf("[ERROR] Rollback restart failed for %s/%s: %v\n", stackName, img.Service, rbRestartErr)
-				rbErr := fmt.Errorf("rollback restart %s: %w", img.Service, rbRestartErr)
-				joined := errors.Join(wrappedRestart, rbErr)
-				res.Action = "rollback-failed"
-				res.ErrorDetail = joined.Error()
-				return res, joined
-			}
-			res.Action = "rolled-back"
-			res.ErrorDetail = restartErr.Error()
-			return res, wrappedRestart
-		}
+	if rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, img.Service, img.LocalImage, prevID, res); rbErr != nil {
+		return rbRes, rbErr
 	}
 
 	stateLine := fmt.Sprintf("%s %s %s\n", cand.Tag, cand.Digest, newID)
@@ -209,6 +215,246 @@ func (u *Updater) updateOneImage(
 	res.Action = "updated"
 	u.logf("[INFO] Updated %s/%s to %s:%s\n", stackName, img.Service, img.Repo, cand.Tag)
 	return res, nil
+}
+
+func (u *Updater) updateOneBuild(
+	ctx context.Context,
+	stackName string,
+	user execx.TargetUser,
+	build config.UpdateBuildSpec,
+	minAge time.Duration,
+	buildTimeout time.Duration,
+	now time.Time,
+	stateDir string,
+	dryRun bool,
+) (Result, error) {
+	res := Result{
+		Stack:   stackName,
+		Service: build.Service,
+		Repo:    build.LocalImage,
+	}
+
+	if build.Service == "" || strings.ContainsAny(build.Service, "/\\") || strings.Contains(build.Service, "..") {
+		err := fmt.Errorf("invalid service name: %q", build.Service)
+		res.Action = "error"
+		res.ErrorDetail = err.Error()
+		return res, err
+	}
+	if build.Containerfile == "" || strings.ContainsAny(build.Containerfile, "/\\") || strings.Contains(build.Containerfile, "..") {
+		err := fmt.Errorf("invalid containerfile name: %q", build.Containerfile)
+		res.Action = "error"
+		res.ErrorDetail = err.Error()
+		return res, err
+	}
+
+	var buildArgs []string
+	var versionParts []string
+	var digestParts []string
+
+	if build.BaseImage != nil {
+		cand, err := u.Selector.SelectEligible(ctx, build.BaseImage.Repo, build.BaseImage.TagPattern, minAge, now)
+		if err != nil {
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, err
+		}
+		buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
+		versionParts = append(versionParts, fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
+		digestParts = append(digestParts, fmt.Sprintf("base:%s@%s", cand.Tag, cand.Digest))
+	}
+
+	modSelector := u.ModuleSelector
+	if modSelector == nil {
+		modSelector = gomod.NewClient()
+	}
+	for _, mod := range build.GoModules {
+		cand, err := modSelector.SelectEligible(ctx, mod.Module, minAge, now)
+		if err != nil {
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, err
+		}
+		buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", mod.BuildArg, cand.Version))
+		versionParts = append(versionParts, fmt.Sprintf("%s=%s", mod.BuildArg, cand.Version))
+		digestParts = append(digestParts, fmt.Sprintf("%s@%s", mod.Module, cand.Version))
+	}
+
+	targetSummary := strings.Join(versionParts, ",")
+	fingerprint := strings.Join(digestParts, ",")
+	res.TargetTag = targetSummary
+	res.Digest = fingerprint
+
+	stateFile := filepath.Join(stateDir, build.Service+".state")
+	if u.isBuildAlreadyCurrent(ctx, user, build.LocalImage, fingerprint, stateFile) {
+		res.Action = "up-to-date"
+		u.logf("[INFO] %s/%s already uses %s\n", stackName, build.Service, targetSummary)
+		return res, nil
+	}
+
+	if dryRun {
+		res.Action = "would-update"
+		u.logf("[INFO] Dry run: would rebuild %s/%s with %s\n", stackName, build.Service, targetSummary)
+		return res, nil
+	}
+
+	prevID := ""
+	if inspectRes, inspectErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
+		"podman", "image", "inspect", "--format", "{{.Id}}", build.LocalImage); inspectErr == nil {
+		prevID = execx.TrimOutput(inspectRes.Stdout)
+	}
+
+	quadletDir := "/etc/containers/systemd"
+	if user.UID != 0 {
+		quadletDir = filepath.Join(user.Home, ".config", "containers", "systemd")
+	}
+	containerfilePath := filepath.Join(quadletDir, build.Containerfile)
+
+	podmanArgs := []string{
+		"build",
+		"--pull=missing",
+		"--file", containerfilePath,
+		"--tag", build.LocalImage,
+	}
+	podmanArgs = append(podmanArgs, buildArgs...)
+	podmanArgs = append(podmanArgs, quadletDir)
+
+	u.logf("[INFO] Building %s (%s) for %s/%s\n", build.LocalImage, targetSummary, stackName, build.Service)
+	buildCtx, cancelBuild := context.WithTimeout(ctx, buildTimeout)
+	_, buildErr := u.Runner.RunAsUser(buildCtx, user, execx.RunOptions{}, "podman", podmanArgs...)
+	cancelBuild()
+	if buildErr != nil {
+		res.Action = "error"
+		res.ErrorDetail = buildErr.Error()
+		return res, fmt.Errorf("build %s: %w", build.LocalImage, buildErr)
+	}
+
+	newIDRes, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
+		"podman", "image", "inspect", "--format", "{{.Id}}", build.LocalImage)
+	if err != nil {
+		return u.rollbackImageTag(ctx, user, build.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", build.LocalImage, err))
+	}
+	newID := execx.TrimOutput(newIDRes.Stdout)
+
+	if rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, build.Service, build.LocalImage, prevID, res); rbErr != nil {
+		return rbRes, rbErr
+	}
+
+	stateLine := fmt.Sprintf("build %s %s\n", fingerprint, newID)
+	if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, stateFile, []byte(stateLine), 0o600); err != nil {
+		res.Action = "error"
+		res.ErrorDetail = err.Error()
+		return res, fmt.Errorf("write update state %s: %w", stateFile, err)
+	}
+
+	res.Action = "updated"
+	u.logf("[INFO] Rebuilt %s/%s with %s\n", stackName, build.Service, targetSummary)
+	return res, nil
+}
+
+func (u *Updater) restartServiceOrRollback(
+	ctx context.Context,
+	stackName string,
+	user execx.TargetUser,
+	service string,
+	localImage string,
+	prevID string,
+	res Result,
+) (Result, error) {
+	activeArgs := execx.SystemctlArgs(user, "is-active", "--quiet", service)
+	// RunAsUser returns a value Result with ExitCode populated even when err is non-nil.
+	// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
+	activeRes, activeErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", activeArgs...)
+	if activeErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, ctxErr))
+		}
+		// Exit code 3 means inactive and exit code 4 means unknown or not found on systemd 250+.
+		if activeRes.ExitCode != 3 && activeRes.ExitCode != 4 {
+			return u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, activeErr))
+		}
+		return res, nil
+	}
+
+	u.logf("[INFO] Restarting %s/%s\n", stackName, service)
+	restartArgs := execx.SystemctlArgs(user, "restart", service)
+	if _, restartErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", restartArgs...); restartErr != nil {
+		u.logf("[ERROR] Restart failed for %s/%s\n", stackName, service)
+		wrappedRestart := fmt.Errorf("restart %s after update: %w", service, restartErr)
+		if prevID == "" {
+			res.Action = "error"
+			res.ErrorDetail = restartErr.Error()
+			return res, wrappedRestart
+		}
+		u.logf("[WARN] Restoring %s to previous image %s\n", localImage, prevID)
+		if _, rbTagErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
+			u.logf("[ERROR] Rollback tag failed for %s: %v\n", localImage, rbTagErr)
+			rbErr := fmt.Errorf("rollback tag %s to %s: %w", localImage, prevID, rbTagErr)
+			joined := errors.Join(wrappedRestart, rbErr)
+			res.Action = "rollback-failed"
+			res.ErrorDetail = joined.Error()
+			return res, joined
+		}
+		if _, rbRestartErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
+			u.logf("[ERROR] Rollback restart failed for %s/%s: %v\n", stackName, service, rbRestartErr)
+			rbErr := fmt.Errorf("rollback restart %s: %w", service, rbRestartErr)
+			joined := errors.Join(wrappedRestart, rbErr)
+			res.Action = "rollback-failed"
+			res.ErrorDetail = joined.Error()
+			return res, joined
+		}
+		res.Action = "rolled-back"
+		res.ErrorDetail = restartErr.Error()
+		return res, wrappedRestart
+	}
+	return res, nil
+}
+
+func (u *Updater) rollbackImageTag(
+	ctx context.Context,
+	user execx.TargetUser,
+	localImage string,
+	prevID string,
+	res Result,
+	cause error,
+) (Result, error) {
+	if prevID == "" {
+		res.Action = "error"
+		res.ErrorDetail = cause.Error()
+		return res, cause
+	}
+	u.logf("[WARN] Restoring %s to previous image %s\n", localImage, prevID)
+	if _, rbTagErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
+		u.logf("[ERROR] Rollback tag failed for %s: %v\n", localImage, rbTagErr)
+		rbErr := fmt.Errorf("rollback tag %s to %s: %w", localImage, prevID, rbTagErr)
+		joined := errors.Join(cause, rbErr)
+		res.Action = "rollback-failed"
+		res.ErrorDetail = joined.Error()
+		return res, joined
+	}
+	res.Action = "rolled-back"
+	res.ErrorDetail = cause.Error()
+	return res, cause
+}
+
+func (u *Updater) isBuildAlreadyCurrent(ctx context.Context, user execx.TargetUser, localImage, fingerprint, stateFile string) bool {
+	idRes, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
+		"podman", "image", "inspect", "--format", "{{.Id}}", localImage)
+	if err != nil {
+		return false
+	}
+	localID := execx.TrimOutput(idRes.Stdout)
+	if localID == "" {
+		return false
+	}
+	data, _, exists, err := fsutil.ReadFileNoFollowLimited(stateFile, maxStateFileBytes)
+	if err != nil {
+		u.logf("[WARN] Cannot read state file %s: %v\n", stateFile, err)
+		return false
+	}
+	if !exists {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == fmt.Sprintf("build %s %s", fingerprint, localID)
 }
 
 func (u *Updater) isAlreadyCurrent(ctx context.Context, user execx.TargetUser, localImage, tag, digest, stateFile string) bool {

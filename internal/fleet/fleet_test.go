@@ -124,7 +124,7 @@ func TestPSAggregatesAcrossMultipleRootlessUsers(t *testing.T) {
 	}
 	// Verify system-level systemctl was used for delayed podctl-update timer.
 	joinedCalls := strings.Join(r.calls, "\n")
-	if !strings.Contains(joinedCalls, "systemctl is-active podctl-update-caddy.timer") {
+	if !strings.Contains(joinedCalls, "systemctl is-active podctl-update.timer") {
 		t.Fatalf("expected system systemctl query for podctl-update timer, got:\n%s", joinedCalls)
 	}
 
@@ -247,6 +247,48 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("none mode leaves TimerUnit empty and skips timer query", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "none"}},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].TimerUnit != "" || got[0].Timer != "disabled" {
+			t.Fatalf("expected empty TimerUnit and disabled Timer, got %+v", got)
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "is-active") {
+			t.Fatalf("did not expect systemctl is-active call for mode=none, calls:\n%s", strings.Join(r.calls, "\n"))
+		}
+	})
+
+	t.Run("exit code 4 treats timer as inactive", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		r.runFn = func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "getent" {
+				return execx.Result{Stdout: "vw:x:1002:1002::/home/vw:/usr/sbin/nologin\n"}, nil
+			}
+			if name == "systemctl" && len(args) > 0 && args[0] == "is-active" {
+				return execx.Result{ExitCode: 4}, errors.New("exit status 4")
+			}
+			return execx.Result{}, nil
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed on exit code 4: %v", err)
+		}
+		if len(got) != 1 || got[0].Timer != "inactive" || got[0].TimerUnit != "podctl-update.timer" {
+			t.Fatalf("unexpected status on exit code 4: %+v", got)
+		}
+	})
+
 	t.Run("cancelled context returns error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -293,7 +335,7 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 	st := &config.Stack{
 		Name:  "vw",
 		User:  "vw",
-		Units: []string{"vw-internal.network", "vw-ts.container", "vw-vw.container"},
+		Units: []string{"vw-internal.network", "vw-ts.container", "vw-vw.container.tmpl"},
 	}
 
 	var out, errBuf bytes.Buffer
@@ -312,6 +354,12 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 	if got := r.calls[len(r.calls)-1]; got != wantOne {
 		t.Fatalf("unexpected single-container journalctl call:\ngot:  %s\nwant: %s", got, wantOne)
 	}
+
+	for _, badContainer := range []string{"-u", "--unit=evil", "a/b", "foo bar"} {
+		if err := m.Logs(context.Background(), st, badContainer, false, 10, "", &out, &errBuf); err == nil {
+			t.Fatalf("expected error for invalid container name %q", badContainer)
+		}
+	}
 }
 
 func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
@@ -323,21 +371,27 @@ func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
 	if err := m.Exec(context.Background(), st, "vw-vw", []string{"sh", "-c", "cat"}, strings.NewReader("hi"), &out, &errBuf); err != nil {
 		t.Fatalf("Exec with stdin failed: %v", err)
 	}
-	wantWithStdin := "[vw] podman exec -i vw-vw sh -c cat"
+	wantWithStdin := "[vw] podman exec -i -- vw-vw sh -c cat"
 	if got := r.calls[len(r.calls)-1]; got != wantWithStdin {
-		t.Fatalf("expected -i flag with stdin:\ngot:  %s\nwant: %s", got, wantWithStdin)
+		t.Fatalf("expected -i and -- with stdin:\ngot:  %s\nwant: %s", got, wantWithStdin)
 	}
 
 	if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("Exec without stdin failed: %v", err)
 	}
-	wantNoStdin := "[vw] podman exec vw-vw id"
+	wantNoStdin := "[vw] podman exec -- vw-vw id"
 	if got := r.calls[len(r.calls)-1]; got != wantNoStdin {
-		t.Fatalf("did not expect -i flag without stdin:\ngot:  %s\nwant: %s", got, wantNoStdin)
+		t.Fatalf("expected -- without -i when stdin is nil:\ngot:  %s\nwant: %s", got, wantNoStdin)
 	}
 
 	if err := m.Exec(context.Background(), st, "vw-vw", nil, nil, &out, &errBuf); err == nil {
 		t.Fatal("expected error for empty exec command")
+	}
+
+	for _, badContainer := range []string{"", "-u", "--privileged", "a/b", "foo bar"} {
+		if err := m.Exec(context.Background(), st, badContainer, []string{"id"}, nil, &out, &errBuf); err == nil {
+			t.Fatalf("expected error for invalid container name %q", badContainer)
+		}
 	}
 }
 
@@ -351,7 +405,10 @@ func TestSecretListAndSet(t *testing.T) {
 	t.Run("distinguishes missing secret from execution failure", func(t *testing.T) {
 		r := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, _ string, args ...string) (execx.Result, error) {
-				if len(args) == 3 && args[2] == "absent" {
+				if len(args) != 4 || args[0] != "secret" || args[1] != "inspect" || args[2] != "--" {
+					return execx.Result{}, fmt.Errorf("unexpected inspect args: %v", args)
+				}
+				if args[3] == "absent" {
 					return execx.Result{ExitCode: 125, Stderr: "Error: no such secret: absent"}, errors.New("exit status 125")
 				}
 				return execx.Result{}, nil
@@ -364,6 +421,23 @@ func TestSecretListAndSet(t *testing.T) {
 		}
 		if len(got) != 2 || !got[0].Exists || got[1].Exists {
 			t.Fatalf("unexpected SecretList result: %+v", got)
+		}
+	})
+
+	t.Run("rejects invalid secret names in SecretList and SecretSet", func(t *testing.T) {
+		m := newTestManager(t, &mockFleetRunner{})
+		for _, badName := range []string{"", "-f", "--driver=file", "a/b"} {
+			badStack := &config.Stack{
+				Name:    "vw",
+				User:    "vw",
+				Secrets: []config.SecretSpec{{Name: badName}},
+			}
+			if _, err := m.SecretList(context.Background(), badStack); err == nil {
+				t.Fatalf("expected SecretList error for %q", badName)
+			}
+			if err := m.SecretSet(context.Background(), st, badName, "val"); err == nil {
+				t.Fatalf("expected SecretSet error for %q", badName)
+			}
 		}
 	})
 
@@ -382,7 +456,10 @@ func TestSecretListAndSet(t *testing.T) {
 	t.Run("SecretSet streams value on stdin", func(t *testing.T) {
 		var captured string
 		r := &mockFleetRunner{
-			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
+				if strings.Join(args, " ") != "secret create --replace -- present -" {
+					return execx.Result{}, fmt.Errorf("unexpected create args: %v", args)
+				}
 				data, err := io.ReadAll(opts.Stdin)
 				if err != nil {
 					return execx.Result{}, err

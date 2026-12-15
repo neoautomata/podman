@@ -2,8 +2,14 @@ package execx
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildRunUserArgsAndSystemctlArgs(t *testing.T) {
@@ -122,8 +128,10 @@ func TestOSRunnerRunAsUser(t *testing.T) {
 	}{
 		{"zero value", TargetUser{}},
 		{"uid 0 non-root", TargetUser{Name: "alice", UID: 0}},
-		{"negative uid", TargetUser{Name: "vw", UID: -1}},
-		{"non-root empty name", TargetUser{Name: "", UID: 1001}},
+		{"negative uid", TargetUser{Name: "vw", UID: -1, Home: "/home/vw"}},
+		{"non-root empty name", TargetUser{Name: "", UID: 1001, Home: "/home/vw"}},
+		{"non-root dash name", TargetUser{Name: "-vw", UID: 1001, Home: "/home/vw"}},
+		{"non-root empty home", TargetUser{Name: "vw", UID: 1001, Home: ""}},
 	}
 	for _, tc := range invalidUsers {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,13 +168,89 @@ func TestOSRunnerRunAsUser(t *testing.T) {
 			})
 		}
 	}
+
+	// Reject invalid environment entries before invoking env or running directly.
+	invalidEnvCases := []struct {
+		label string
+		env   []string
+	}{
+		{"missing equals", []string{"NOEQUALS"}},
+		{"empty key", []string{"=value"}},
+		{"flag injection", []string{"-u"}},
+		{"nul in key", []string{"BAD\x00KEY=1"}},
+		{"nul in value", []string{"KEY=bad\x00val"}},
+	}
+	for _, u := range validUsers {
+		for _, ec := range invalidEnvCases {
+			t.Run(u.label+"/env/"+ec.label, func(t *testing.T) {
+				res, err := r.RunAsUser(context.Background(), u.user, RunOptions{Env: ec.env}, "true")
+				if err == nil || res.ExitCode != -1 {
+					t.Fatalf("expected fail-closed error for env %q, got res=%+v err=%v", ec.env, res, err)
+				}
+			})
+		}
+	}
 }
 
-func TestTrimOutput(t *testing.T) {
-	if got := TrimOutput("  hello world \n\t "); got != "hello world" {
-		t.Fatalf("TrimOutput unexpected result: %q", got)
+func TestOSRunnerRunCancelsProcessGroup(t *testing.T) {
+	r := NewOSRunner()
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(
+			ctx,
+			RunOptions{},
+			"sh",
+			"-c",
+			`sleep 30 & printf "%d" "$!" > "$1"; wait`,
+			"_",
+			pidFile,
+		)
+		done <- err
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil && len(raw) > 0 {
+			parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if parseErr == nil && parsed > 0 {
+				childPID = parsed
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if got := TrimOutput("\n\r\t"); got != "" {
-		t.Fatalf("TrimOutput whitespace unexpected result: %q", got)
+	if childPID == 0 {
+		cancel()
+		t.Fatal("timed out waiting for grandchild PID")
 	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after context cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cancelled Run to return")
+	}
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Ignore SIGKILL errors because the child may have already exited and the test fails next.
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("grandchild process %d remained alive after context cancellation", childPID)
 }

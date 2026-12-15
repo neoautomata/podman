@@ -24,7 +24,7 @@ sensitive = true
 
 [[secrets]]
 name = "vw_domain"
-prompt = "VaultWarden public URL (for example https://vault.example.com)"
+prompt = "VaultWarden public URL (for example https://vw.home.example.com)"
 sensitive = false
 pattern = '^https?://[^[:space:]/]+(/[^[:space:]]*)?$'
 

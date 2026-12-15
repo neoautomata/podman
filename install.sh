@@ -122,24 +122,63 @@ validate_no_symlink_ancestors() {
   local part=""
   local -a parts=()
   IFS='/' read -r -a parts <<<"${target#/}"
-  for part in "${parts[@]}"; do
-    if [[ -z "$part" || "$part" == "." ]]; then
-      continue
-    fi
-    if [[ "$part" == ".." ]]; then
-      log_error "Target path must not contain parent traversal: $target"
-      exit 1
-    fi
-    current="${current}/${part}"
-    if [[ -L "$current" ]]; then
-      log_error "Ancestor path must not be a symlink: $current"
-      exit 1
-    fi
-    if [[ -e "$current" && ! -d "$current" ]]; then
-      log_error "Ancestor path must be a directory: $current"
-      exit 1
-    fi
-  done
+  if (( ${#parts[@]} > 0 )); then
+    for part in "${parts[@]}"; do
+      if [[ -z "$part" || "$part" == "." ]]; then
+        continue
+      fi
+      if [[ "$part" == ".." ]]; then
+        log_error "Target path must not contain parent traversal: $target"
+        exit 1
+      fi
+      current="${current}/${part}"
+      if [[ -L "$current" ]]; then
+        log_error "Ancestor path must not be a symlink: $current"
+        exit 1
+      fi
+      if [[ -e "$current" && ! -d "$current" ]]; then
+        log_error "Ancestor path must be a directory: $current"
+        exit 1
+      fi
+    done
+  fi
+}
+
+validate_target_path() {
+  local dst="$1"
+  local label="$2"
+  if [[ -z "$dst" || "$dst" != /* ]]; then
+    log_error "Path for $label must be absolute: $dst"
+    exit 1
+  fi
+  if [[ "$dst" == */ ]]; then
+    log_error "Path for $label must not end with a slash: $dst"
+    exit 1
+  fi
+  local part=""
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"${dst#/}"
+  if (( ${#parts[@]} > 0 )); then
+    for part in "${parts[@]}"; do
+      if [[ "$part" == ".." ]]; then
+        log_error "Path for $label must not contain parent traversal: $dst"
+        exit 1
+      fi
+    done
+  fi
+  local dst_base=""
+  dst_base="$(basename -- "$dst")"
+  if [[ "$dst_base" == "." || "$dst_base" == ".." ]]; then
+    log_error "Path for $label must name a file: $dst"
+    exit 1
+  fi
+  local dst_dir=""
+  dst_dir="$(dirname -- "$dst")"
+  validate_no_symlink_ancestors "$dst_dir"
+  if [[ -L "$dst" || ( -e "$dst" && ! -f "$dst" ) ]]; then
+    log_error "Path for $label must be a regular file: $dst"
+    exit 1
+  fi
 }
 
 escape_toml_string() {
@@ -161,15 +200,9 @@ install_atomic() {
   local dst_dir=""
   local dst_base=""
   local tmp_file=""
+  validate_target_path "$dst" "target"
   dst_dir="$(dirname -- "$dst")"
   dst_base="$(basename -- "$dst")"
-
-  validate_no_symlink_ancestors "$dst_dir"
-
-  if [[ -L "$dst" || -d "$dst" ]]; then
-    log_error "Target path must be a regular file, not a symlink or directory: $dst"
-    exit 1
-  fi
 
   mkdir -p -- "$dst_dir"
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
@@ -188,6 +221,8 @@ install_atomic() {
 main() {
   parse_args "$@"
   check_prerequisites
+  validate_target_path "$BIN_PATH" "bin"
+  validate_target_path "$CONFIG_PATH" "config"
 
   local repo_dir=""
   repo_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -232,10 +267,7 @@ vars_path = "$esc_vars"
 bin_path = "$esc_bin"
 EOF
 
-  if [[ -L "$CONFIG_PATH" || -d "$CONFIG_PATH" ]]; then
-    log_error "Config path must be a regular file, not a symlink or directory: $CONFIG_PATH"
-    exit 1
-  fi
+  validate_target_path "$CONFIG_PATH" "config"
   if [[ ! -f "$CONFIG_PATH" ]]; then
     install_atomic "$cfg_tmp" "$CONFIG_PATH" "0644"
   else
@@ -243,7 +275,7 @@ EOF
   fi
   rm -f -- "$cfg_tmp"
 
-  log_info "Bootstrap complete. Run 'sudo $BIN_PATH doctor' and 'sudo $BIN_PATH apply' next."
+  log_info "The bootstrap installation is complete. Run 'sudo $BIN_PATH doctor' first. Next, run 'sudo $BIN_PATH apply'."
 }
 
 main "$@"

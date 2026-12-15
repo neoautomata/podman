@@ -86,14 +86,6 @@ func TestValidateTargetHome(t *testing.T) {
 	}
 }
 
-func TestSHA256Hex(t *testing.T) {
-	got := SHA256Hex([]byte("hello"))
-	want := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-	if got != want {
-		t.Fatalf("SHA256Hex(hello) = %q, want %q", got, want)
-	}
-}
-
 func TestReadFileNoFollowLimited(t *testing.T) {
 	tmp := t.TempDir()
 	regPath := filepath.Join(tmp, "data.txt")
@@ -101,16 +93,24 @@ func TestReadFileNoFollowLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Normal read.
+	// Normal read and exact size-limit read.
 	data, perm, exists, err := ReadFileNoFollowLimited(regPath, 10)
 	if err != nil || !exists || string(data) != "abcdef" || perm != 0o640 {
 		t.Fatalf("normal read: data=%q perm=%o exists=%v err=%v", data, perm, exists, err)
 	}
+	data, perm, exists, err = ReadFileNoFollowLimited(regPath, 6)
+	if err != nil || !exists || string(data) != "abcdef" || perm != 0o640 {
+		t.Fatalf("exact limit read: data=%q perm=%o exists=%v err=%v", data, perm, exists, err)
+	}
 
-	// Missing file returns exists=false, err=nil.
+	// Missing file and missing ancestor directory return exists=false, err=nil.
 	data, perm, exists, err = ReadFileNoFollowLimited(filepath.Join(tmp, "missing.txt"), 10)
 	if err != nil || exists || data != nil || perm != 0 {
 		t.Fatalf("missing read: data=%v perm=%o exists=%v err=%v", data, perm, exists, err)
+	}
+	data, perm, exists, err = ReadFileNoFollowLimited(filepath.Join(tmp, "no-such-dir", "missing.txt"), 10)
+	if err != nil || exists || data != nil || perm != 0 {
+		t.Fatalf("missing ancestor read: data=%v perm=%o exists=%v err=%v", data, perm, exists, err)
 	}
 
 	// Oversized file fails with ErrFileTooLarge.
@@ -123,13 +123,22 @@ func TestReadFileNoFollowLimited(t *testing.T) {
 		t.Fatal("expected error for negative maxBytes")
 	}
 
-	// Symlink target fails.
+	// Symlink leaf target fails.
 	sym := filepath.Join(tmp, "sym")
 	if err := os.Symlink(regPath, sym); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := ReadFileNoFollowLimited(sym, 10); err == nil {
 		t.Fatal("expected error reading symlink")
+	}
+
+	// Directory target fails.
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ReadFileNoFollowLimited(realDir, 10); err == nil {
+		t.Fatal("expected error reading directory")
 	}
 
 	// FIFO target fails without blocking.
@@ -141,14 +150,22 @@ func TestReadFileNoFollowLimited(t *testing.T) {
 		t.Fatal("expected error reading FIFO")
 	}
 
-	// Parent traversal after symlink ancestor fails.
-	realDir := filepath.Join(tmp, "real")
-	if err := os.MkdirAll(realDir, 0o755); err != nil {
+	// Non-directory ancestor fails.
+	if _, _, _, err := ReadFileNoFollowLimited(filepath.Join(regPath, "child"), 10); err == nil {
+		t.Fatal("expected error for non-directory ancestor")
+	}
+
+	// Symlink ancestor fails directly and with parent traversal.
+	insideReal := filepath.Join(realDir, "inside.txt")
+	if err := os.WriteFile(insideReal, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	linkDir := filepath.Join(tmp, "linkdir")
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, _, err := ReadFileNoFollowLimited(filepath.Join(linkDir, "inside.txt"), 10); err == nil {
+		t.Fatal("expected error reading file through symlink ancestor")
 	}
 	if _, _, _, err := ReadFileNoFollowLimited(linkDir+"/../data.txt", 10); err == nil {
 		t.Fatal("expected error for .. after symlink")

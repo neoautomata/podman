@@ -29,16 +29,16 @@ Secret=gw_google_client_id,type=env,target=GOOGLE_CLIENT_ID
 Secret=gw_google_client_secret,type=env,target=GOOGLE_CLIENT_SECRET
 Secret=gw_jwt_shared_key,type=env,target=JWT_SHARED_KEY
 
-# Environment (populated from /etc/podctl/vars.toml outside the repo)
-Environment="ADMIN_EMAIL={{.HostVars.admin_email}}"
-Environment="BASE_DOMAIN={{.HostVars.base_domain}}"
-Environment="SITE_DOMAIN={{.HostVars.site_domain}}"
-Environment="TAILNET_DOMAIN={{.HostVars.tailnet_domain}}"
-Environment="PARENT_EMAILS_REGEX={{.HostVars.parent_emails_regex}}"
-Environment="KID_EMAILS_REGEX={{.HostVars.kid_emails_regex}}"
-Environment="TRUSTED_PROXIES={{.HostVars.trusted_proxies}}"
-Environment="LOCAL_IP_CIDRS={{.HostVars.local_ip_cidrs}}"
-Environment="REMOTE_IP_CIDRS={{.HostVars.remote_ip_cidrs}}"
+# Environment values from host vars
+Environment="ADMIN_EMAIL={{systemdEnv .HostVars.admin_email}}"
+Environment="BASE_DOMAIN={{systemdEnv .HostVars.base_domain}}"
+Environment="SITE_DOMAIN={{systemdEnv .HostVars.site_domain}}"
+Environment="TAILNET_DOMAIN={{systemdEnv .HostVars.tailnet_domain}}"
+Environment="PARENT_EMAILS_REGEX={{systemdEnv .HostVars.parent_emails_regex}}"
+Environment="KID_EMAILS_REGEX={{systemdEnv .HostVars.kid_emails_regex}}"
+Environment="TRUSTED_PROXIES={{systemdEnv .HostVars.trusted_proxies}}"
+Environment="LOCAL_IP_CIDRS={{systemdEnv .HostVars.local_ip_cidrs}}"
+Environment="REMOTE_IP_CIDRS={{systemdEnv .HostVars.remote_ip_cidrs}}"
 
 # Health
 HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:2019/config/ || exit 1

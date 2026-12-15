@@ -90,12 +90,67 @@ func ReadFileNoFollowLimited(path string, maxBytes int64) ([]byte, fs.FileMode, 
 	if maxBytes < 0 {
 		return nil, 0, false, fmt.Errorf("maxBytes must be non-negative: %d", maxBytes)
 	}
-	if err := validateTargetFilePath(path); err != nil {
-		return nil, 0, false, err
+	if path == "" || !filepath.IsAbs(path) {
+		return nil, 0, false, fmt.Errorf("path must be absolute: %q", path)
 	}
-	f, err := os.OpenFile(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if strings.HasSuffix(path, "/") {
+		return nil, 0, false, fmt.Errorf("file path must not end with slash: %q", path)
+	}
+
+	var parts []string
+	for _, part := range strings.Split(path, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return nil, 0, false, fmt.Errorf("path must not contain parent traversal: %q", path)
+		}
+		parts = append(parts, part)
+	}
+	if len(parts) == 0 {
+		return nil, 0, false, fmt.Errorf("target path must be a regular file: %s", path)
+	}
+
+	dirFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, false, fmt.Errorf("open root directory: %w", err)
+	}
+	defer func() {
+		if dirFD >= 0 {
+			// Ignore close error on a read-only directory descriptor after traversal.
+			_ = syscall.Close(dirFD)
+		}
+	}()
+
+	current := ""
+	for _, part := range parts[:len(parts)-1] {
+		current = current + "/" + part
+		nextFD, openErr := syscall.Openat(dirFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		// Ignore close error on a read-only directory descriptor after traversal.
+		_ = syscall.Close(dirFD)
+		dirFD = -1
+		if openErr != nil {
+			if errors.Is(openErr, syscall.ENOENT) {
+				return nil, 0, false, nil
+			}
+			if errors.Is(openErr, syscall.ELOOP) {
+				return nil, 0, false, fmt.Errorf("ancestor path must not be a symlink: %s", current)
+			}
+			if errors.Is(openErr, syscall.ENOTDIR) {
+				return nil, 0, false, fmt.Errorf("ancestor path must be a directory: %s", current)
+			}
+			return nil, 0, false, fmt.Errorf("open ancestor %s: %w", current, openErr)
+		}
+		dirFD = nextFD
+	}
+
+	leaf := parts[len(parts)-1]
+	fileFD, err := syscall.Openat(dirFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	// Ignore close error on a read-only directory descriptor after traversal.
+	_ = syscall.Close(dirFD)
+	dirFD = -1
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
 			return nil, 0, false, nil
 		}
 		if errors.Is(err, syscall.ELOOP) {
@@ -103,6 +158,8 @@ func ReadFileNoFollowLimited(path string, maxBytes int64) ([]byte, fs.FileMode, 
 		}
 		return nil, 0, false, fmt.Errorf("open %s: %w", path, err)
 	}
+
+	f := os.NewFile(uintptr(fileFD), path)
 	defer func() {
 		// Ignore close error on a read-only descriptor because the read result is complete.
 		_ = f.Close()

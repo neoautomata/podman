@@ -12,8 +12,21 @@ import (
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/gomod"
 	"github.com/podctl/podctl/internal/oci"
 )
+
+type stubModuleSelector struct {
+	versions map[string]string
+	err      error
+}
+
+func (s *stubModuleSelector) SelectEligible(_ context.Context, modulePath string, _ time.Duration, _ time.Time) (gomod.Candidate, error) {
+	if s.err != nil {
+		return gomod.Candidate{}, s.err
+	}
+	return gomod.Candidate{Module: modulePath, Version: s.versions[modulePath]}, nil
+}
 
 type stubSelector struct {
 	cand       oci.Candidate
@@ -27,15 +40,22 @@ func (s *stubSelector) SelectEligible(_ context.Context, _, _ string, minAge tim
 }
 
 type mockUpdaterRunner struct {
-	calls           []string
-	localDigest     string
-	localID         string
-	pullFails       bool
-	rollbackTagFail bool
-	restartFailOnce bool
-	restartAlways   bool
-	restartCount    int
-	serviceActive   bool
+	calls              []string
+	localDigest        string
+	localID            string
+	pullFails          bool
+	pullStallRepo      string
+	pullHadDeadline    bool
+	buildStall         bool
+	buildHadDeadline   bool
+	failPostTagInspect bool
+	rollbackTagFail    bool
+	restartFailOnce    bool
+	restartAlways      bool
+	restartCount       int
+	serviceActive      bool
+	isActiveExitCode   int
+	isActiveErr        error
 }
 
 func (m *mockUpdaterRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
@@ -53,13 +73,34 @@ func (m *mockUpdaterRunner) Run(ctx context.Context, opts execx.RunOptions, name
 			}
 			if len(args) >= 4 && args[2] == "--format" {
 				if args[3] == "{{.Id}}" {
+					if m.failPostTagInspect && m.localID == "new-img-id" {
+						return execx.Result{ExitCode: 1}, errors.New("inspect failed")
+					}
 					return execx.Result{Stdout: m.localID + "\n"}, nil
 				}
 				return execx.Result{Stdout: m.localDigest + "\n"}, nil
 			}
 			return execx.Result{}, nil
 		}
+		if len(args) >= 1 && args[0] == "build" {
+			if _, ok := ctx.Deadline(); ok {
+				m.buildHadDeadline = true
+			}
+			if m.buildStall {
+				<-ctx.Done()
+				return execx.Result{ExitCode: -1}, ctx.Err()
+			}
+			m.localID = "built-img-id"
+			return execx.Result{}, nil
+		}
 		if len(args) >= 1 && args[0] == "pull" {
+			if _, ok := ctx.Deadline(); ok {
+				m.pullHadDeadline = true
+			}
+			if m.pullStallRepo != "" && len(args) >= 3 && strings.HasPrefix(args[2], m.pullStallRepo+"@") {
+				<-ctx.Done()
+				return execx.Result{ExitCode: -1}, ctx.Err()
+			}
 			if m.pullFails {
 				return execx.Result{ExitCode: 1}, errors.New("pull failed")
 			}
@@ -84,6 +125,9 @@ func (m *mockUpdaterRunner) Run(ctx context.Context, opts execx.RunOptions, name
 			sub = args[1]
 		}
 		if sub == "is-active" {
+			if m.isActiveErr != nil {
+				return execx.Result{ExitCode: m.isActiveExitCode}, m.isActiveErr
+			}
 			if m.serviceActive {
 				return execx.Result{}, nil
 			}
@@ -300,5 +344,336 @@ func TestUpdaterOptionsNonRootDryRunAndFailureModes(t *testing.T) {
 		if err == nil || len(badRes) != 1 || badRes[0].Action != "error" {
 			t.Fatalf("expected error for service %q: results=%+v err=%v", badSvc, badRes, err)
 		}
+	}
+}
+
+func TestUpdaterMaxMinAgeDaysRejected(t *testing.T) {
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: config.MaxMinAgeDays + 1,
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{}
+	u := New(&mockUpdaterRunner{}, sel, nil)
+
+	if _, err := u.UpdateStack(context.Background(), st, rootUser, Options{}); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("expected max min_age_days error from stack config, got %v", err)
+	}
+
+	st.Update.MinAgeDays = 7
+	tooLarge := config.MaxMinAgeDays + 1
+	if _, err := u.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &tooLarge}); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("expected max min_age_days error from options override, got %v", err)
+	}
+}
+
+func TestUpdaterIsActiveHandling(t *testing.T) {
+	const digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{
+		Repo:   "docker.io/vaultwarden/server",
+		Tag:    "1.35.0",
+		Digest: digest,
+	}}
+
+	t.Run("exit code 4 treats service as inactive", func(t *testing.T) {
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{
+			localID:          "prev-id",
+			localDigest:      "sha256:old",
+			isActiveExitCode: 4,
+			isActiveErr:      errors.New("unit not found"),
+		}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+		results, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(results) != 1 || results[0].Action != "updated" {
+			t.Fatalf("expected updated on exit code 4, got results=%+v err=%v", results, err)
+		}
+		if r.restartCount != 0 {
+			t.Fatalf("expected 0 restarts when unit is inactive, got %d", r.restartCount)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "vw-vw.service.state")); err != nil {
+			t.Fatalf("expected state file to be written: %v", err)
+		}
+	})
+
+	t.Run("non-3/4 error rolls back image tag and skips state write", func(t *testing.T) {
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{
+			localID:          "prev-id",
+			localDigest:      "sha256:old",
+			isActiveExitCode: 1,
+			isActiveErr:      errors.New("dbus unavailable"),
+		}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+		results, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err == nil || len(results) != 1 || results[0].Action != "rolled-back" {
+			t.Fatalf("expected rolled-back on is-active exit 1, got results=%+v err=%v", results, err)
+		}
+		if r.localID != "prev-id" {
+			t.Fatalf("expected image tag rollback to prev-id, got %q", r.localID)
+		}
+		if r.restartCount != 0 {
+			t.Fatalf("expected 0 restarts on is-active failure, got %d", r.restartCount)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "vw-vw.service.state")); err == nil {
+			t.Fatal("state file must not exist after is-active rollback")
+		}
+	})
+
+	t.Run("non-3/4 error with rollback tag failure returns rollback-failed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{
+			localID:          "prev-id",
+			localDigest:      "sha256:old",
+			rollbackTagFail:  true,
+			isActiveExitCode: 1,
+			isActiveErr:      errors.New("dbus unavailable"),
+		}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+		results, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err == nil || len(results) != 1 || results[0].Action != "rollback-failed" {
+			t.Fatalf("expected rollback-failed, got results=%+v err=%v", results, err)
+		}
+		if !strings.Contains(err.Error(), "rollback tag") {
+			t.Fatalf("expected joined rollback tag error, got %v", err)
+		}
+	})
+}
+
+func TestUpdaterPostTagInspectRollback(t *testing.T) {
+	const digest = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{
+		Repo:   "docker.io/vaultwarden/server",
+		Tag:    "1.35.1",
+		Digest: digest,
+	}}
+	stateDir := t.TempDir()
+	r := &mockUpdaterRunner{
+		localID:            "prev-id",
+		localDigest:        "sha256:old",
+		failPostTagInspect: true,
+		serviceActive:      true,
+	}
+	var buf bytes.Buffer
+	u := New(r, sel, &buf)
+
+	results, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err == nil || !strings.Contains(err.Error(), "inspect updated image") {
+		t.Fatalf("expected inspect updated image error, got results=%+v err=%v", results, err)
+	}
+	if len(results) != 1 || results[0].Action != "rolled-back" {
+		t.Fatalf("expected rolled-back action, got results=%+v", results)
+	}
+	if r.localID != "prev-id" {
+		t.Fatalf("expected image tag rollback to prev-id, got %q", r.localID)
+	}
+	if r.restartCount != 0 {
+		t.Fatalf("expected 0 restarts when post-tag inspect fails, got %d", r.restartCount)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "vw-vw.service.state")); statErr == nil {
+		t.Fatal("state file must not exist after post-tag inspect rollback")
+	}
+}
+
+func TestUpdaterPullTimeoutBoundsStalledPull(t *testing.T) {
+	const digest = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	st := &config.Stack{
+		Name: "gw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{
+				{
+					Repo:       "docker.io/slow/image",
+					LocalImage: "docker.io/slow/image:latest",
+					TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+					Service:    "gw-slow.service",
+				},
+				{
+					Repo:       "docker.io/fast/image",
+					LocalImage: "docker.io/fast/image:latest",
+					TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+					Service:    "gw-fast.service",
+				},
+			},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{
+		Tag:    "2.0.0",
+		Digest: digest,
+	}}
+	stateDir := t.TempDir()
+	r := &mockUpdaterRunner{
+		localID:       "prev-id",
+		localDigest:   "sha256:old",
+		pullStallRepo: "docker.io/slow/image",
+		serviceActive: true,
+	}
+	var buf bytes.Buffer
+	u := New(r, sel, &buf)
+
+	if _, err := u.UpdateStack(context.Background(), st, rootUser, Options{
+		StateDir:    stateDir,
+		PullTimeout: -1 * time.Second,
+	}); err == nil || !strings.Contains(err.Error(), "pull timeout must be non-negative") {
+		t.Fatalf("expected negative pull timeout error, got %v", err)
+	}
+
+	results, err := u.UpdateStack(context.Background(), st, rootUser, Options{
+		StateDir:    stateDir,
+		PullTimeout: 25 * time.Millisecond,
+	})
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded error for stalled pull, got results=%+v err=%v", results, err)
+	}
+	if !r.pullHadDeadline {
+		t.Fatal("expected podman pull context to have a deadline")
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %+v", results)
+	}
+	if results[0].Action != "error" {
+		t.Fatalf("expected stalled image action=error, got %+v", results[0])
+	}
+	if results[1].Action != "updated" {
+		t.Fatalf("expected second image to update after first timed out, got %+v", results[1])
+	}
+}
+
+func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
+	const digest = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	st := &config.Stack{
+		Name: "gw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				BaseImage: &config.UpdateBuildBaseSpec{
+					Repo:       "docker.io/caddy",
+					TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+					BuildArg:   "CADDY_VERSION",
+				},
+				GoModules: []config.UpdateGoModuleSpec{
+					{Module: "github.com/caddy-dns/cloudflare", BuildArg: "CF_DNS_VERSION"},
+					{Module: "github.com/greenpau/caddy-security", BuildArg: "CADDY_SECURITY_VERSION"},
+				},
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{Repo: "docker.io/caddy", Tag: "2.11.9", Digest: digest}}
+	modSel := &stubModuleSelector{versions: map[string]string{
+		"github.com/caddy-dns/cloudflare":    "v0.2.4",
+		"github.com/greenpau/caddy-security": "v1.8.1",
+	}}
+	stateDir := t.TempDir()
+	r := &mockUpdaterRunner{
+		localID:       "prev-caddy-id",
+		serviceActive: true,
+	}
+	var buf bytes.Buffer
+	u := New(r, sel, &buf)
+	u.ModuleSelector = modSel
+
+	// 1. Dry run reports would-update without running podman build.
+	dryRes, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, DryRun: true})
+	if err != nil || len(dryRes) != 1 || dryRes[0].Action != "would-update" {
+		t.Fatalf("expected would-update on dry run, got (%+v, %v)", dryRes, err)
+	}
+	if strings.Contains(strings.Join(r.calls, "\n"), "podman build") {
+		t.Fatalf("dry run must not execute podman build: %v", r.calls)
+	}
+
+	// 2. Real build passes --build-arg flags, restarts service, and persists state.
+	r.calls = nil
+	res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(res) != 1 || res[0].Action != "updated" {
+		t.Fatalf("expected updated build, got (%+v, %v)", res, err)
+	}
+	if !r.buildHadDeadline {
+		t.Fatal("expected podman build context to have a deadline")
+	}
+	joined := strings.Join(r.calls, "\n")
+	for _, want := range []string{
+		"--build-arg CADDY_VERSION=2.11.9",
+		"--build-arg CF_DNS_VERSION=v0.2.4",
+		"--build-arg CADDY_SECURITY_VERSION=v1.8.1",
+		"systemctl restart gw-caddy.service",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in build calls:\n%s", want, joined)
+		}
+	}
+
+	// 3. Re-running with unchanged versions is up-to-date and does not rebuild.
+	r.calls = nil
+	res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(res2) != 1 || res2[0].Action != "up-to-date" {
+		t.Fatalf("expected up-to-date on second run, got (%+v, %v)", res2, err)
+	}
+	if strings.Contains(strings.Join(r.calls, "\n"), "podman build") {
+		t.Fatalf("up-to-date build must not run podman build: %v", r.calls)
+	}
+
+	// 4. Newer plugin version triggers rebuild. Restart failure rolls back to previous image ID.
+	modSel.versions["github.com/caddy-dns/cloudflare"] = "v0.2.5"
+	r.restartCount = 0
+	r.restartFailOnce = true
+	r.calls = nil
+	res3, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err == nil || len(res3) != 1 || res3[0].Action != "rolled-back" {
+		t.Fatalf("expected rolled-back on restart failure, got (%+v, %v)", res3, err)
+	}
+	if r.localID != "built-img-id" {
+		t.Fatalf("expected rollback to previous image ID built-img-id, got %q", r.localID)
+	}
+
+	// 5. Stalled podman build respects BuildTimeout.
+	r.restartFailOnce = false
+	r.buildStall = true
+	res4, err := u.UpdateStack(context.Background(), st, rootUser, Options{
+		StateDir:     stateDir,
+		BuildTimeout: 25 * time.Millisecond,
+	})
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || len(res4) != 1 || res4[0].Action != "error" {
+		t.Fatalf("expected build deadline exceeded error, got (%+v, %v)", res4, err)
 	}
 }

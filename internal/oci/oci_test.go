@@ -279,17 +279,78 @@ func TestParseNextLinkSecurity(t *testing.T) {
 		t.Fatalf("unexpected same-host link parse: got=%q err=%v", got, err)
 	}
 
+	validLinks := []struct {
+		name string
+		hdr  string
+		want string
+	}{
+		{
+			name: "unquoted rel=next",
+			hdr:  `</v2/org/app/tags/list?page=2>; rel=next`,
+			want: "https://ghcr.io/v2/org/app/tags/list?page=2",
+		},
+		{
+			name: "uppercase parameter name",
+			hdr:  `</v2/org/app/tags/list?page=2>; REL=next`,
+			want: "https://ghcr.io/v2/org/app/tags/list?page=2",
+		},
+		{
+			name: "multiple params and entries",
+			hdr:  `</v2/org/app/tags/list?page=1>; rel="prev", </v2/org/app/tags/list?page=3>; foo="bar"; Rel = next`,
+			want: "https://ghcr.io/v2/org/app/tags/list?page=3",
+		},
+		{
+			name: "non-matching rel ignored",
+			hdr:  `</v2/org/app/tags/list?page=2>; rel="next-page"`,
+			want: "",
+		},
+	}
+	for _, tc := range validLinks {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseNextLink(tc.hdr, "https", "ghcr.io")
+			if err != nil || got != tc.want {
+				t.Fatalf("parseNextLink(%q) = (%q, %v), want (%q, nil)", tc.hdr, got, err, tc.want)
+			}
+		})
+	}
+
 	badLinks := []string{
 		`<https://evil.example/v2/org/app/tags/list?page=2>; rel="next"`,
 		`<http://ghcr.io/v2/org/app/tags/list?page=2>; rel="next"`,
 		`<//evil.example/v2/org/app/tags/list?page=2>; rel="next"`,
 		`<https://user@ghcr.io/v2/org/app/tags/list?page=2>; rel="next"`,
 		`<relative/path>; rel="next"`,
+		`malformed-without-brackets; rel=next`,
 	}
 	for _, hdr := range badLinks {
 		if next, err := parseNextLink(hdr, "https", "ghcr.io"); err == nil {
 			t.Errorf("parseNextLink(%q) succeeded with %q, want error", hdr, next)
 		}
+	}
+}
+
+func TestListTagsUnquotedNextRelPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			writeResponse(t, w, `{"tags":["v2.0.0"]}`)
+			return
+		}
+		w.Header().Set("Link", `</v2/org/app/tags/list?page=2>; rel=next`)
+		writeResponse(t, w, `{"tags":["v1.0.0"]}`)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+	tags, err := c.listTags(context.Background(), u.Host, "org/app", make(map[string]string))
+	if err != nil {
+		t.Fatalf("listTags failed: %v", err)
+	}
+	if len(tags) != 2 || tags[0] != "v1.0.0" || tags[1] != "v2.0.0" {
+		t.Fatalf("unexpected tags from unquoted rel=next pagination: %v", tags)
 	}
 }
 

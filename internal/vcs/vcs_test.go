@@ -152,6 +152,40 @@ func TestDetectAndSyncGitAndJJ(t *testing.T) {
 	}
 }
 
+func TestSyncJJSlashBranchQuotesRevset(t *testing.T) {
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rJJ := &mockVCSRunner{
+		jjBefore: "jj111",
+		jjParent: "jj111",
+		jjAfter:  "jj222",
+		diffOut:  "M stacks/vw/stack.toml\n",
+	}
+	res, err := Sync(context.Background(), rJJ, jjDir, "release/v1", false)
+	if err != nil || !res.AnyChanged || res.GoChanged {
+		t.Fatalf("unexpected jj sync result for slash branch: %+v err=%v", res, err)
+	}
+	wantLog := `jj log -r bookmarks(exact:"release/v1") --no-graph -T commit_id`
+	logCount := 0
+	sawNew := false
+	for _, c := range rJJ.calls {
+		if c == wantLog {
+			logCount++
+		}
+		if c == "jj new -- release/v1" {
+			sawNew = true
+		}
+	}
+	if logCount != 2 {
+		t.Fatalf("expected 2 quoted jj log calls (%s), got %d in calls: %v", wantLog, logCount, rJJ.calls)
+	}
+	if !sawNew {
+		t.Fatalf("expected jj new -- release/v1, got calls: %v", rJJ.calls)
+	}
+}
+
 func TestSyncJJNoOpAndRenameDetection(t *testing.T) {
 	jjDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {

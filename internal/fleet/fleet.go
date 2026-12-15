@@ -135,36 +135,47 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 	}
 
 	out := make([]UnitStatus, 0)
+	globalTimerChecked := false
+	globalTimerState := ""
 	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		timerName := fmt.Sprintf("podctl-update-%s.timer", t.stack.Name)
-		if t.stack.Update.Mode == "podman" {
-			timerName = "podman-auto-update.timer"
-		}
+		timerName := ""
 		timerState := "disabled"
 		if t.stack.Update.Mode != "none" {
-			var tRes execx.Result
-			var tErr error
+			timerName = "podctl-update.timer"
 			if t.stack.Update.Mode == "podman" {
-				tRes, tErr = m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{},
-					"systemctl", execx.SystemctlArgs(t.user, "is-active", timerName)...)
+				timerName = "podman-auto-update.timer"
+			}
+			if t.stack.Update.Mode != "podman" && globalTimerChecked {
+				timerState = globalTimerState
 			} else {
-				tRes, tErr = m.Runner.Run(ctx, execx.RunOptions{}, "systemctl", "is-active", timerName)
-			}
-			if tErr != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				var tRes execx.Result
+				var tErr error
+				if t.stack.Update.Mode == "podman" {
+					tRes, tErr = m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{},
+						"systemctl", execx.SystemctlArgs(t.user, "is-active", timerName)...)
+				} else {
+					tRes, tErr = m.Runner.Run(ctx, execx.RunOptions{}, "systemctl", "is-active", timerName)
 				}
-				// Exit code 3 means the timer unit is inactive, not a systemctl failure.
-				if tRes.ExitCode != 3 {
-					return nil, fmt.Errorf("check timer %s for stack %s: %w", timerName, t.stack.Name, tErr)
+				if tErr != nil {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					// Exit code 3 means inactive and exit code 4 means unknown or not found on systemd 250+.
+					if tRes.ExitCode != 3 && tRes.ExitCode != 4 {
+						return nil, fmt.Errorf("check timer %s for stack %s: %w", timerName, t.stack.Name, tErr)
+					}
+					timerState = "inactive"
 				}
-				timerState = "inactive"
-			}
-			if s := execx.TrimOutput(tRes.Stdout); s != "" {
-				timerState = s
+				if s := execx.TrimOutput(tRes.Stdout); s != "" {
+					timerState = s
+				}
+				if t.stack.Update.Mode != "podman" {
+					globalTimerChecked = true
+					globalTimerState = timerState
+				}
 			}
 		}
 
@@ -221,6 +232,11 @@ func (m *Manager) Control(ctx context.Context, st *config.Stack, action string) 
 
 // Logs streams journalctl logs for a stack or one of its containers.
 func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, follow bool, lines int, since string, stdout, stderr io.Writer) error {
+	if container != "" {
+		if err := validateContainerName(container); err != nil {
+			return err
+		}
+	}
 	user, err := m.lookupStackUser(ctx, st)
 	if err != nil {
 		return err
@@ -237,8 +253,9 @@ func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, 
 		args = append(args, "-u", unit)
 	} else {
 		for _, u := range st.Units {
-			if strings.HasSuffix(u, ".container") {
-				svc := strings.TrimSuffix(u, ".container") + ".service"
+			unitName := strings.TrimSuffix(u, ".tmpl")
+			if strings.HasSuffix(unitName, ".container") {
+				svc := strings.TrimSuffix(unitName, ".container") + ".service"
 				args = append(args, "-u", svc)
 			}
 		}
@@ -258,6 +275,9 @@ func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, 
 
 // Exec runs a command inside a container under the stack's user.
 func (m *Manager) Exec(ctx context.Context, st *config.Stack, container string, cmdArgs []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if err := validateContainerName(container); err != nil {
+		return err
+	}
 	if len(cmdArgs) == 0 {
 		return fmt.Errorf("exec requires a command to run inside %s", container)
 	}
@@ -269,7 +289,7 @@ func (m *Manager) Exec(ctx context.Context, st *config.Stack, container string, 
 	if stdin != nil {
 		args = append(args, "-i")
 	}
-	args = append(args, container)
+	args = append(args, "--", container)
 	args = append(args, cmdArgs...)
 	_, err = m.Runner.RunAsUser(ctx, user, execx.RunOptions{
 		Stdin:  stdin,
@@ -293,7 +313,10 @@ func (m *Manager) SecretList(ctx context.Context, st *config.Stack) ([]SecretSta
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		res, inspectErr := m.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "secret", "inspect", sec.Name)
+		if err := config.ValidateSecretName(sec.Name); err != nil {
+			return nil, err
+		}
+		res, inspectErr := m.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "secret", "inspect", "--", sec.Name)
 		exists := inspectErr == nil
 		if inspectErr != nil {
 			if err := ctx.Err(); err != nil {
@@ -315,13 +338,16 @@ func (m *Manager) SecretList(ctx context.Context, st *config.Stack) ([]SecretSta
 
 // SecretSet creates or replaces a Podman secret by streaming value over stdin.
 func (m *Manager) SecretSet(ctx context.Context, st *config.Stack, secretName, value string) error {
+	if err := config.ValidateSecretName(secretName); err != nil {
+		return err
+	}
 	user, err := m.lookupStackUser(ctx, st)
 	if err != nil {
 		return err
 	}
 	_, err = m.Runner.RunAsUser(ctx, user, execx.RunOptions{
 		Stdin: strings.NewReader(value),
-	}, "podman", "secret", "create", "--replace", secretName, "-")
+	}, "podman", "secret", "create", "--replace", "--", secretName, "-")
 	if err != nil {
 		return fmt.Errorf("set secret %s for %s: %w", secretName, st.Name, err)
 	}
@@ -359,7 +385,7 @@ func (m *Manager) VolumeExport(ctx context.Context, st *config.Stack, volumeName
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			// Ignore temp removal errors during failure cleanup because the primary error is returned.
+			// Ignore temp removal errors during failure cleanup because the function returns the primary error.
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -391,6 +417,19 @@ func (m *Manager) VolumeExport(ctx context.Context, st *config.Stack, volumeName
 		return fmt.Errorf("rename export file to %s: %w", absPath, err)
 	}
 	cleanupTmp = false
+
+	dirFile, err := os.Open(outDir)
+	if err != nil {
+		return fmt.Errorf("open export directory %s: %w", outDir, err)
+	}
+	if err := dirFile.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+		// Ignore close error on directory sync failure because the sync error is primary.
+		_ = dirFile.Close()
+		return fmt.Errorf("sync export directory %s: %w", outDir, err)
+	}
+	if err := dirFile.Close(); err != nil {
+		return fmt.Errorf("close export directory %s: %w", outDir, err)
+	}
 	return nil
 }
 
@@ -522,6 +561,13 @@ func (m *Manager) lookupStackUser(ctx context.Context, st *config.Stack) (execx.
 		return execx.TargetUser{}, fmt.Errorf("user %s for stack %s does not exist. Run podctl apply %s first", st.User, st.Name, st.Name)
 	}
 	return user, nil
+}
+
+func validateContainerName(container string) error {
+	if container == "" || strings.HasPrefix(container, "-") || strings.Contains(container, "/") || strings.ContainsAny(container, " \t\r\n") {
+		return fmt.Errorf("invalid container name: %q", container)
+	}
+	return nil
 }
 
 func validateVolumeName(volumeName string) error {

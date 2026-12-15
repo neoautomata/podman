@@ -21,7 +21,7 @@ type mapPrompter struct {
 	values map[string]string
 }
 
-func (m mapPrompter) Prompt(label string, _ bool) (string, error) {
+func (m mapPrompter) Prompt(_ context.Context, label string, _ bool) (string, error) {
 	key := strings.SplitN(label, " ", 2)[0]
 	if v, ok := m.values[key]; ok {
 		return v, nil
@@ -30,20 +30,29 @@ func (m mapPrompter) Prompt(label string, _ bool) (string, error) {
 }
 
 type mockReconcileRunner struct {
-	calls        []string
-	homesDir     string
-	users        map[string]execx.TargetUser
-	secrets      map[string]map[string]string
-	activeUnits  map[string]bool
-	validateFail bool
+	calls           []string
+	homesDir        string
+	users           map[string]execx.TargetUser
+	secrets         map[string]map[string]string
+	activeUnits     map[string]bool
+	validateFail    bool
+	validateFailFor map[string]bool
+	reloadFailFor   map[string]bool
+	catFailUnit     string
+	startFailUnit   string
+	userdelFail     bool
+	getentErrFor    map[string]error
 }
 
 func newMockReconcileRunner(homesDir string) *mockReconcileRunner {
 	return &mockReconcileRunner{
-		homesDir:    homesDir,
-		users:       make(map[string]execx.TargetUser),
-		secrets:     make(map[string]map[string]string),
-		activeUnits: make(map[string]bool),
+		homesDir:        homesDir,
+		users:           make(map[string]execx.TargetUser),
+		secrets:         make(map[string]map[string]string),
+		activeUnits:     make(map[string]bool),
+		validateFailFor: make(map[string]bool),
+		reloadFailFor:   make(map[string]bool),
+		getentErrFor:    make(map[string]error),
 	}
 }
 
@@ -62,11 +71,21 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 
 	switch name {
 	case "getent":
-		u, ok := m.users[args[len(args)-1]]
+		uname := args[len(args)-1]
+		if err, ok := m.getentErrFor[uname]; ok {
+			return execx.Result{ExitCode: 1}, err
+		}
+		u, ok := m.users[uname]
 		if !ok {
 			return execx.Result{ExitCode: 2}, errors.New("exit 2")
 		}
 		return execx.Result{Stdout: fmt.Sprintf("%s:x:%d:%d::%s:/usr/sbin/nologin\n", u.Name, u.UID, u.GID, u.Home)}, nil
+
+	case "userdel":
+		if m.userdelFail {
+			return execx.Result{ExitCode: 8}, errors.New("user is currently used by process")
+		}
+		return execx.Result{}, nil
 
 	case "useradd":
 		uname := args[len(args)-1]
@@ -94,15 +113,15 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 		return osRunner.Run(ctx, opts, name, args...)
 
 	case "podman":
-		if len(args) >= 3 && args[0] == "secret" && args[1] == "inspect" {
+		if len(args) >= 4 && args[0] == "secret" && args[1] == "inspect" && args[2] == "--" {
 			if m.secrets[user.Name] != nil {
-				if _, ok := m.secrets[user.Name][args[2]]; ok {
+				if _, ok := m.secrets[user.Name][args[3]]; ok {
 					return execx.Result{}, nil
 				}
 			}
 			return execx.Result{ExitCode: 1}, errors.New("missing secret")
 		}
-		if len(args) >= 3 && args[0] == "secret" && args[1] == "create" {
+		if len(args) >= 4 && args[0] == "secret" && args[1] == "create" && args[2] == "--" {
 			if m.secrets[user.Name] == nil {
 				m.secrets[user.Name] = make(map[string]string)
 			}
@@ -110,12 +129,18 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 			if err != nil {
 				return execx.Result{ExitCode: 1}, err
 			}
-			m.secrets[user.Name][args[2]] = string(valBytes)
+			m.secrets[user.Name][args[3]] = string(valBytes)
 			return execx.Result{}, nil
 		}
 		if len(args) >= 3 && args[0] == "exec" && args[2] == "validate" {
-			if m.validateFail {
+			if m.validateFail || m.validateFailFor[user.Name+":"+args[1]] {
 				return execx.Result{ExitCode: 1}, errors.New("invalid caddy config")
+			}
+			return execx.Result{}, nil
+		}
+		if len(args) >= 3 && args[0] == "exec" && args[2] == "reload" {
+			if m.reloadFailFor[user.Name+":"+args[1]] {
+				return execx.Result{ExitCode: 1}, errors.New("reload failed")
 			}
 			return execx.Result{}, nil
 		}
@@ -129,6 +154,11 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 		unit := args[len(args)-1]
 		key := user.Name + ":" + unit
 		switch sub {
+		case "cat":
+			if m.catFailUnit != "" && (m.catFailUnit == unit || m.catFailUnit == key) {
+				return execx.Result{ExitCode: 1}, errors.New("unit not found")
+			}
+			return execx.Result{}, nil
 		case "is-active":
 			if m.activeUnits[key] {
 				return execx.Result{}, nil
@@ -137,6 +167,9 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 		case "is-enabled":
 			return execx.Result{ExitCode: 1}, errors.New("disabled")
 		case "start", "restart", "reload-or-restart":
+			if m.startFailUnit != "" && (m.startFailUnit == unit || m.startFailUnit == key) {
+				return execx.Result{ExitCode: 1}, errors.New("start failed")
+			}
 			m.activeUnits[key] = true
 			return execx.Result{}, nil
 		case "stop":
@@ -277,16 +310,16 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 		t.Fatal("expected file changes on initial apply")
 	}
 
-	// Check system-level delayed updater units installed in opts.SystemdDir and enabled as root.
-	sysTimerPath := filepath.Join(systemdDir, "podctl-update-vw.timer")
+	// Check host-wide delayed updater units installed in opts.SystemdDir and enabled as root.
+	sysTimerPath := filepath.Join(systemdDir, "podctl-update.timer")
 	if _, err := os.Stat(sysTimerPath); err != nil {
 		t.Fatalf("expected system timer at %s: %v", sysTimerPath, err)
 	}
-	if _, err := os.Stat(filepath.Join(systemdDir, "podctl-update-vw.service")); err != nil {
+	if _, err := os.Stat(filepath.Join(systemdDir, "podctl-update.service")); err != nil {
 		t.Fatalf("expected system service in %s: %v", systemdDir, err)
 	}
-	if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] systemctl enable --now podctl-update-vw.timer") {
-		t.Fatalf("expected system systemctl enable for podctl-update-vw.timer:\n%s", strings.Join(runner.calls, "\n"))
+	if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] systemctl enable --now podctl-update.timer") {
+		t.Fatalf("expected system systemctl enable for podctl-update.timer:\n%s", strings.Join(runner.calls, "\n"))
 	}
 
 	// Check caddy template and dropped vw snippet inside caddy's home.
@@ -313,7 +346,7 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 		t.Fatalf("expected caddy validate and reload in calls:\n%s", joinedCalls)
 	}
 
-	// 3. Validate failure on updated drop must roll back snippet to previous content and skip reload.
+	// 3. Validate failure on updated drop must revert snippet to previous content and skip reload.
 	mustWrite(t, filepath.Join(repo, "stacks", "vw", "drops", "10-vw.caddy.tmpl"), "BROKEN SYNTAX\n")
 	runner.validateFail = true
 	runner.calls = nil
@@ -332,7 +365,7 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 		t.Fatal("must not call caddy reload after validate failure")
 	}
 
-	// 4. Switch vw to --update-mode podman: injects AutoUpdate=registry and disables podctl-update-vw.timer.
+	// 4. Switch vw to --update-mode podman: injects AutoUpdate=registry and removes podctl-update.timer.
 	runner.validateFail = false
 	mustWrite(t, filepath.Join(repo, "stacks", "vw", "drops", "10-vw.caddy.tmpl"), "{{.HostVars.public_host}} {\n  reverse_proxy vw:80\n}\n")
 	runner.calls = nil
@@ -349,14 +382,14 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 		t.Fatalf("expected AutoUpdate=registry in vw-vw.container, got:\n%s", string(installedCtr))
 	}
 	podmanCalls := strings.Join(runner.calls, "\n")
-	if !strings.Contains(podmanCalls, "[root] systemctl disable --now podctl-update-vw.timer") {
-		t.Fatalf("expected system podctl-update-vw.timer disabled before prune:\n%s", podmanCalls)
+	if !strings.Contains(podmanCalls, "[root] systemctl disable --now podctl-update.timer") {
+		t.Fatalf("expected host-wide podctl-update.timer disabled after mode switch:\n%s", podmanCalls)
 	}
 	if !strings.Contains(podmanCalls, "[vw] systemctl --user enable --now podman-auto-update.timer") {
 		t.Fatalf("expected podman-auto-update.timer enabled:\n%s", podmanCalls)
 	}
 	if _, err := os.Stat(sysTimerPath); !os.IsNotExist(err) {
-		t.Fatalf("expected system timer pruned after mode switch, err=%v", err)
+		t.Fatalf("expected system timer removed after mode switch, err=%v", err)
 	}
 
 	// 5. Remove vw: deletes units and cross-stack drop, and reloads caddy.
@@ -714,5 +747,698 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	if !strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy validate --config /etc/caddy/Caddyfile") ||
 		!strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy reload --config /etc/caddy/Caddyfile") {
 		t.Fatalf("expected gw-caddy validate and reload in:\n%s", joinedCalls)
+	}
+}
+
+func buildMultiReceiverRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+
+	for _, name := range []string{"proxy-a", "proxy-b"} {
+		dir := filepath.Join(repo, "stacks", name)
+		mustMkdir(t, dir)
+		mustWrite(t, filepath.Join(dir, name+".container"), "[Container]\nImage=docker.io/library/caddy:2\nPull=missing\n")
+		mustWrite(t, filepath.Join(dir, "stack.toml"), fmt.Sprintf(`
+name = %q
+primary_unit = "%s.service"
+units = ["%s.container"]
+
+[drop_slots.sites]
+dir = "config/sites.d"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", %q, "validate"]
+reload_cmd = ["podman", "exec", %q, "reload"]
+
+[update]
+mode = "none"
+`, name, name, name, name, name))
+	}
+
+	appDir := filepath.Join(repo, "stacks", "app")
+	mustMkdir(t, filepath.Join(appDir, "drops"))
+	mustWrite(t, filepath.Join(appDir, "app.container"), "[Container]\nImage=docker.io/library/alpine:3\nPull=missing\n")
+	mustWrite(t, filepath.Join(appDir, "drops", "a.caddy"), "a.example.test { respond \"ok\" }\n")
+	mustWrite(t, filepath.Join(appDir, "drops", "b.caddy"), "b.example.test { respond \"ok\" }\n")
+	mustWrite(t, filepath.Join(appDir, "stack.toml"), `
+name = "app"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[drops]]
+target_stack = "proxy-a"
+slot = "sites"
+filename = "10-app.caddy"
+src = "drops/a.caddy"
+
+[[drops]]
+target_stack = "proxy-b"
+slot = "sites"
+filename = "10-app.caddy"
+src = "drops/b.caddy"
+
+[update]
+mode = "none"
+`)
+	return repo
+}
+
+func TestMultiSlotValidationFailureRevertsAllReceivers(t *testing.T) {
+	repo := buildMultiReceiverRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	runner.validateFailFor["proxy-b:proxy-b"] = true
+	store := state.NewStore(stateDir)
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: store,
+		Out:        &out,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+
+	_, err = eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	})
+	if err == nil {
+		t.Fatal("expected validation failure for proxy-b")
+	}
+
+	// Neither proxy-a nor proxy-b may be reloaded when any slot fails validation.
+	joinedCalls := strings.Join(runner.calls, "\n")
+	if strings.Contains(joinedCalls, "podman exec proxy-a reload") || strings.Contains(joinedCalls, "podman exec proxy-b reload") {
+		t.Fatalf("must not reload any receiver when validation fails:\n%s", joinedCalls)
+	}
+	// Rollback must run in reverse order of mutation (proxy-b before proxy-a).
+	rmB := strings.Index(joinedCalls, "[proxy-b] rm -f --")
+	rmA := strings.Index(joinedCalls, "[proxy-a] rm -f --")
+	if rmB < 0 || rmA < 0 || rmB > rmA {
+		t.Fatalf("expected reverse-order drop rollback (proxy-b before proxy-a) in:\n%s", joinedCalls)
+	}
+
+	// Both drops must be reverted (removed because they did not exist before).
+	for _, name := range []string{"proxy-a", "proxy-b"} {
+		dropPath := filepath.Join(homes, name, "config", "sites.d", "10-app.caddy")
+		if _, statErr := os.Stat(dropPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected drop %s reverted, stat err=%v", dropPath, statErr)
+		}
+		stState, loadErr := store.Load(name)
+		if loadErr != nil || stState == nil {
+			t.Fatalf("expected committed state for %s preserved, err=%v", name, loadErr)
+		}
+	}
+
+	// App state must have its committed unit file and must NOT record reverted drops.
+	appState, err := store.Load("app")
+	if err != nil || appState == nil {
+		t.Fatalf("expected interim state for app preserved, err=%v", err)
+	}
+	for _, f := range appState.Files {
+		if f.TargetStack != "" {
+			t.Fatalf("reverted drop must not be recorded in app state: %+v", f)
+		}
+	}
+
+	// Error log must use ASD-STE100 wording.
+	if !strings.Contains(out.String(), "Reverting drop changes.") {
+		t.Fatalf("expected 'Reverting drop changes.' in output, got:\n%s", out.String())
+	}
+}
+
+func TestReloadFailureRevertsAllDrops(t *testing.T) {
+	repo := buildMultiReceiverRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	runner.reloadFailFor["proxy-b:proxy-b"] = true
+	store := state.NewStore(stateDir)
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: store,
+		Out:        &bytes.Buffer{},
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}); err == nil {
+		t.Fatal("expected reload failure for proxy-b")
+	}
+
+	for _, name := range []string{"proxy-a", "proxy-b"} {
+		dropPath := filepath.Join(homes, name, "config", "sites.d", "10-app.caddy")
+		if _, statErr := os.Stat(dropPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected drop %s reverted after reload failure, stat err=%v", dropPath, statErr)
+		}
+	}
+}
+
+func TestMidApplyFailureRevertsDropsAndPreservesEarlierState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failCat   bool
+		failStart bool
+	}{
+		{name: "systemctl_cat_failure", failCat: true},
+		{name: "reconcile_services_failure", failStart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := buildTestRepo(t)
+			tmp := t.TempDir()
+			homes := filepath.Join(tmp, "homes")
+			stateDir := filepath.Join(tmp, "state")
+			varsPath := filepath.Join(tmp, "vars.toml")
+			systemdDir := filepath.Join(tmp, "systemd")
+
+			runner := newMockReconcileRunner(homes)
+			if tc.failCat {
+				runner.catFailUnit = "vw:vw-pod.service"
+			}
+			if tc.failStart {
+				runner.startFailUnit = "vw:vw-pod.service"
+			}
+			store := state.NewStore(stateDir)
+			eng := &Engine{
+				Runner: runner,
+				Provisioner: &sysuser.Provisioner{
+					Runner:     runner,
+					SubUIDFile: filepath.Join(tmp, "subuid"),
+					SubGIDFile: filepath.Join(tmp, "subgid"),
+				},
+				StateStore: store,
+				Prompter: mapPrompter{values: map[string]string{
+					"vw_admin_token": "super-secret-token",
+					"public_host":    "vault.example.test",
+				}},
+				Out: &bytes.Buffer{},
+			}
+
+			stacks, err := config.DiscoverStacks(repo)
+			if err != nil {
+				t.Fatalf("DiscoverStacks: %v", err)
+			}
+
+			if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+				BinPath:    "/usr/local/bin/podctl",
+				VarsPath:   varsPath,
+				SystemdDir: systemdDir,
+			}); err == nil {
+				t.Fatal("expected mid-apply failure")
+			}
+
+			// Drop written for vw must be reverted.
+			dropFile := filepath.Join(homes, "caddy", "config", "sites.d", "10-vw.caddy")
+			if _, statErr := os.Stat(dropFile); !os.IsNotExist(statErr) {
+				t.Fatalf("expected drop %s reverted on mid-apply failure, stat err=%v", dropFile, statErr)
+			}
+
+			// Earlier stack (caddy) state must be preserved.
+			caddyState, err := store.Load("caddy")
+			if err != nil || caddyState == nil {
+				t.Fatalf("expected caddy state preserved when vw fails, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestRemovePurgeUserStopsUserManagerAndPreservesStateOnFailure(t *testing.T) {
+	repo := buildTestRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	store := state.NewStore(stateDir)
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: store,
+		Out:        &bytes.Buffer{},
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, []string{"caddy"}, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}); err != nil {
+		t.Fatalf("Apply caddy failed: %v", err)
+	}
+
+	caddyUID := runner.users["caddy"].UID
+
+	// First remove with userdel failing must stop user@<uid>.service, disable-linger, and keep state.
+	runner.userdelFail = true
+	runner.calls = nil
+	if err := eng.Remove(context.Background(), stacks, "caddy", true); err == nil {
+		t.Fatal("expected error when userdel fails")
+	}
+
+	stopIdx, lingerIdx, delIdx := -1, -1, -1
+	wantStop := fmt.Sprintf("[root] systemctl stop user@%d.service", caddyUID)
+	wantLinger := "[root] loginctl disable-linger -- caddy"
+	wantDel := "[root] userdel --remove -- caddy"
+	for i, call := range runner.calls {
+		switch call {
+		case wantStop:
+			stopIdx = i
+		case wantLinger:
+			lingerIdx = i
+		case wantDel:
+			delIdx = i
+		}
+	}
+	if stopIdx < 0 || lingerIdx < 0 || delIdx < 0 || stopIdx >= lingerIdx || lingerIdx >= delIdx {
+		t.Fatalf("expected stop (%d) < disable-linger (%d) < userdel (%d) in:\n%s",
+			stopIdx, lingerIdx, delIdx, strings.Join(runner.calls, "\n"))
+	}
+
+	// State must still exist so operator can retry remove --purge-user.
+	stState, err := store.Load("caddy")
+	if err != nil || stState == nil {
+		t.Fatalf("expected state preserved after userdel failure, err=%v", err)
+	}
+
+	// Retry remove with userdel succeeding must delete state.
+	runner.userdelFail = false
+	if err := eng.Remove(context.Background(), stacks, "caddy", true); err != nil {
+		t.Fatalf("retry Remove --purge-user failed: %v", err)
+	}
+	stState, err = store.Load("caddy")
+	if err != nil || stState != nil {
+		t.Fatalf("expected state deleted after successful userdel, state=%+v err=%v", stState, err)
+	}
+}
+
+func TestRenderNftRulesetUsesFibDaddrTypeLocal(t *testing.T) {
+	out := string(renderNftRuleset("gw", []config.PortRedirectSpec{
+		{Protocol: "tcp", FromPort: 80, ToPort: 8080},
+		{Protocol: "udp", FromPort: 443, ToPort: 8443},
+	}))
+
+	preIdx := strings.Index(out, "chain prerouting {")
+	outIdx := strings.Index(out, "chain output {")
+	if preIdx < 0 || outIdx < 0 || outIdx <= preIdx {
+		t.Fatalf("missing prerouting/output chains:\n%s", out)
+	}
+	prerouting := out[preIdx:outIdx]
+	output := out[outIdx:]
+
+	for _, want := range []string{
+		"fib daddr type local tcp dport 80 redirect to :8080",
+		"fib daddr type local udp dport 443 redirect to :8443",
+	} {
+		if !strings.Contains(prerouting, want) {
+			t.Fatalf("expected %q in prerouting chain:\n%s", want, prerouting)
+		}
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected %q in output chain:\n%s", want, output)
+		}
+	}
+}
+
+func TestLookupValidationRejectsUIDZeroAndInvalidHome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		user     execx.TargetUser
+		wantSubs string
+	}{
+		{
+			name:     "uid_zero_rootless",
+			user:     execx.TargetUser{Name: "caddy", UID: 0, GID: 0, Home: "/home/caddy"},
+			wantSubs: "must not have UID 0",
+		},
+		{
+			name:     "invalid_home_root",
+			user:     execx.TargetUser{Name: "caddy", UID: 1001, GID: 1001, Home: "/"},
+			wantSubs: "must not be root",
+		},
+		{
+			name:     "invalid_home_relative",
+			user:     execx.TargetUser{Name: "caddy", UID: 1001, GID: 1001, Home: "relative/home"},
+			wantSubs: "must be an absolute path",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := buildTestRepo(t)
+			tmp := t.TempDir()
+			homes := filepath.Join(tmp, "homes")
+			stateDir := filepath.Join(tmp, "state")
+			varsPath := filepath.Join(tmp, "vars.toml")
+			systemdDir := filepath.Join(tmp, "systemd")
+
+			runner := newMockReconcileRunner(homes)
+			runner.users["caddy"] = tc.user
+			eng := &Engine{
+				Runner: runner,
+				Provisioner: &sysuser.Provisioner{
+					Runner:     runner,
+					SubUIDFile: filepath.Join(tmp, "subuid"),
+					SubGIDFile: filepath.Join(tmp, "subgid"),
+				},
+				StateStore: state.NewStore(stateDir),
+				Prompter: mapPrompter{values: map[string]string{
+					"vw_admin_token": "super-secret-token",
+					"public_host":    "vault.example.test",
+				}},
+				Out: &bytes.Buffer{},
+			}
+
+			stacks, err := config.DiscoverStacks(repo)
+			if err != nil {
+				t.Fatalf("DiscoverStacks: %v", err)
+			}
+
+			_, err = eng.Apply(context.Background(), stacks, []string{"vw"}, Options{
+				BinPath:    "/usr/local/bin/podctl",
+				VarsPath:   varsPath,
+				SystemdDir: systemdDir,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubs) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSubs, err)
+			}
+		})
+	}
+}
+
+func TestRemoveReturnsReceiverLookupError(t *testing.T) {
+	repo := buildTestRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: state.NewStore(stateDir),
+		Prompter: mapPrompter{values: map[string]string{
+			"vw_admin_token": "super-secret-token",
+			"public_host":    "vault.example.test",
+		}},
+		Out: &bytes.Buffer{},
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	runner.getentErrFor["caddy"] = errors.New("nss backend error")
+	err = eng.Remove(context.Background(), stacks, "vw", false)
+	if err == nil || !strings.Contains(err.Error(), "nss backend error") {
+		t.Fatalf("expected Remove to return receiver lookup error, got %v", err)
+	}
+}
+
+func TestEnsureUnprivilegedPortStart(t *testing.T) {
+	t.Run("live_low_without_conf_persists_and_applies", func(t *testing.T) {
+		tmp := t.TempDir()
+		procPath := filepath.Join(tmp, "ip_unprivileged_port_start")
+		sysctlDir := filepath.Join(tmp, "sysctl.d")
+		mustWrite(t, procPath, "80\n")
+
+		runner := newMockReconcileRunner(tmp)
+		eng := &Engine{Runner: runner}
+		err := eng.ensureUnprivilegedPortStart(context.Background(), 80, Options{
+			SysctlDir:        sysctlDir,
+			UnprivPortProcFs: procPath,
+		})
+		if err != nil {
+			t.Fatalf("ensureUnprivilegedPortStart: %v", err)
+		}
+		confPath := filepath.Join(sysctlDir, unprivPortSysctlFile)
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatalf("expected sysctl conf created: %v", err)
+		}
+		if string(got) != "net.ipv4.ip_unprivileged_port_start = 80\n" {
+			t.Fatalf("unexpected conf content: %q", string(got))
+		}
+		if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] sysctl --system") {
+			t.Fatalf("expected sysctl --system call, got: %v", runner.calls)
+		}
+	})
+
+	t.Run("live_low_with_conf_returns_early", func(t *testing.T) {
+		tmp := t.TempDir()
+		procPath := filepath.Join(tmp, "ip_unprivileged_port_start")
+		sysctlDir := filepath.Join(tmp, "sysctl.d")
+		mustMkdir(t, sysctlDir)
+		mustWrite(t, procPath, "80\n")
+		mustWrite(t, filepath.Join(sysctlDir, unprivPortSysctlFile), "net.ipv4.ip_unprivileged_port_start = 80\n")
+
+		runner := newMockReconcileRunner(tmp)
+		eng := &Engine{Runner: runner}
+		err := eng.ensureUnprivilegedPortStart(context.Background(), 80, Options{
+			SysctlDir:        sysctlDir,
+			UnprivPortProcFs: procPath,
+		})
+		if err != nil {
+			t.Fatalf("ensureUnprivilegedPortStart: %v", err)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("expected no sysctl calls when live and persisted values satisfy port, got: %v", runner.calls)
+		}
+	})
+
+	t.Run("live_high_writes_conf_and_applies", func(t *testing.T) {
+		tmp := t.TempDir()
+		procPath := filepath.Join(tmp, "ip_unprivileged_port_start")
+		sysctlDir := filepath.Join(tmp, "sysctl.d")
+		mustWrite(t, procPath, "1024\n")
+
+		runner := newMockReconcileRunner(tmp)
+		eng := &Engine{Runner: runner}
+		err := eng.ensureUnprivilegedPortStart(context.Background(), 80, Options{
+			SysctlDir:        sysctlDir,
+			UnprivPortProcFs: procPath,
+		})
+		if err != nil {
+			t.Fatalf("ensureUnprivilegedPortStart: %v", err)
+		}
+		confPath := filepath.Join(sysctlDir, unprivPortSysctlFile)
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatalf("expected sysctl conf created: %v", err)
+		}
+		if string(got) != "net.ipv4.ip_unprivileged_port_start = 80\n" {
+			t.Fatalf("unexpected conf content: %q", string(got))
+		}
+		if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] sysctl --system") {
+			t.Fatalf("expected sysctl --system call, got: %v", runner.calls)
+		}
+	})
+
+	t.Run("live_high_preserves_lower_persisted_conf", func(t *testing.T) {
+		tmp := t.TempDir()
+		procPath := filepath.Join(tmp, "ip_unprivileged_port_start")
+		sysctlDir := filepath.Join(tmp, "sysctl.d")
+		mustMkdir(t, sysctlDir)
+		mustWrite(t, procPath, "1024\n")
+		confPath := filepath.Join(sysctlDir, unprivPortSysctlFile)
+		mustWrite(t, confPath, "# keep lower port\nnet.ipv4.ip_unprivileged_port_start = 80\n")
+
+		runner := newMockReconcileRunner(tmp)
+		eng := &Engine{Runner: runner}
+		err := eng.ensureUnprivilegedPortStart(context.Background(), 443, Options{
+			SysctlDir:        sysctlDir,
+			UnprivPortProcFs: procPath,
+		})
+		if err != nil {
+			t.Fatalf("ensureUnprivilegedPortStart: %v", err)
+		}
+		got, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatalf("read conf: %v", err)
+		}
+		if !strings.Contains(string(got), "= 80") {
+			t.Fatalf("expected lower persisted port 80 preserved, got: %q", string(got))
+		}
+		if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] sysctl --system") {
+			t.Fatalf("expected sysctl --system call, got: %v", runner.calls)
+		}
+	})
+}
+
+func TestSystemdExecStartEscaping(t *testing.T) {
+	rawPath := `/opt/pod\ctl"bin%i$HOME/podctl`
+	wantEscaped := `/opt/pod\\ctl\"bin%%i$$HOME/podctl`
+
+	upd, err := renderUpdateService(rawPath)
+	if err != nil {
+		t.Fatalf("renderUpdateService: %v", err)
+	}
+	if !strings.Contains(string(upd), fmt.Sprintf(`ExecStart="%s" update run`, wantEscaped)) {
+		t.Fatalf("unexpected update service:\n%s", string(upd))
+	}
+
+	nft, err := renderNftService("gw", rawPath, `/etc/nftables.d/a"b%c$d\e.nft`)
+	if err != nil {
+		t.Fatalf("renderNftService: %v", err)
+	}
+	wantRule := `/etc/nftables.d/a\"b%%c$$d\\e.nft`
+	if !strings.Contains(string(nft), fmt.Sprintf(`ExecStart="%s" -f "%s"`, wantEscaped, wantRule)) {
+		t.Fatalf("unexpected nft service:\n%s", string(nft))
+	}
+
+	for _, bad := range []string{"/bin/podctl\nExecStart=/bin/sh", "/bin/podctl\rfoo"} {
+		if _, err := renderUpdateService(bad); err == nil {
+			t.Fatalf("expected newline rejection for %q in renderUpdateService", bad)
+		}
+		if _, err := renderNftService("gw", bad, "/etc/nftables.d/gw.nft"); err == nil {
+			t.Fatalf("expected newline rejection for %q in renderNftService nftBin", bad)
+		}
+		if _, err := renderNftService("gw", "/usr/sbin/nft", bad); err == nil {
+			t.Fatalf("expected newline rejection for %q in renderNftService rulePath", bad)
+		}
+	}
+}
+
+func TestGlobalUpdateTimerLifecycleAcrossMultipleStacks(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	systemdDir := filepath.Join(tmp, "systemd")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	mustMkdir(t, systemdDir)
+
+	for _, name := range []string{"alpha", "beta"} {
+		mustMkdir(t, filepath.Join(repo, "stacks", name))
+		mustWrite(t, filepath.Join(repo, "stacks", name, "stack.toml"), fmt.Sprintf(`
+name = %q
+user = %q
+primary_unit = "%s.service"
+units = ["%s.container"]
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "docker.io/library/busybox"
+local_image = "docker.io/library/busybox:latest"
+tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
+service = "%s.service"
+`, name, name, name, name, name))
+		mustWrite(t, filepath.Join(repo, "stacks", name, name+".container"), "[Container]\nImage=docker.io/library/busybox:latest\n")
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+		Prompter:    mapPrompter{},
+		Out:         &out,
+		SystemdDir:  systemdDir,
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	timerPath := filepath.Join(systemdDir, "podctl-update.timer")
+	svcPath := filepath.Join(systemdDir, "podctl-update.service")
+	if _, err := os.Stat(timerPath); err != nil {
+		t.Fatalf("expected global timer at %s: %v", timerPath, err)
+	}
+	if _, err := os.Stat(svcPath); err != nil {
+		t.Fatalf("expected global service at %s: %v", svcPath, err)
+	}
+
+	// Removing alpha must keep podctl-update.timer because beta still uses delayed mode.
+	runner.calls = nil
+	if err := eng.Remove(context.Background(), stacks, "alpha", false); err != nil {
+		t.Fatalf("Remove alpha failed: %v", err)
+	}
+	if _, err := os.Stat(timerPath); err != nil {
+		t.Fatalf("expected global timer to remain while beta is installed: %v", err)
+	}
+	if strings.Contains(strings.Join(runner.calls, "\n"), "disable --now podctl-update.timer") {
+		t.Fatalf("must not disable global timer while beta still uses delayed updates:\n%s", strings.Join(runner.calls, "\n"))
+	}
+
+	// Removing beta (the last delayed stack) must disable and remove podctl-update.{service,timer}.
+	runner.calls = nil
+	if err := eng.Remove(context.Background(), stacks, "beta", false); err != nil {
+		t.Fatalf("Remove beta failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(runner.calls, "\n"), "[root] systemctl disable --now podctl-update.timer") {
+		t.Fatalf("expected global timer disabled when last delayed stack is removed:\n%s", strings.Join(runner.calls, "\n"))
+	}
+	if _, err := os.Stat(timerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected global timer removed, err=%v", err)
+	}
+	if _, err := os.Stat(svcPath); !os.IsNotExist(err) {
+		t.Fatalf("expected global service removed, err=%v", err)
 	}
 }

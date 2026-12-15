@@ -10,15 +10,16 @@ This document describes the architecture, conventions, and verification steps fo
 - `internal/config/`: Strict TOML loaders for `/etc/podctl/config.toml`, `/etc/podctl/vars.toml`, and `stacks/<name>/stack.toml`, plus mixed-network static IP checks and drop topological sorting.
 - `internal/state/`: Per-stack JSON manifest store (`/var/lib/podctl/state/<stack>.json`) and orphan detection.
 - `internal/sysuser/`: Idempotent Linux user creation, hardening (`nologin`, `passwd -l`, `0700` home), `subuid`/`subgid` allocation, lingering, and `user@<uid>.service`.
-- `internal/templatex/`: Strict Go `text/template` rendering (`missingkey=error`) and `AutoUpdate=registry` injection.
+- `internal/templatex/`: Strict Go `text/template` rendering (`missingkey=error`), `systemdEnv` escaping, and `AutoUpdate=registry` injection.
 - `internal/oci/`: Pure-Go OCI Registry v2 client (Bearer auth, tag pagination, SemVer sorting, multi-arch manifest lists, config blob `created` parsing).
-- `internal/updater/`: Delayed image updater with immutable `@sha256:...` pulls, local retagging, state tracking, and rollback on restart failure.
+- `internal/gomod/`: Pure-Go `proxy.golang.org` client for delayed SemVer Go module release selection.
+- `internal/updater/`: Delayed image and Containerfile build updater with immutable `@sha256:...` pulls, `--build-arg` builds, local retagging, state tracking, and rollback on restart failure.
 - `internal/vcs/`: `git` and `jj` detection, clean-tree check, pull/fetch, Go source diff detection, and `self-build`.
 - `internal/reconcile/`: Full stack `Apply`, `Diff`, and `Remove` engine (secrets, host vars, units, templates, cross-stack drop checks, reverts, reloads, orphan pruning, and timers).
 - `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `secret`, `volume`, and `doctor`.
 - `internal/cli/`: Flag parsing, subcommand routing, TTY-safe secret prompting, and table/JSON output.
-- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, CoreDNS, Tailscale, WireGuard, and `Caddyfile`/`Corefile.tmpl`).
-- `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, and `drops/vw.caddy`).
+- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `Caddyfile`/`Corefile.tmpl`).
+- `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy`, and `drops/vw-links.caddy`).
 - `install.sh`: Bootstrap script that tests, builds, and installs `podctl` and `/etc/podctl/config.toml`.
 - `tests.sh`: Full unit (`go test -race -cover ./...`) and end-to-end integration test runner.
 

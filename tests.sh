@@ -253,21 +253,75 @@ EOF
   cat >"$mock_bin/systemctl" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-printf 'systemctl[%s] %s\n' "${MOCK_ACTIVE_USER:-root}" "$*" >> "$MOCK_STATE_DIR/calls.log"
-args=("$@")
-if [[ "${args[0]:-}" == "--user" ]]; then
-  args=("${args[@]:1}")
+user="${MOCK_ACTIVE_USER:-root}"
+printf 'systemctl[%s] %s\n' "$user" "$*" >> "$MOCK_STATE_DIR/calls.log"
+is_user=0
+quiet=0
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    --user)
+      is_user=1
+      ;;
+    --quiet|-q)
+      quiet=1
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+done
+
+action="${args[0]:-}"
+unit=""
+if [[ "${#args[@]}" -gt 1 ]]; then
+  unit="${args[${#args[@]}-1]}"
 fi
-case "${args[0]:-}" in
-  is-active)
-    printf 'active\n'
+active_dir="$MOCK_STATE_DIR/active-units/$user"
+active_file="$active_dir/$unit"
+
+case "$action" in
+  cat)
+    if [[ "$is_user" -eq 1 && "$unit" == *.service ]]; then
+      base="${unit%.service}"
+      unit_dir="$HOME/.config/containers/systemd"
+      if [[ ! -f "$unit_dir/$base.container" && ! -f "$unit_dir/$base.service" && ! -f "$unit_dir/$base.pod" && ! -f "$unit_dir/$base.kube" ]]; then
+        printf 'No files found for %s in %s\n' "$unit" "$unit_dir" >&2
+        exit 1
+      fi
+    fi
     exit 0
+    ;;
+  start|restart|reload-or-restart)
+    mkdir -p "$active_dir"
+    : >"$active_file"
+    exit 0
+    ;;
+  stop)
+    rm -f "$active_file"
+    exit 0
+    ;;
+  is-active)
+    if [[ -f "$active_file" ]]; then
+      if [[ "$quiet" -eq 0 ]]; then
+        printf 'active\n'
+      fi
+      exit 0
+    fi
+    if [[ "$quiet" -eq 0 ]]; then
+      printf 'inactive\n'
+    fi
+    exit 3
     ;;
   show)
-    printf 'active\nrunning\n'
+    if [[ -f "$active_file" ]]; then
+      printf 'active\nrunning\n'
+    else
+      printf 'inactive\ndead\n'
+    fi
     exit 0
     ;;
-  cat|daemon-reload|start|stop|restart|enable|disable)
+  daemon-reload|enable|disable)
     exit 0
     ;;
   is-enabled)
@@ -306,31 +360,89 @@ EOF
   assert_contains "$help_out" "Usage: podctl" "podctl --help prints usage"
   pass "e2e_help_exit_zero"
 
-  # 1. podctl diff
+  # 1. podctl --json diff validates planned adds via JSON
   local diff_out=""
-  diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" diff 2>&1)"
-  assert_contains "$diff_out" "add" "diff shows planned adds"
+  local diff_err="$TEST_ROOT/diff.stderr"
+  if ! diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json diff 2>"$diff_err")"; then
+    cat "$diff_err" >&2
+    fail "podctl --json diff exited non-zero"
+  fi
+  python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+changes = data.get("changes")
+assert isinstance(changes, list) and len(changes) > 0, f"expected non-empty changes: {data}"
+actions = {c.get("action") for c in changes}
+assert actions == {"add"}, f"expected only add actions, got {actions}"
+stacks = {c.get("stack") for c in changes}
+assert stacks == {"caddy", "vw"}, f"expected stacks caddy and vw, got {stacks}"
+paths = [c.get("path", "") for c in changes]
+for suffix in ("caddy.container", "Caddyfile", "vw-vw.container", "10-vw.caddy"):
+    assert any(p.endswith(suffix) for p in paths), f"missing {suffix} in diff paths: {paths}"
+' <<<"$diff_out"
   pass "e2e_diff"
 
   # 2. podctl apply (provisions caddy + vw, drops 10-vw.caddy into caddy, validates & reloads caddy)
   PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" apply >/dev/null
-  if [[ ! -f "$mock_state/homes/caddy/config/Caddyfile" ]]; then
-    fail "Caddyfile template was not rendered"
-  fi
-  if [[ ! -f "$mock_state/homes/caddy/config/sites.d/10-vw.caddy" ]]; then
-    fail "cross-stack drop 10-vw.caddy was not installed into caddy"
-  fi
+  for expected_file in \
+    "$mock_state/homes/caddy/.config/containers/systemd/caddy.container" \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-internal.network" \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-ts.container" \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-vw.container" \
+    "$mock_state/homes/caddy/config/Caddyfile" \
+    "$mock_state/homes/caddy/config/sites.d/10-vw.caddy" \
+    "$state_dir/caddy.json" \
+    "$state_dir/vw.json"; do
+    if [[ ! -f "$expected_file" ]]; then
+      fail "apply did not create expected file: $expected_file"
+    fi
+  done
   assert_contains "$(cat "$mock_state/homes/caddy/config/sites.d/10-vw.caddy")" "vault.example.test" "drop rendered host var"
+  assert_contains "$(cat "$mock_state/calls.log")" "systemctl[caddy] --user start caddy.service" "fresh apply starts caddy.service"
+  assert_contains "$(cat "$mock_state/calls.log")" "systemctl[vw] --user start vw-vw.service" "fresh apply starts vw-vw.service"
   assert_contains "$(cat "$mock_state/calls.log")" "podman[caddy] exec caddy caddy validate" "caddy validate called"
   assert_contains "$(cat "$mock_state/calls.log")" "podman[caddy] exec caddy caddy reload" "caddy reload called"
   pass "e2e_apply_cross_stack_drop_and_mixed_network"
 
+  # 2b. Second podctl apply is idempotent (zero changes)
+  local apply2_out=""
+  local apply2_err="$TEST_ROOT/apply2.stderr"
+  if ! apply2_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json apply 2>"$apply2_err")"; then
+    cat "$apply2_err" >&2
+    fail "second podctl --json apply exited non-zero"
+  fi
+  python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+changes = data.get("changes")
+assert isinstance(changes, list) and len(changes) > 0, f"expected managed entries in second apply report, got {data}"
+mutated = [c for c in changes if c.get("action") != "unchanged"]
+assert len(mutated) == 0, f"expected zero mutations on second apply, got {mutated}"
+' <<<"$apply2_out"
+  pass "e2e_apply_idempotent"
+
+  # 2c. Updating an active stack unit triggers systemctl restart
+  local pre_restart_lines=""
+  pre_restart_lines="$(wc -l < "$mock_state/calls.log")"
+  printf '# updated\n' >>"$mock_repo/stacks/vw/vw-vw.container"
+  PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" apply vw >/dev/null
+  local post_restart_calls=""
+  post_restart_calls="$(tail -n +"$((pre_restart_lines + 1))" "$mock_state/calls.log")"
+  assert_contains "$post_restart_calls" "systemctl[vw] --user restart vw-vw.service" "rerun apply restarts active vw-vw.service"
+  pass "e2e_apply_restarts_active_unit"
+
   # 3. podctl ps --json aggregates across both caddy and vw users
   local ps_out=""
   ps_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json ps)"
-  assert_contains "$ps_out" '"name": "caddy"' "ps includes caddy"
-  assert_contains "$ps_out" '"name": "vw-ts"' "ps includes vw-ts"
-  assert_contains "$ps_out" '"name": "vw-vw"' "ps includes vw-vw"
+  python3 -c '
+import json, sys
+rows = json.loads(sys.stdin.read())
+assert isinstance(rows, list) and len(rows) == 3, f"expected 3 container rows, got {rows}"
+names = {r.get("name") for r in rows}
+assert names == {"caddy", "vw-ts", "vw-vw"}, f"unexpected container names: {names}"
+stacks = {r.get("stack") for r in rows}
+assert stacks == {"caddy", "vw"}, f"unexpected stacks: {stacks}"
+' <<<"$ps_out"
   pass "e2e_ps_cross_user"
 
   # 4. podctl status
@@ -342,28 +454,46 @@ EOF
 
   # 5. podctl --json sync emits valid JSON on stdout with no [INFO] lines
   local sync_out=""
-  sync_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json sync 2>/dev/null)"
+  local sync_err="$TEST_ROOT/sync.stderr"
+  if ! sync_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json sync 2>"$sync_err")"; then
+    cat "$sync_err" >&2
+    fail "podctl --json sync exited non-zero"
+  fi
   if [[ "$sync_out" == *"[INFO]"* ]]; then
     fail "podctl --json sync leaked [INFO] to stdout:\n$sync_out"
   fi
-  assert_contains "$sync_out" '"changes"' "sync --json emits changes JSON"
+  assert_contains "$(cat "$sync_err")" "[INFO] Synced" "sync logs progress to stderr"
+  python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexpected sync JSON: {data}"
+' <<<"$sync_out"
   pass "e2e_sync_json"
 
-  # 6. podctl remove vw prunes cross-stack drop and reloads caddy
+  # 6. podctl remove vw prunes units, state, and cross-stack drop and reloads caddy
   local pre_remove_lines=""
   pre_remove_lines="$(wc -l < "$mock_state/calls.log")"
   PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" remove vw >/dev/null
-  if [[ -e "$mock_state/homes/caddy/config/sites.d/10-vw.caddy" ]]; then
-    fail "remove vw did not prune 10-vw.caddy from caddy"
-  fi
+  for removed_file in \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-internal.network" \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-ts.container" \
+    "$mock_state/homes/vw/.config/containers/systemd/vw-vw.container" \
+    "$mock_state/homes/caddy/config/sites.d/10-vw.caddy" \
+    "$state_dir/vw.json"; do
+    if [[ -e "$removed_file" ]]; then
+      fail "remove vw did not remove $removed_file"
+    fi
+  done
   local post_remove_calls=""
   post_remove_calls="$(tail -n +"$((pre_remove_lines + 1))" "$mock_state/calls.log")"
+  assert_contains "$post_remove_calls" "systemctl[vw] --user stop vw-vw.service" "remove vw stops vw-vw.service"
   assert_contains "$post_remove_calls" "podman[caddy] exec caddy caddy reload" "caddy reload called after remove vw"
   pass "e2e_remove_prunes_cross_stack_drop"
 
   if command -v caddy >/dev/null 2>&1; then
     printf '==> Validating gw Caddyfile and vw drops with caddy validate\n'
     local caddy_dir="$TEST_ROOT/caddy_validate"
+    local caddy_log="$TEST_ROOT/caddy_validate.log"
     mkdir -p "$caddy_dir/services" "$caddy_dir/portal-links" "$caddy_dir/certs"
     openssl req -x509 -newkey rsa:2048 \
       -keyout "$caddy_dir/certs/ca.key" \
@@ -381,7 +511,7 @@ EOF
     dummy_jwt_key="$(printf '%032d' 0)"
 
     # Validate empty drop directories first (fresh gw deploy with no provider stacks).
-    ADMIN_EMAIL="admin@example.test" \
+    if ! ADMIN_EMAIL="admin@example.test" \
       BASE_DOMAIN="example.test" \
       SITE_DOMAIN="home.example.test" \
       TAILNET_DOMAIN="tail0000.ts.net" \
@@ -394,12 +524,15 @@ EOF
       GOOGLE_CLIENT_ID="google-test-id" \
       GOOGLE_CLIENT_SECRET="google-test-secret" \
       JWT_SHARED_KEY="$dummy_jwt_key" \
-      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >/dev/null 2>&1
+      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >"$caddy_log" 2>&1; then
+      cat "$caddy_log" >&2
+      fail "caddy validate failed on base gw Caddyfile"
+    fi
 
     # Validate with vw route and portal-link drops installed.
     cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
-    ADMIN_EMAIL="admin@example.test" \
+    if ! ADMIN_EMAIL="admin@example.test" \
       BASE_DOMAIN="example.test" \
       SITE_DOMAIN="home.example.test" \
       TAILNET_DOMAIN="tail0000.ts.net" \
@@ -412,8 +545,13 @@ EOF
       GOOGLE_CLIENT_ID="google-test-id" \
       GOOGLE_CLIENT_SECRET="google-test-secret" \
       JWT_SHARED_KEY="$dummy_jwt_key" \
-      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >/dev/null 2>&1
+      caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >"$caddy_log" 2>&1; then
+      cat "$caddy_log" >&2
+      fail "caddy validate failed with vw drops installed"
+    fi
     pass "e2e_caddy_validate_gw_and_vw"
+  else
+    printf '[SKIP] e2e_caddy_validate_gw_and_vw (caddy binary not found)\n'
   fi
 
   printf 'All integration and unit tests passed.\n'

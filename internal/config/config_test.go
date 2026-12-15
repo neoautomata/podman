@@ -305,3 +305,366 @@ service = "`+badSvc+`"
 		}
 	}
 }
+
+func TestValidateSecretName(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "alphanumeric with underscore", input: "db_password", wantErr: false},
+		{name: "dots and dashes", input: "api.key-1", wantErr: false},
+		{name: "single char", input: "A", wantErr: false},
+		{name: "leading digit", input: "0secret", wantErr: false},
+		{name: "empty", input: "", wantErr: true},
+		{name: "leading dash", input: "-flag", wantErr: true},
+		{name: "leading dot", input: ".hidden", wantErr: true},
+		{name: "leading underscore", input: "_internal", wantErr: true},
+		{name: "whitespace", input: "my secret", wantErr: true},
+		{name: "slash", input: "dir/secret", wantErr: true},
+		{name: "newline", input: "sec\nret", wantErr: true},
+		{name: "dollar sign", input: "sec$ret", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateSecretName(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateSecretName(%q) error = %v, wantErr = %v", tc.input, err, tc.wantErr)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=app:1\n")
+	writeFile(t, filepath.Join(dir, "stack.toml"), `
+name = "badsec"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[secrets]]
+name = "-bad-secret"
+prompt = "Bad secret"
+`)
+	if _, err := LoadStack(dir); err == nil || !strings.Contains(err.Error(), "invalid secret name") {
+		t.Fatalf("expected invalid secret name error from LoadStack, got %v", err)
+	}
+}
+
+func TestMinAgeDaysUpperBound(t *testing.T) {
+	cases := []struct {
+		name       string
+		minAgeDays string
+		wantErr    bool
+		errSubstr  string
+	}{
+		{name: "at maximum", minAgeDays: "36500", wantErr: false},
+		{name: "above maximum", minAgeDays: "36501", wantErr: true, errSubstr: "exceeds maximum"},
+		{name: "negative", minAgeDays: "-1", wantErr: true, errSubstr: "non-negative"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=app:1\n")
+			writeFile(t, filepath.Join(dir, "stack.toml"), `
+name = "age"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[update]
+mode = "delayed"
+min_age_days = `+tc.minAgeDays+`
+`)
+			_, err := LoadStack(dir)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tc.errSubstr) {
+					t.Fatalf("LoadStack min_age_days=%s: got err=%v, want substring %q", tc.minAgeDays, err, tc.errSubstr)
+				}
+			} else if err != nil {
+				t.Fatalf("LoadStack min_age_days=%s: unexpected err=%v", tc.minAgeDays, err)
+			}
+		})
+	}
+}
+
+func TestLoadHostConfigRejectsControlChars(t *testing.T) {
+	fields := []string{"repo_path", "state_dir", "vars_path", "bin_path"}
+	chars := []struct {
+		name   string
+		escape string
+	}{
+		{name: "newline", escape: `\n`},
+		{name: "carriage return", escape: `\r`},
+		{name: "nul", escape: `\u0000`},
+	}
+	for _, field := range fields {
+		for _, ch := range chars {
+			t.Run(field+"_"+ch.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "config.toml")
+				writeFile(t, cfgPath, field+` = "/srv/bad`+ch.escape+`path"`+"\n")
+				_, err := LoadHostConfig(cfgPath)
+				if err == nil || !strings.Contains(err.Error(), "control character") {
+					t.Fatalf("LoadHostConfig(%s with %s): got err=%v, want control character error", field, ch.name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestTopologicalOrderDropFilenameCollision(t *testing.T) {
+	cases := []struct {
+		name      string
+		fileA     string
+		fileB     string
+		slotB     string
+		wantErr   bool
+		errSubstr string
+	}{
+		{
+			name:      "exact collision",
+			fileA:     "10-app.caddy",
+			fileB:     "10-app.caddy",
+			slotB:     "sites",
+			wantErr:   true,
+			errSubstr: "drop filename collision",
+		},
+		{
+			name:      "cleaned path collision",
+			fileA:     "10-app.caddy",
+			fileB:     "./sub/../10-app.caddy",
+			slotB:     "sites",
+			wantErr:   true,
+			errSubstr: "drop filename collision",
+		},
+		{
+			name:    "different filenames",
+			fileA:   "10-a.caddy",
+			fileB:   "20-b.caddy",
+			slotB:   "sites",
+			wantErr: false,
+		},
+		{
+			name:    "different slots",
+			fileA:   "10-app.caddy",
+			fileB:   "10-app.caddy",
+			slotB:   "links",
+			wantErr: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stacks := map[string]*Stack{
+				"gw": {
+					Name: "gw",
+					DropSlots: map[string]DropSlotSpec{
+						"sites": {Dir: "config/sites.d"},
+						"links": {Dir: "config/links.d"},
+					},
+				},
+				"appa": {
+					Name: "appa",
+					Drops: []DropSpec{
+						{TargetStack: "gw", Slot: "sites", Filename: tc.fileA, Src: "a.caddy"},
+					},
+				},
+				"appb": {
+					Name: "appb",
+					Drops: []DropSpec{
+						{TargetStack: "gw", Slot: tc.slotB, Filename: tc.fileB, Src: "b.caddy"},
+					},
+				},
+			}
+			_, err := TopologicalOrder(stacks, nil)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tc.errSubstr) {
+					t.Fatalf("TopologicalOrder: got err=%v, want substring %q", err, tc.errSubstr)
+				}
+			} else if err != nil {
+				t.Fatalf("TopologicalOrder: unexpected err=%v", err)
+			}
+		})
+	}
+}
+
+func TestParseContainerNetworks(t *testing.T) {
+	cases := []struct {
+		name         string
+		content      string
+		wantNetworks []containerNetworkEntry
+		wantTopIPs   []string
+	}{
+		{
+			name: "ignores non-container sections and comments",
+			content: strings.Join([]string{
+				"[Unit]",
+				"Network=ignored.network:ip=10.0.0.1",
+				"IP=10.0.0.2",
+				"[Container]",
+				"# Network=comment.network:ip=10.0.0.3",
+				"; Network=semi.network:ip=10.0.0.4",
+				"Network=podman",
+				"Network=net.network:ip=10.89.100.2,ip6=fd00::2,alias=app",
+				"[Install]",
+				"Network=after.network:ip=10.0.0.5",
+			}, "\n"),
+			wantNetworks: []containerNetworkEntry{
+				{name: "podman"},
+				{name: "net.network", ips: []string{"10.89.100.2", "fd00::2"}},
+			},
+		},
+		{
+			name: "top-level IP and IP6 with empty values ignored",
+			content: strings.Join([]string{
+				"[Container]",
+				"Network=net.network",
+				"IP=10.89.100.10",
+				"IP=",
+				"IP6=fd00::10",
+				"IP6=",
+			}, "\n"),
+			wantNetworks: []containerNetworkEntry{
+				{name: "net.network"},
+			},
+			wantTopIPs: []string{"10.89.100.10", "fd00::10"},
+		},
+		{
+			name: "network options with empty ip ignored",
+			content: strings.Join([]string{
+				"[Container]",
+				"Network=net.network:ip=,ip6=,alias=web",
+			}, "\n"),
+			wantNetworks: []containerNetworkEntry{
+				{name: "net.network"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseContainerNetworks(tc.content)
+			if len(got.networks) != len(tc.wantNetworks) {
+				t.Fatalf("networks count = %d, want %d: %+v", len(got.networks), len(tc.wantNetworks), got.networks)
+			}
+			for i, wantNet := range tc.wantNetworks {
+				gotNet := got.networks[i]
+				if gotNet.name != wantNet.name || strings.Join(gotNet.ips, ",") != strings.Join(wantNet.ips, ",") {
+					t.Fatalf("network[%d] = %+v, want %+v", i, gotNet, wantNet)
+				}
+			}
+			if strings.Join(got.topLevelIPs, ",") != strings.Join(tc.wantTopIPs, ",") {
+				t.Fatalf("topLevelIPs = %v, want %v", got.topLevelIPs, tc.wantTopIPs)
+			}
+		})
+	}
+}
+
+func TestValidateUpdateBuilds(t *testing.T) {
+	baseStack := func(t *testing.T, builds []UpdateBuildSpec) *Stack {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "app.container"), []byte("[Container]\nImage=localhost/app:latest\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return &Stack{
+			Name:        "gw",
+			User:        "gw",
+			PrimaryUnit: "gw.service",
+			Units:       []string{"app.container"},
+			Dir:         dir,
+			Update: UpdateSpec{
+				Mode:       "delayed",
+				MinAgeDays: 7,
+				Builds:     builds,
+			},
+		}
+	}
+
+	cases := []struct {
+		name    string
+		builds  []UpdateBuildSpec
+		wantErr string
+	}{
+		{
+			name: "valid base image and go modules",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				BaseImage: &UpdateBuildBaseSpec{
+					Repo:       "docker.io/caddy",
+					TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+					BuildArg:   "CADDY_VERSION",
+				},
+				GoModules: []UpdateGoModuleSpec{{
+					Module:   "github.com/caddy-dns/cloudflare",
+					BuildArg: "CF_DNS_VERSION",
+				}},
+			}},
+		},
+		{
+			name: "missing base_image and go_modules",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+			}},
+			wantErr: "requires base_image or go_modules",
+		},
+		{
+			name: "path traversal in containerfile",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "../evil.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "github.com/a/b", BuildArg: "MOD_V"}},
+			}},
+			wantErr: "containerfile",
+		},
+		{
+			name: "duplicate build_arg",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				BaseImage: &UpdateBuildBaseSpec{
+					Repo:       "docker.io/caddy",
+					TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+					BuildArg:   "DUP_ARG",
+				},
+				GoModules: []UpdateGoModuleSpec{{
+					Module:   "github.com/caddy-dns/cloudflare",
+					BuildArg: "DUP_ARG",
+				}},
+			}},
+			wantErr: "duplicate build_arg",
+		},
+		{
+			name: "invalid go module path",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "not-a-module", BuildArg: "MOD_V"}},
+			}},
+			wantErr: "invalid go module",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := baseStack(t, tc.builds)
+			err := st.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got %v", err)
+				}
+				if !st.Update.HasUpdateTargets() {
+					t.Fatal("expected HasUpdateTargets() == true")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

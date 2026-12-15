@@ -67,3 +67,31 @@ func TestStoreRejectsInvalidStackNames(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreSaveDoesNotMutateCallerFiles(t *testing.T) {
+	store := NewStore(t.TempDir())
+	files := []ManagedFile{
+		{Path: "/z/last", SHA256: "333"},
+		{Path: "/a/first", SHA256: "111"},
+		{Path: "/m/middle", SHA256: "222"},
+	}
+	st := StackState{
+		Stack: "app",
+		User:  "app",
+		Files: files,
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if files[0].Path != "/z/last" || files[1].Path != "/a/first" || files[2].Path != "/m/middle" {
+		t.Fatalf("Save mutated caller slice order: %+v", files)
+	}
+
+	loaded, err := store.Load("app")
+	if err != nil || loaded == nil {
+		t.Fatalf("Load failed: loaded=%+v err=%v", loaded, err)
+	}
+	if len(loaded.Files) != 3 || loaded.Files[0].Path != "/a/first" || loaded.Files[1].Path != "/m/middle" || loaded.Files[2].Path != "/z/last" {
+		t.Fatalf("loaded files not sorted: %+v", loaded.Files)
+	}
+}

@@ -3,12 +3,28 @@ package templatex
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	// templatex renders non-HTML Linux config and Quadlet unit files.
 	// nosemgrep: go.lang.security.audit.xss.import-text-template.import-text-template
 	"text/template"
 )
+
+var systemdEnvReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	`%`, `%%`,
+)
+
+// EscapeSystemdEnv escapes a string for a systemd double-quoted Environment directive.
+// It rejects newline, carriage return, and NUL characters.
+func EscapeSystemdEnv(s string) (string, error) {
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "", errors.New("systemd environment value contains newline, carriage return, or NUL")
+	}
+	return systemdEnvReplacer.Replace(s), nil
+}
 
 // RenderData holds variables exposed to stack templates and cross-stack drop templates.
 type RenderData struct {
@@ -24,7 +40,8 @@ type RenderData struct {
 // Render parses and executes a Go text/template with strict missing-key checking.
 func Render(name string, src []byte, data RenderData) ([]byte, error) {
 	funcs := template.FuncMap{
-		"replace": strings.ReplaceAll,
+		"replace":    strings.ReplaceAll,
+		"systemdEnv": EscapeSystemdEnv,
 	}
 	tmpl, err := template.New(name).Funcs(funcs).Option("missingkey=error").Parse(string(src))
 	if err != nil {
@@ -38,7 +55,7 @@ func Render(name string, src []byte, data RenderData) ([]byte, error) {
 }
 
 // InjectPodmanAutoUpdate inserts AutoUpdate=registry into a Quadlet container unit.
-// If AutoUpdate= is already present in [Container], the content returns unchanged.
+// It returns unitContent unchanged when [Container] already defines AutoUpdate.
 func InjectPodmanAutoUpdate(unitContent []byte) ([]byte, error) {
 	crlf := bytes.Contains(unitContent, []byte("\r\n"))
 	lines := strings.Split(string(unitContent), "\n")
@@ -58,7 +75,7 @@ func InjectPodmanAutoUpdate(unitContent []byte) ([]byte, error) {
 		if !inContainer {
 			continue
 		}
-		if strings.HasPrefix(line, "AutoUpdate=") {
+		if k, _, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "AutoUpdate" {
 			return unitContent, nil
 		}
 		if line == "Pull=missing" && pullIdx == -1 {

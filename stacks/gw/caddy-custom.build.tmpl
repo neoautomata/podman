@@ -1,11 +1,11 @@
 [Unit]
-Description=Build custom Caddy with Cloudflare DNS, Tailscale, WireGuard, and OAuth2
+Description=Build custom Caddy with Cloudflare DNS, Layer 4, and OAuth2
 
 [Build]
 File={{.Home}}/.config/containers/systemd/caddy-custom.containerfile
 ImageTag=localhost/caddy-cloudflare:latest
-# Pull the newest builder and base images on rebuild.
-Pull=newer
+# Pull pinned builder and base images only when missing locally.
+Pull=missing
 
 [Service]
 TimeoutStartSec=15min

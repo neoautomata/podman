@@ -141,16 +141,25 @@ func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool)
 		if err := os.Chmod(user.Home, 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return execx.TargetUser{}, fmt.Errorf("restrict home directory %s: %w", user.Home, err)
 		}
-	} else if _, err := os.Stat(user.Home); errors.Is(err, fs.ErrNotExist) {
-		_, err = p.Runner.Run(ctx, execx.RunOptions{},
-			"install", "-d",
-			"-o", strconv.Itoa(user.UID),
-			"-g", strconv.Itoa(user.GID),
-			"-m", "0700",
-			"--", user.Home,
-		)
-		if err != nil {
-			return execx.TargetUser{}, fmt.Errorf("create missing home directory %s: %w", user.Home, err)
+	} else {
+		info, err := os.Stat(user.Home)
+		if errors.Is(err, fs.ErrNotExist) {
+			_, err = p.Runner.Run(ctx, execx.RunOptions{},
+				"install", "-d",
+				"-o", strconv.Itoa(user.UID),
+				"-g", strconv.Itoa(user.GID),
+				"-m", "0700",
+				"--", user.Home,
+			)
+			if err != nil {
+				return execx.TargetUser{}, fmt.Errorf("create missing home directory %s: %w", user.Home, err)
+			}
+		} else if err != nil {
+			return execx.TargetUser{}, fmt.Errorf("inspect home directory %s: %w", user.Home, err)
+		} else if info.Mode().Perm() != 0o700 {
+			if err := os.Chmod(user.Home, 0o700); err != nil {
+				return execx.TargetUser{}, fmt.Errorf("restrict home directory %s: %w", user.Home, err)
+			}
 		}
 	}
 
@@ -217,16 +226,20 @@ func InspectSubIDFile(filePath, username string, uid int) (bool, int, error) {
 		}
 		start, err1 := strconv.Atoi(parts[1])
 		count, err2 := strconv.Atoi(parts[2])
+		if (errors.Is(err1, strconv.ErrRange) && !strings.HasPrefix(parts[1], "-")) ||
+			(errors.Is(err2, strconv.ErrRange) && !strings.HasPrefix(parts[2], "-")) {
+			return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
+		}
 		if err1 == nil && err2 == nil && start >= 0 && count > 0 {
+			if start > math.MaxInt-count {
+				return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
+			}
 			if (parts[0] == username || parts[0] == uidStr) && count >= subIDBlockSize {
 				found = true
 			}
-			end := int64(start) + int64(count)
-			if end > int64(math.MaxInt) {
-				return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
-			}
-			if int(end) > maxEnd {
-				maxEnd = int(end)
+			end := start + count
+			if end > maxEnd {
+				maxEnd = end
 			}
 		}
 	}

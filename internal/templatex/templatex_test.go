@@ -28,6 +28,58 @@ func TestRenderStrictMissingKey(t *testing.T) {
 	}
 }
 
+func TestEscapeSystemdEnv(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "plain", in: "https://vault.example.test:443", want: "https://vault.example.test:443"},
+		{name: "backslash", in: `a\b\c`, want: `a\\b\\c`},
+		{name: "double quote", in: `say "hi"`, want: `say \"hi\"`},
+		{name: "percent specifier", in: "100% %i %%", want: "100%% %%i %%%%"},
+		{name: "combined", in: `\"%s`, want: `\\\"%%s`},
+		{name: "reject newline", in: "line1\nline2", wantErr: true},
+		{name: "reject carriage return", in: "line1\rline2", wantErr: true},
+		{name: "reject nul", in: "abc\x00def", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EscapeSystemdEnv(tc.in)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("EscapeSystemdEnv(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("EscapeSystemdEnv(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderSystemdEnv(t *testing.T) {
+	tmpl := `Environment="DOMAIN={{systemdEnv .HostVars.domain}}"`
+	out, err := Render("unit.tmpl", []byte(tmpl), RenderData{
+		HostVars: map[string]string{"domain": `a"b\c%i`},
+	})
+	if err != nil {
+		t.Fatalf("Render systemdEnv failed: %v", err)
+	}
+	want := `Environment="DOMAIN=a\"b\\c%%i"`
+	if string(out) != want {
+		t.Fatalf("Render systemdEnv = %q, want %q", string(out), want)
+	}
+
+	for _, bad := range []string{"bad\nline", "bad\rline", "bad\x00nul"} {
+		if _, err := Render("unit.tmpl", []byte(tmpl), RenderData{
+			HostVars: map[string]string{"domain": bad},
+		}); err == nil {
+			t.Fatalf("expected Render systemdEnv error for %q", bad)
+		}
+	}
+}
+
 func TestInjectPodmanAutoUpdate(t *testing.T) {
 	src := "[Container]\nImage=example/app:latest\nPull=missing\nPod=app.pod\n"
 	out, err := InjectPodmanAutoUpdate([]byte(src))
@@ -77,6 +129,19 @@ func TestInjectPodmanAutoUpdate(t *testing.T) {
 	}, "\n") + "\n"
 	if string(got) != want {
 		t.Fatalf("unexpected tricky output:\ngot:\n%s\nwant:\n%s", string(got), want)
+	}
+
+	// Idempotent when AutoUpdate is already present with whitespace around '='.
+	spacedCases := []string{
+		"[Container]\nImage=example/app:latest\nAutoUpdate = registry\n",
+		"[Container]\nImage=example/app:latest\nAutoUpdate= local\n",
+		"[Container]\nImage=example/app:latest\nAutoUpdate\t=\tregistry\n",
+	}
+	for _, spaced := range spacedCases {
+		gotSpaced, err := InjectPodmanAutoUpdate([]byte(spaced))
+		if err != nil || string(gotSpaced) != spaced {
+			t.Fatalf("expected unchanged output for %q, got err=%v out=%q", spaced, err, string(gotSpaced))
+		}
 	}
 
 	// Preserve CRLF line endings.

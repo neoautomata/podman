@@ -20,6 +20,8 @@ AddCapability=NET_BIND_SERVICE
 # Storage
 Volume={{.Home}}/config/Corefile:/Corefile:ro,Z
 
+# CoreDNS runs from a minimal image without a shell or probe tools.
+
 [Service]
 Restart=on-failure
 RestartSec=15s

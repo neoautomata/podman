@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 
 	"github.com/podctl/podctl/internal/fsutil"
@@ -84,6 +85,7 @@ func (s *Store) Save(st StackState) error {
 	if err != nil {
 		return err
 	}
+	st.Files = slices.Clone(st.Files)
 	sort.Slice(st.Files, func(i, j int) bool {
 		return st.Files[i].Path < st.Files[j].Path
 	})

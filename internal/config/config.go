@@ -23,12 +23,17 @@ const (
 	DefaultVarsPath   = "/etc/podctl/vars.toml"
 	DefaultStateDir   = "/var/lib/podctl/state"
 	DefaultBinPath    = "/usr/local/bin/podctl"
+	// MaxMinAgeDays caps update.min_age_days at 100 years to prevent time.Duration overflow.
+	MaxMinAgeDays = 36500
 )
 
 var (
 	validUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	validStackRe    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	validSlotRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSecretRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	validBuildArgRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	validGoModuleRe = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
 )
 
 // HostConfig stores host-local paths outside the public repository.
@@ -93,11 +98,39 @@ type UpdateImageSpec struct {
 	Service    string `toml:"service"`
 }
 
+// UpdateBuildBaseSpec defines an OCI base image version passed as a Containerfile ARG.
+type UpdateBuildBaseSpec struct {
+	Repo       string `toml:"repo"`
+	TagPattern string `toml:"tag_pattern"`
+	BuildArg   string `toml:"build_arg"`
+}
+
+// UpdateGoModuleSpec defines a Go module version passed as a Containerfile ARG.
+type UpdateGoModuleSpec struct {
+	Module   string `toml:"module"`
+	BuildArg string `toml:"build_arg"`
+}
+
+// UpdateBuildSpec defines one custom Containerfile build tracked by the delayed updater.
+type UpdateBuildSpec struct {
+	Containerfile string               `toml:"containerfile"`
+	LocalImage    string               `toml:"local_image"`
+	Service       string               `toml:"service"`
+	BaseImage     *UpdateBuildBaseSpec `toml:"base_image"`
+	GoModules     []UpdateGoModuleSpec `toml:"go_modules"`
+}
+
 // UpdateSpec configures automatic image updates for a stack.
 type UpdateSpec struct {
 	Mode       string            `toml:"mode"`
 	MinAgeDays int               `toml:"min_age_days"`
 	Images     []UpdateImageSpec `toml:"images"`
+	Builds     []UpdateBuildSpec `toml:"builds"`
+}
+
+// HasUpdateTargets reports whether the stack defines any tracked images or builds.
+func (u UpdateSpec) HasUpdateTargets() bool {
+	return len(u.Images) > 0 || len(u.Builds) > 0
 }
 
 // PortRedirectSpec declares a host nftables port redirect for rootless containers.
@@ -140,6 +173,35 @@ func ValidateUsername(username string) error {
 	return nil
 }
 
+// ValidateSecretName validates a Podman secret name.
+func ValidateSecretName(name string) error {
+	if name == "" {
+		return errors.New("secret name cannot be empty")
+	}
+	if !validSecretRe.MatchString(name) {
+		return fmt.Errorf("invalid secret name: %q", name)
+	}
+	return nil
+}
+
+func validateHostConfig(cfg HostConfig) error {
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{"repo_path", cfg.RepoPath},
+		{"state_dir", cfg.StateDir},
+		{"vars_path", cfg.VarsPath},
+		{"bin_path", cfg.BinPath},
+	}
+	for _, f := range fields {
+		if strings.ContainsAny(f.value, "\n\r\x00") {
+			return fmt.Errorf("host config %s contains a control character", f.name)
+		}
+	}
+	return nil
+}
+
 // LoadHostConfig loads /etc/podctl/config.toml and applies defaults for omitted fields.
 func LoadHostConfig(path string) (HostConfig, error) {
 	cfg := HostConfig{
@@ -169,6 +231,9 @@ func LoadHostConfig(path string) (HostConfig, error) {
 	}
 	if cfg.BinPath == "" {
 		cfg.BinPath = DefaultBinPath
+	}
+	if err := validateHostConfig(cfg); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
@@ -389,8 +454,8 @@ func (s *Stack) Validate() error {
 	}
 
 	for _, sec := range s.Secrets {
-		if sec.Name == "" {
-			return errors.New("secret name cannot be empty")
+		if err := ValidateSecretName(sec.Name); err != nil {
+			return err
 		}
 		if sec.Pattern != "" {
 			if _, err := regexp.Compile(sec.Pattern); err != nil {
@@ -471,6 +536,9 @@ func (s *Stack) Validate() error {
 	if s.Update.MinAgeDays < 0 {
 		return fmt.Errorf("update.min_age_days must be non-negative, got %d", s.Update.MinAgeDays)
 	}
+	if s.Update.MinAgeDays > MaxMinAgeDays {
+		return fmt.Errorf("update.min_age_days exceeds maximum %d, got %d", MaxMinAgeDays, s.Update.MinAgeDays)
+	}
 	for _, img := range s.Update.Images {
 		if img.Repo == "" || img.LocalImage == "" || img.TagPattern == "" || img.Service == "" {
 			return errors.New("update.images entries require repo, local_image, tag_pattern, and service")
@@ -482,8 +550,152 @@ func (s *Stack) Validate() error {
 			return fmt.Errorf("update.images %s invalid tag_pattern: %w", img.Repo, err)
 		}
 	}
+	if err := s.validateUpdateBuilds(); err != nil {
+		return err
+	}
 
 	return s.validateMixedNetworks()
+}
+
+func (s *Stack) validateUpdateBuilds() error {
+	for _, b := range s.Update.Builds {
+		if b.Containerfile == "" || b.LocalImage == "" || b.Service == "" {
+			return errors.New("update.builds entries require containerfile, local_image, and service")
+		}
+		if err := validateUnitName(b.Containerfile); err != nil {
+			return fmt.Errorf("update.builds %s containerfile: %w", b.LocalImage, err)
+		}
+		if err := validateUnitName(b.Service); err != nil {
+			return fmt.Errorf("update.builds %s service: %w", b.LocalImage, err)
+		}
+		if b.BaseImage == nil && len(b.GoModules) == 0 {
+			return fmt.Errorf("update.builds %s requires base_image or go_modules", b.LocalImage)
+		}
+		seenArgs := make(map[string]struct{})
+		if b.BaseImage != nil {
+			if b.BaseImage.Repo == "" || b.BaseImage.TagPattern == "" || b.BaseImage.BuildArg == "" {
+				return fmt.Errorf("update.builds %s base_image requires repo, tag_pattern, and build_arg", b.LocalImage)
+			}
+			if !validBuildArgRe.MatchString(b.BaseImage.BuildArg) {
+				return fmt.Errorf("update.builds %s invalid build_arg %q", b.LocalImage, b.BaseImage.BuildArg)
+			}
+			if _, err := regexp.Compile(b.BaseImage.TagPattern); err != nil {
+				return fmt.Errorf("update.builds %s invalid base_image tag_pattern: %w", b.LocalImage, err)
+			}
+			seenArgs[b.BaseImage.BuildArg] = struct{}{}
+		}
+		for _, m := range b.GoModules {
+			if m.Module == "" || m.BuildArg == "" {
+				return fmt.Errorf("update.builds %s go_modules entries require module and build_arg", b.LocalImage)
+			}
+			if strings.HasPrefix(m.Module, "/") || strings.HasSuffix(m.Module, "/") || strings.Contains(m.Module, "..") || !strings.Contains(m.Module, "/") || !validGoModuleRe.MatchString(m.Module) {
+				return fmt.Errorf("update.builds %s invalid go module %q", b.LocalImage, m.Module)
+			}
+			if !validBuildArgRe.MatchString(m.BuildArg) {
+				return fmt.Errorf("update.builds %s invalid build_arg %q", b.LocalImage, m.BuildArg)
+			}
+			if _, dup := seenArgs[m.BuildArg]; dup {
+				return fmt.Errorf("update.builds %s duplicate build_arg %q", b.LocalImage, m.BuildArg)
+			}
+			seenArgs[m.BuildArg] = struct{}{}
+		}
+	}
+	return nil
+}
+
+type containerNetworkEntry struct {
+	name string
+	ips  []string
+}
+
+type containerNetworkSpec struct {
+	networks    []containerNetworkEntry
+	topLevelIPs []string
+}
+
+func parseNetworkOptions(raw string) []string {
+	var ips []string
+	for _, opt := range strings.Split(raw, ",") {
+		if v, ok := strings.CutPrefix(opt, "ip="); ok && v != "" {
+			ips = append(ips, v)
+		} else if v, ok := strings.CutPrefix(opt, "ip6="); ok && v != "" {
+			ips = append(ips, v)
+		}
+	}
+	return ips
+}
+
+func parseContainerNetworks(content string) containerNetworkSpec {
+	var spec containerNetworkSpec
+	inContainer := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inContainer = line == "[Container]"
+			continue
+		}
+		if !inContainer {
+			continue
+		}
+		if netVal, ok := strings.CutPrefix(line, "Network="); ok {
+			parts := strings.SplitN(netVal, ":", 2)
+			entry := containerNetworkEntry{name: parts[0]}
+			if len(parts) == 2 {
+				entry.ips = parseNetworkOptions(parts[1])
+			}
+			spec.networks = append(spec.networks, entry)
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "IP="); ok && v != "" {
+			spec.topLevelIPs = append(spec.topLevelIPs, v)
+		} else if v, ok := strings.CutPrefix(line, "IP6="); ok && v != "" {
+			spec.topLevelIPs = append(spec.topLevelIPs, v)
+		}
+	}
+	return spec
+}
+
+func recordStaticIP(seenIPs map[string]string, netName, ip, unit string) error {
+	key := netName + "|" + ip
+	if prev, dup := seenIPs[key]; dup {
+		return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netName, prev, unit)
+	}
+	seenIPs[key] = unit
+	return nil
+}
+
+func validateContainerNetworks(unit string, spec containerNetworkSpec, unitSet map[string]struct{}, seenIPs map[string]string) error {
+	for _, net := range spec.networks {
+		if strings.HasSuffix(net.name, ".network") {
+			if _, ok := unitSet[net.name]; !ok {
+				return fmt.Errorf("container %s references undeclared network unit %s", unit, net.name)
+			}
+		}
+		for _, ip := range net.ips {
+			if err := recordStaticIP(seenIPs, net.name, ip, unit); err != nil {
+				return err
+			}
+		}
+	}
+	if len(spec.topLevelIPs) == 0 {
+		return nil
+	}
+	if len(spec.networks) > 1 {
+		return fmt.Errorf("container %s cannot use top-level IP= with multiple Network= entries. Use Network=<net>:ip=<addr>", unit)
+	}
+	netKey := "default"
+	if len(spec.networks) == 1 {
+		netKey = spec.networks[0].name
+	}
+	for _, ip := range spec.topLevelIPs {
+		if err := recordStaticIP(seenIPs, netKey, ip, unit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // validateMixedNetworks validates container unit Network= and IP= declarations for
@@ -504,69 +716,9 @@ func (s *Stack) validateMixedNetworks() error {
 		if err != nil {
 			return fmt.Errorf("read container unit %s: %w", u, err)
 		}
-		var networks []string
-		var topLevelIPs []string
-		inContainer := false
-		for _, rawLine := range strings.Split(string(data), "\n") {
-			line := strings.TrimSpace(rawLine)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-				continue
-			}
-			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-				inContainer = line == "[Container]"
-				continue
-			}
-			if !inContainer {
-				continue
-			}
-			if strings.HasPrefix(line, "Network=") {
-				netVal := strings.TrimPrefix(line, "Network=")
-				parts := strings.SplitN(netVal, ":", 2)
-				netName := parts[0]
-				networks = append(networks, netVal)
-				if strings.HasSuffix(netName, ".network") {
-					if _, ok := unitSet[netName]; !ok {
-						return fmt.Errorf("container %s references undeclared network unit %s", u, netName)
-					}
-				}
-				if len(parts) == 2 {
-					for _, opt := range strings.Split(parts[1], ",") {
-						var ip string
-						if v, ok := strings.CutPrefix(opt, "ip="); ok {
-							ip = v
-						} else if v, ok := strings.CutPrefix(opt, "ip6="); ok {
-							ip = v
-						}
-						if ip != "" {
-							key := netName + "|" + ip
-							if prev, dup := seenIPs[key]; dup {
-								return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netName, prev, u)
-							}
-							seenIPs[key] = u
-						}
-					}
-				}
-			} else if v, ok := strings.CutPrefix(line, "IP="); ok && v != "" {
-				topLevelIPs = append(topLevelIPs, v)
-			} else if v, ok := strings.CutPrefix(line, "IP6="); ok && v != "" {
-				topLevelIPs = append(topLevelIPs, v)
-			}
-		}
-		if len(topLevelIPs) > 0 {
-			if len(networks) > 1 {
-				return fmt.Errorf("container %s cannot use top-level IP= with multiple Network= entries. Use Network=<net>:ip=<addr>", u)
-			}
-			netKey := "default"
-			if len(networks) == 1 {
-				netKey = strings.SplitN(networks[0], ":", 2)[0]
-			}
-			for _, ip := range topLevelIPs {
-				key := netKey + "|" + ip
-				if prev, dup := seenIPs[key]; dup {
-					return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netKey, prev, u)
-				}
-				seenIPs[key] = u
-			}
+		spec := parseContainerNetworks(string(data))
+		if err := validateContainerNetworks(u, spec, unitSet, seenIPs); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -630,6 +782,34 @@ func TopologicalOrder(stacks map[string]*Stack, filter []string) ([]*Stack, erro
 			if _, ok := target.DropSlots[drop.Slot]; !ok {
 				return nil, fmt.Errorf("stack %s drops into unknown slot %s on stack %s", st.Name, drop.Slot, drop.TargetStack)
 			}
+		}
+	}
+
+	// Detect drop filename collisions across all stacks in the repository.
+	type dropKey struct {
+		targetStack string
+		slot        string
+		filename    string
+	}
+	seenDrops := make(map[dropKey]string)
+	allNames := make([]string, 0, len(stacks))
+	for name := range stacks {
+		allNames = append(allNames, name)
+	}
+	sort.Strings(allNames)
+	for _, name := range allNames {
+		st := stacks[name]
+		for _, drop := range st.Drops {
+			key := dropKey{
+				targetStack: drop.TargetStack,
+				slot:        drop.Slot,
+				filename:    filepath.Clean(drop.Filename),
+			}
+			if prev, dup := seenDrops[key]; dup {
+				return nil, fmt.Errorf("drop filename collision for %s/%s/%s between stacks %s and %s",
+					key.targetStack, key.slot, key.filename, prev, st.Name)
+			}
+			seenDrops[key] = st.Name
 		}
 	}
 

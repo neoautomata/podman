@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/oci"
@@ -140,7 +142,7 @@ type staticPrompter struct {
 	lastLabel string
 }
 
-func (p *staticPrompter) Prompt(label string, sensitive bool) (string, error) {
+func (p *staticPrompter) Prompt(_ context.Context, label string, sensitive bool) (string, error) {
 	p.lastLabel = label
 	p.lastSens = sensitive
 	return p.val, nil
@@ -193,6 +195,22 @@ service = "vw-vw.service"
 	return repo
 }
 
+func TestNewDefaultApp(t *testing.T) {
+	app := NewDefaultApp()
+	if app.Runner == nil {
+		t.Fatal("expected non-nil Runner")
+	}
+	if app.Selector == nil {
+		t.Fatal("expected non-nil Selector")
+	}
+	if app.Prompter == nil {
+		t.Fatal("expected non-nil Prompter")
+	}
+	if app.Stdin == nil || app.Stdout == nil || app.Stderr == nil {
+		t.Fatal("expected non-nil standard I/O streams")
+	}
+}
+
 func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	app := &App{
@@ -205,6 +223,16 @@ func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
 
 	if code := app.Run(context.Background(), []string{"version"}); code != 0 || !strings.Contains(stdout.String(), "podctl") {
 		t.Fatalf("version failed: code=%d out=%q", code, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run(context.Background(), []string{"version", "extra"}); code == 0 {
+		t.Fatalf("expected version with trailing arg to fail, out=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run(context.Background(), []string{"version", "--help"}); code != 0 || strings.Contains(stderr.String(), "[ERROR]") {
+		t.Fatalf("version --help failed: code=%d stderr=%q", code, stderr.String())
 	}
 
 	for _, helpArg := range []string{"--help", "-h", "help"} {
@@ -221,13 +249,43 @@ func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
 		}
 	}
 
-	stdout.Reset()
-	stderr.Reset()
-	if code := app.Run(context.Background(), []string{"--config", filepath.Join(t.TempDir(), "missing.toml"), "apply", "--help"}); code != 0 {
-		t.Fatalf("apply --help exited %d, stderr=%q", code, stderr.String())
+	missingCfg := filepath.Join(t.TempDir(), "missing.toml")
+	subHelpCases := [][]string{
+		{"apply", "--help"},
+		{"diff", "-h"},
+		{"remove", "--help"},
+		{"sync", "--help"},
+		{"self-build", "--help"},
+		{"ps", "--help"},
+		{"status", "-h"},
+		{"start", "--help"},
+		{"stop", "--help"},
+		{"restart", "--help"},
+		{"logs", "--help"},
+		{"exec", "--help"},
+		{"secret", "--help"},
+		{"secret", "list", "--help"},
+		{"secret", "set", "-h"},
+		{"volume", "--help"},
+		{"volume", "export", "--help"},
+		{"volume", "import", "-h"},
+		{"update", "--help"},
+		{"update", "check", "--help"},
+		{"doctor", "--help"},
 	}
-	if strings.Contains(stderr.String(), "[ERROR]") {
-		t.Fatalf("apply --help printed [ERROR]: %q", stderr.String())
+	for _, sub := range subHelpCases {
+		stdout.Reset()
+		stderr.Reset()
+		args := append([]string{"--config", missingCfg}, sub...)
+		if code := app.Run(context.Background(), args); code != 0 {
+			t.Fatalf("%v exited %d, stderr=%q", sub, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "[ERROR]") {
+			t.Fatalf("%v printed [ERROR]: %q", sub, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Usage:") {
+			t.Fatalf("%v did not print usage to stderr: %q", sub, stderr.String())
+		}
 	}
 }
 
@@ -286,9 +344,9 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected ps JSON: %s err=%v", out, err)
 	}
 
-	// status
+	// status (mode = "none" leaves TimerUnit empty and displays "-")
 	code, out, errOut = runCLI("status")
-	if code != 0 || !strings.Contains(out, "vw-vw.service") {
+	if code != 0 || !strings.Contains(out, "vw-vw.service") || !strings.Contains(out, "-") {
 		t.Fatalf("status failed: code=%d out=%q stderr=%q", code, out, errOut)
 	}
 
@@ -340,6 +398,13 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 	}
 	if code, _, errOut = runCLI("volume", "import", "vw", "vw_data", archivePath); code != 0 {
 		t.Fatalf("volume import failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// update check --min-age-days -5 must fail instead of silently ignoring negative values
+	if code, _, errOut = runCLI("update", "check", "--min-age-days", "-5"); code == 0 {
+		t.Fatal("expected update check --min-age-days -5 to fail")
+	} else if !strings.Contains(errOut, "non-negative") {
+		t.Fatalf("expected non-negative error for --min-age-days -5, got: %q", errOut)
 	}
 
 	// update check --json must emit valid JSON on stdout with no [INFO] lines
@@ -486,7 +551,156 @@ func TestTTYPrompterRejectsDevNull(t *testing.T) {
 
 	var errBuf bytes.Buffer
 	p := &TTYPrompter{In: f, Err: &errBuf}
-	if _, err := p.Prompt("vw_secret", true); err == nil {
+	if _, err := p.Prompt(context.Background(), "vw_secret", true); err == nil {
 		t.Fatal("expected TTYPrompter to reject /dev/null via TCGETS")
 	}
+}
+
+func openTestPTY(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open /dev/ptmx: %v", err)
+	}
+	var unlock int32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
+		// Ignore close error on error path cleanup.
+		_ = master.Close()
+		t.Fatalf("TIOCSPTLCK: %v", errno)
+	}
+	var ptyNum uint32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&ptyNum))); errno != 0 {
+		// Ignore close error on error path cleanup.
+		_ = master.Close()
+		t.Fatalf("TIOCGPTN: %v", errno)
+	}
+	slavePath := fmt.Sprintf("/dev/pts/%d", ptyNum)
+	slave, err := os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		// Ignore close error on error path cleanup.
+		_ = master.Close()
+		t.Fatalf("open %s: %v", slavePath, err)
+	}
+	t.Cleanup(func() {
+		// Ignore close error on PTY slave during test cleanup.
+		_ = slave.Close()
+		// Ignore close error on PTY master during test cleanup.
+		_ = master.Close()
+	})
+	return master, slave
+}
+
+func waitForEchoState(t *testing.T, fd uintptr, wantEnabled bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		term, err := getTermios(fd)
+		if err != nil {
+			t.Fatalf("getTermios: %v", err)
+		}
+		enabled := (term.Lflag & syscall.ECHO) != 0
+		if enabled == wantEnabled {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for ECHO=%t", wantEnabled)
+}
+
+func TestTTYPrompterPTY(t *testing.T) {
+	t.Run("sensitive prompt disables and restores ECHO", func(t *testing.T) {
+		master, slave := openTestPTY(t)
+		waitForEchoState(t, slave.Fd(), true)
+
+		var errBuf bytes.Buffer
+		p := &TTYPrompter{In: slave, Err: &errBuf}
+		type promptResult struct {
+			val string
+			err error
+		}
+		resCh := make(chan promptResult, 1)
+		go func() {
+			v, err := p.Prompt(context.Background(), "api_token", true)
+			resCh <- promptResult{val: v, err: err}
+		}()
+
+		waitForEchoState(t, slave.Fd(), false)
+		if _, err := master.Write([]byte("s3cr3t-value\n")); err != nil {
+			t.Fatalf("write to pty master: %v", err)
+		}
+
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				t.Fatalf("Prompt returned error: %v", res.err)
+			}
+			if res.val != "s3cr3t-value" {
+				t.Fatalf("got %q, want %q", res.val, "s3cr3t-value")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Prompt to return")
+		}
+
+		waitForEchoState(t, slave.Fd(), true)
+	})
+
+	t.Run("sensitive prompt unblocks and restores ECHO on context cancel", func(t *testing.T) {
+		_, slave := openTestPTY(t)
+		waitForEchoState(t, slave.Fd(), true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var errBuf bytes.Buffer
+		p := &TTYPrompter{In: slave, Err: &errBuf}
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := p.Prompt(ctx, "api_token", true)
+			errCh <- err
+		}()
+
+		waitForEchoState(t, slave.Fd(), false)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got err=%v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Prompt to abort on context cancel")
+		}
+
+		waitForEchoState(t, slave.Fd(), true)
+	})
+
+	t.Run("non-sensitive prompt reads line cleanly", func(t *testing.T) {
+		master, slave := openTestPTY(t)
+		var errBuf bytes.Buffer
+		p := &TTYPrompter{In: slave, Err: &errBuf}
+		type promptResult struct {
+			val string
+			err error
+		}
+		resCh := make(chan promptResult, 1)
+		go func() {
+			v, err := p.Prompt(context.Background(), "domain", false)
+			resCh <- promptResult{val: v, err: err}
+		}()
+
+		if _, err := master.Write([]byte("vault.example.test\n")); err != nil {
+			t.Fatalf("write to pty master: %v", err)
+		}
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				t.Fatalf("Prompt returned error: %v", res.err)
+			}
+			if res.val != "vault.example.test" {
+				t.Fatalf("got %q, want %q", res.val, "vault.example.test")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for non-sensitive Prompt")
+		}
+	})
 }

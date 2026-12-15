@@ -105,7 +105,8 @@ func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, all
 				return res, fmt.Errorf("jj working copy in %s is dirty. Commit changes or pass --allow-dirty", repoPath)
 			}
 		}
-		beforeBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", branch, "--no-graph", "-T", "commit_id")
+		bookmarkRevset := fmt.Sprintf("bookmarks(exact:%q)", branch)
+		beforeBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", bookmarkRevset, "--no-graph", "-T", "commit_id")
 		if err != nil {
 			return res, fmt.Errorf("read jj bookmark %s commit id: %w", branch, err)
 		}
@@ -121,7 +122,7 @@ func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, all
 		if _, err := runner.Run(ctx, opts, "jj", "git", "fetch"); err != nil {
 			return res, fmt.Errorf("jj git fetch: %w", err)
 		}
-		afterBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", branch, "--no-graph", "-T", "commit_id")
+		afterBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", bookmarkRevset, "--no-graph", "-T", "commit_id")
 		if err != nil {
 			return res, fmt.Errorf("read updated jj bookmark %s commit id: %w", branch, err)
 		}

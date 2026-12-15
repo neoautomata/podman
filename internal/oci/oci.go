@@ -82,7 +82,7 @@ func checkRegistryRedirect(req *http.Request, via []*http.Request) error {
 	}
 	prev := via[len(via)-1]
 	if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-		return fmt.Errorf("redirect from %s to %s is not allowed", prev.URL.Scheme, req.URL.Scheme)
+		return fmt.Errorf("reject redirect from %s to %s", prev.URL.Scheme, req.URL.Scheme)
 	}
 	if !strings.EqualFold(req.URL.Host, prev.URL.Host) || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 		req.Header.Del("Authorization")
@@ -306,7 +306,7 @@ func parseNextLink(linkHeader, scheme, host string) (string, error) {
 	}
 	for _, part := range strings.Split(linkHeader, ",") {
 		part = strings.TrimSpace(part)
-		if !strings.Contains(part, `rel="next"`) {
+		if !hasNextRel(part) {
 			continue
 		}
 		start := strings.Index(part, "<")
@@ -331,6 +331,32 @@ func parseNextLink(linkHeader, scheme, host string) (string, error) {
 		return "", fmt.Errorf("reject relative pagination link %q", ref)
 	}
 	return "", nil
+}
+
+func hasNextRel(linkPart string) bool {
+	paramPart := linkPart
+	if end := strings.Index(linkPart, ">"); end >= 0 {
+		paramPart = linkPart[end+1:]
+	}
+	for _, param := range strings.Split(paramPart, ";") {
+		k, v, ok := strings.Cut(param, "=")
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), "rel") {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		for _, token := range strings.Fields(v) {
+			if strings.EqualFold(token, "next") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type manifestEnvelope struct {
@@ -459,9 +485,9 @@ func (c *Client) doRegistryGET(ctx context.Context, rawURL, accept, tokenKey str
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		challenge := resp.Header.Get("Www-Authenticate")
-		// Ignore drain error because the response is discarded before retry.
+		// Ignore drain error because the client discards the response before retry.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		// Ignore close error because the response is discarded before retry.
+		// Ignore close error because the client discards the response before retry.
 		_ = resp.Body.Close()
 
 		token, tokenErr := c.fetchBearerToken(ctx, challenge)
@@ -491,6 +517,8 @@ func (c *Client) doRegistryGET(ctx context.Context, rawURL, accept, tokenKey str
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ignore drain error because the client returns the HTTP status error.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, nil, fmt.Errorf("registry GET %s returned status %d", rawURL, resp.StatusCode)
 	}
 	body, err := readBodyLimited(resp.Body, maxResponseBytes)
@@ -539,6 +567,8 @@ func (c *Client) fetchBearerToken(ctx context.Context, challenge string) (string
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ignore drain error because the client returns the HTTP status error.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("token endpoint returned status %d", resp.StatusCode)
 	}
 	body, err := readBodyLimited(resp.Body, maxTokenResponseBytes)

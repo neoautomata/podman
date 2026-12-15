@@ -4,6 +4,7 @@ package execx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // TargetUser identifies a Linux account for unprivileged command execution.
@@ -62,6 +65,18 @@ func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args .
 	// OSRunner.Run is the argv-only subprocess boundary and does not invoke a shell.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.Dir = opts.Dir
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
@@ -107,6 +122,9 @@ func (r *OSRunner) RunAsUser(ctx context.Context, user TargetUser, opts RunOptio
 	if strings.HasPrefix(name, "-") || strings.Contains(name, "=") {
 		return Result{ExitCode: -1}, fmt.Errorf("invalid command name %q", name)
 	}
+	if err := validateEnvEntries(opts.Env); err != nil {
+		return Result{ExitCode: -1}, err
+	}
 	if user.UID == 0 {
 		if user.Name != "root" {
 			return Result{ExitCode: -1}, fmt.Errorf("refusing UID 0 execution for non-root user %q", user.Name)
@@ -116,10 +134,29 @@ func (r *OSRunner) RunAsUser(ctx context.Context, user TargetUser, opts RunOptio
 	if user.Name == "" {
 		return Result{ExitCode: -1}, fmt.Errorf("target user name is empty for UID %d", user.UID)
 	}
+	if strings.HasPrefix(user.Name, "-") {
+		return Result{ExitCode: -1}, fmt.Errorf("invalid target user name %q", user.Name)
+	}
+	if user.Home == "" {
+		return Result{ExitCode: -1}, fmt.Errorf("target home directory is empty for user %q", user.Name)
+	}
 	runArgs := buildRunUserArgs(user, opts.Env, name, args...)
 	runOpts := opts
 	runOpts.Env = nil
 	return r.Run(ctx, runOpts, "runuser", runArgs...)
+}
+
+func validateEnvEntries(env []string) error {
+	for _, entry := range env {
+		if strings.ContainsRune(entry, '\x00') {
+			return fmt.Errorf("environment entry contains NUL byte")
+		}
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			return fmt.Errorf("invalid environment entry %q", entry)
+		}
+	}
+	return nil
 }
 
 // BuildRunUserArgs builds the argv slice for runuser with isolated user environment variables.

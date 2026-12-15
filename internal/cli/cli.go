@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,6 +19,7 @@ import (
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/fleet"
+	"github.com/podctl/podctl/internal/gomod"
 	"github.com/podctl/podctl/internal/oci"
 	"github.com/podctl/podctl/internal/reconcile"
 	"github.com/podctl/podctl/internal/state"
@@ -29,17 +28,18 @@ import (
 	"github.com/podctl/podctl/internal/vcs"
 )
 
-// Version is overridden at build time with -ldflags.
+// Version holds the podctl version string. Build scripts override it with -ldflags.
 var Version = "dev"
 
 // App holds injected dependencies for podctl execution.
 type App struct {
-	Runner   execx.Runner
-	Selector oci.Selector
-	Prompter reconcile.Prompter
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
+	Runner         execx.Runner
+	Selector       oci.Selector
+	ModuleSelector gomod.Selector
+	Prompter       reconcile.Prompter
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
 }
 
 type globalOpts struct {
@@ -50,15 +50,16 @@ type globalOpts struct {
 	jsonOut  bool
 }
 
-// NewDefaultApp constructs an App backed by real OS tools and OCI HTTPS client.
+// NewDefaultApp constructs an App backed by real OS tools and HTTPS clients.
 func NewDefaultApp() *App {
 	return &App{
-		Runner:   execx.NewOSRunner(),
-		Selector: oci.NewClient(),
-		Prompter: &TTYPrompter{In: os.Stdin, Err: os.Stderr},
-		Stdin:    os.Stdin,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
+		Runner:         execx.NewOSRunner(),
+		Selector:       oci.NewClient(),
+		ModuleSelector: gomod.NewClient(),
+		Prompter:       &TTYPrompter{In: os.Stdin, Err: os.Stderr},
+		Stdin:          os.Stdin,
+		Stdout:         os.Stdout,
+		Stderr:         os.Stderr,
 	}
 }
 
@@ -69,7 +70,10 @@ type TTYPrompter struct {
 }
 
 // Prompt requests one value from the user. It fails closed if stdin is not a TTY.
-func (p *TTYPrompter) Prompt(label string, sensitive bool) (string, error) {
+func (p *TTYPrompter) Prompt(ctx context.Context, label string, sensitive bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if p.In == nil {
 		return "", fmt.Errorf("missing value for %s and standard input is not a terminal", label)
 	}
@@ -86,40 +90,116 @@ func (p *TTYPrompter) Prompt(label string, sensitive bool) (string, error) {
 		if err := setTermios(p.In.Fd(), &noEcho); err != nil {
 			return "", fmt.Errorf("disable terminal echo for %s: %w", label, err)
 		}
-		var restoreOnce sync.Once
-		restore := func() {
-			restoreOnce.Do(func() {
-				// Ignore restore error during cleanup because the terminal may already be closed.
-				_ = setTermios(p.In.Fd(), &origTermios)
-			})
-		}
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-		doneCh := make(chan struct{})
-		go func() {
-			select {
-			case <-sigCh:
-				restore()
-			case <-doneCh:
-			}
-		}()
 		defer func() {
-			signal.Stop(sigCh)
-			close(doneCh)
-			restore()
-			// Ignore newline write error during prompt cleanup because the value is already read.
+			// Ignore restore error during cleanup because the terminal can close first.
+			_ = setTermios(p.In.Fd(), &origTermios)
+			// Ignore newline write error during prompt cleanup because the function already finished reading.
 			_, _ = fmt.Fprintln(p.Err)
 		}()
 	}
-	reader := bufio.NewReader(p.In)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	return readLineContext(ctx, p.In)
+}
+
+func readLineContext(ctx context.Context, in *os.File) (string, error) {
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return "", fmt.Errorf("create prompt wakeup pipe: %w", err)
 	}
-	if err != nil && line == "" {
-		return "", io.EOF
+	doneCh := make(chan struct{})
+	var closeWakeOnce sync.Once
+	closeWake := func() {
+		closeWakeOnce.Do(func() {
+			// Ignore close error on wakeup pipe because it only unblocks select.
+			_ = wakeW.Close()
+		})
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			closeWake()
+		case <-doneCh:
+		}
+	}()
+	defer func() {
+		close(doneCh)
+		wg.Wait()
+		closeWake()
+		// Ignore close error on wakeup read end during prompt cleanup.
+		_ = wakeR.Close()
+	}()
+
+	inFd := int(in.Fd())
+	wakeFd := int(wakeR.Fd())
+	var probeSet syscall.FdSet
+	maxSelectFD := len(probeSet.Bits) * int(unsafe.Sizeof(probeSet.Bits[0])*8)
+	if inFd < 0 || wakeFd < 0 || inFd >= maxSelectFD || wakeFd >= maxSelectFD {
+		return "", errors.New("prompt file descriptor exceeds select limit")
+	}
+
+	var line []byte
+	var buf [1]byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		var readSet syscall.FdSet
+		fdSet(&readSet, inFd)
+		fdSet(&readSet, wakeFd)
+		maxFd := inFd
+		if wakeFd > maxFd {
+			maxFd = wakeFd
+		}
+		_, err := syscall.Select(maxFd+1, &readSet, nil, nil, nil)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return "", err
+		}
+		if fdIsSet(&readSet, wakeFd) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return "", context.Canceled
+		}
+		if !fdIsSet(&readSet, inFd) {
+			continue
+		}
+		n, readErr := syscall.Read(inFd, buf[:])
+		if readErr != nil {
+			if errors.Is(readErr, syscall.EINTR) {
+				continue
+			}
+			// Linux PTYs return EIO on the slave descriptor when the master closes.
+			if errors.Is(readErr, syscall.EIO) && len(line) > 0 {
+				return strings.TrimRight(string(line), "\r\n"), nil
+			}
+			return "", readErr
+		}
+		if n == 0 {
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+			return strings.TrimRight(string(line), "\r\n"), nil
+		}
+		if buf[0] == '\n' {
+			return strings.TrimRight(string(line), "\r\n"), nil
+		}
+		line = append(line, buf[0])
+	}
+}
+
+func fdSet(set *syscall.FdSet, fd int) {
+	bits := int(unsafe.Sizeof(set.Bits[0]) * 8)
+	set.Bits[fd/bits] |= 1 << (uint(fd) % uint(bits))
+}
+
+func fdIsSet(set *syscall.FdSet, fd int) bool {
+	bits := int(unsafe.Sizeof(set.Bits[0]) * 8)
+	return (set.Bits[fd/bits] & (1 << (uint(fd) % uint(bits)))) != 0
 }
 
 func getTermios(fd uintptr) (syscall.Termios, error) {
@@ -171,7 +251,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	subArgs := rest[1:]
 
 	if cmd == "version" {
-		if _, err := fmt.Fprintf(a.Stdout, "podctl %s\n", Version); err != nil {
+		if err := a.runVersionCmd(subArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			a.writeStderr("[ERROR] %v\n", err)
 			return 1
 		}
@@ -216,6 +299,29 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	return 0
 }
 
+func (a *App) newFlagSet(name, usage string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	fs.Usage = func() {
+		// Ignore usage write errors because flag.FlagSet.Usage does not return an error.
+		_, _ = fmt.Fprintf(a.Stderr, "Usage: %s\n", usage)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func (a *App) runVersionCmd(args []string) error {
+	fs := a.newFlagSet("version", "podctl version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: podctl version")
+	}
+	_, err := fmt.Fprintf(a.Stdout, "podctl %s\n", Version)
+	return err
+}
+
 func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg config.HostConfig, gopts globalOpts) error {
 	prov := sysuser.NewProvisioner(a.Runner)
 	store := state.NewStore(hostCfg.StateDir)
@@ -234,256 +340,314 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg c
 
 	switch cmd {
 	case "apply", "diff":
-		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-		fs.SetOutput(a.Stderr)
-		noStart := fs.Bool("no-start", false, "Install units without starting services")
-		dryRun := fs.Bool("dry-run", cmd == "diff", "Preview changes without modifying the host")
-		allowRootful := fs.Bool("rootful", false, "Allow installing rootful stacks under root")
-		updateMode := fs.String("update-mode", "", "Override update mode (delayed, podman, none)")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
-			DryRun:         *dryRun || cmd == "diff",
-			NoStart:        *noStart,
-			AllowRootful:   *allowRootful,
-			UpdateModeOver: *updateMode,
-			BinPath:        hostCfg.BinPath,
-			VarsPath:       hostCfg.VarsPath,
-		})
-		if err != nil {
-			return err
-		}
-		return a.outputReport(report, gopts.jsonOut)
-
+		return a.runApplyCmd(ctx, cmd, args, hostCfg, eng, gopts.jsonOut)
 	case "remove":
-		fs := flag.NewFlagSet("remove", flag.ContinueOnError)
-		fs.SetOutput(a.Stderr)
-		purgeUser := fs.Bool("purge-user", false, "Also remove the dedicated Linux user and home directory")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		if fs.NArg() != 1 {
-			return errors.New("usage: podctl remove [--purge-user] <stack>")
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		return eng.Remove(ctx, stacks, fs.Arg(0), *purgeUser)
-
+		return a.runRemoveCmd(ctx, args, hostCfg, eng)
 	case "sync":
-		fs := flag.NewFlagSet("sync", flag.ContinueOnError)
-		fs.SetOutput(a.Stderr)
-		branch := fs.String("branch", "main", "Branch or bookmark to sync")
-		allowDirty := fs.Bool("allow-dirty", false, "Allow syncing with uncommitted changes")
-		skipTests := fs.Bool("skip-tests", false, "Skip go test -race during self-build")
-		allowRootful := fs.Bool("rootful", false, "Allow installing rootful stacks under root")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		syncRes, err := vcs.Sync(ctx, a.Runner, hostCfg.RepoPath, *branch, *allowDirty)
-		if err != nil {
-			return err
-		}
-		a.writeStderr("[INFO] Synced %s (%s -> %s)\n", syncRes.VCS, shortRev(syncRes.BeforeRev), shortRev(syncRes.AfterRev))
-		if syncRes.GoChanged {
-			a.writeStderr("[INFO] Go source changed. Rebuilding podctl.\n")
-			if err := vcs.SelfBuild(ctx, a.Runner, hostCfg.RepoPath, hostCfg.BinPath, *skipTests); err != nil {
-				return err
-			}
-			reexecArgs := []string{"--config", gopts.cfgPath}
-			if gopts.repoFlag != "" {
-				reexecArgs = append(reexecArgs, "--repo", gopts.repoFlag)
-			}
-			if gopts.stateDir != "" {
-				reexecArgs = append(reexecArgs, "--state-dir", gopts.stateDir)
-			}
-			if gopts.varsPath != "" {
-				reexecArgs = append(reexecArgs, "--vars", gopts.varsPath)
-			}
-			if gopts.jsonOut {
-				reexecArgs = append(reexecArgs, "--json")
-			}
-			reexecArgs = append(reexecArgs, "apply")
-			if *allowRootful {
-				reexecArgs = append(reexecArgs, "--rootful")
-			}
-			reexecArgs = append(reexecArgs, fs.Args()...)
-			_, err := a.Runner.Run(ctx, execx.RunOptions{
-				Stdin:  a.Stdin,
-				Stdout: a.Stdout,
-				Stderr: a.Stderr,
-			}, hostCfg.BinPath, reexecArgs...)
-			return err
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
-			AllowRootful: *allowRootful,
-			BinPath:      hostCfg.BinPath,
-			VarsPath:     hostCfg.VarsPath,
-		})
-		if err != nil {
-			return err
-		}
-		return a.outputReport(report, gopts.jsonOut)
-
+		return a.runSyncCmd(ctx, args, hostCfg, eng, gopts)
 	case "self-build":
-		fs := flag.NewFlagSet("self-build", flag.ContinueOnError)
-		fs.SetOutput(a.Stderr)
-		skipTests := fs.Bool("skip-tests", false, "Skip go test -race before building")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: podctl self-build [--skip-tests]")
-		}
-		if err := vcs.SelfBuild(ctx, a.Runner, hostCfg.RepoPath, hostCfg.BinPath, *skipTests); err != nil {
-			return err
-		}
-		a.writeStderr("[INFO] Built and installed %s\n", hostCfg.BinPath)
-		return nil
-
+		return a.runSelfBuildCmd(ctx, args, hostCfg)
 	case "ps":
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		rows, err := flt.PS(ctx, stacks, args)
-		if err != nil {
-			return err
-		}
-		return a.outputPS(rows, gopts.jsonOut)
-
+		return a.runPSCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "status":
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		statuses, err := flt.Status(ctx, stacks, args)
-		if err != nil {
-			return err
-		}
-		return a.outputStatus(statuses, gopts.jsonOut)
-
+		return a.runStatusCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "start", "stop", "restart":
-		if len(args) == 0 {
-			return fmt.Errorf("usage: podctl %s <stack...>", cmd)
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		for _, name := range args {
-			st, ok := stacks[name]
-			if !ok {
-				return fmt.Errorf("unknown stack: %s", name)
-			}
-			if err := flt.Control(ctx, st, cmd); err != nil {
-				return err
-			}
-		}
-		return nil
-
+		return a.runControlCmd(ctx, cmd, args, hostCfg, flt)
 	case "logs":
-		fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-		fs.SetOutput(a.Stderr)
-		follow := fs.Bool("f", false, "Follow log output")
-		lines := fs.Int("n", 100, "Number of lines to show")
-		since := fs.String("since", "", "Show logs since timestamp")
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		if *lines <= 0 {
-			return errors.New("logs -n must be a positive integer")
-		}
-		if fs.NArg() < 1 || fs.NArg() > 2 {
-			return errors.New("usage: podctl logs [-f] [-n lines] [--since time] <stack> [container]")
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		st, ok := stacks[fs.Arg(0)]
-		if !ok {
-			return fmt.Errorf("unknown stack: %s", fs.Arg(0))
-		}
-		container := ""
-		if fs.NArg() == 2 {
-			container = fs.Arg(1)
-		}
-		return flt.Logs(ctx, st, container, *follow, *lines, *since, a.Stdout, a.Stderr)
-
+		return a.runLogsCmd(ctx, args, hostCfg, flt)
 	case "exec":
-		if len(args) < 3 {
-			return errors.New("usage: podctl exec <stack> <container> -- <command...>")
-		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-		if err != nil {
-			return err
-		}
-		st, ok := stacks[args[0]]
-		if !ok {
-			return fmt.Errorf("unknown stack: %s", args[0])
-		}
-		cmdArgs := args[2:]
-		if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
-			cmdArgs = cmdArgs[1:]
-		}
-		return flt.Exec(ctx, st, args[1], cmdArgs, a.Stdin, a.Stdout, a.Stderr)
-
+		return a.runExecCmd(ctx, args, hostCfg, flt)
 	case "secret":
 		return a.runSecretCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
-
 	case "volume":
 		return a.runVolumeCmd(ctx, args, hostCfg, flt)
-
 	case "update":
 		return a.runUpdateCmd(ctx, args, hostCfg, prov, gopts.jsonOut)
-
 	case "doctor":
-		if len(args) != 0 {
-			return errors.New("usage: podctl doctor")
-		}
-		checks := flt.Doctor(ctx)
-		if err := a.outputDoctor(checks, gopts.jsonOut); err != nil {
-			return err
-		}
-		for _, c := range checks {
-			if !c.OK {
-				return errors.New("one or more prerequisite checks failed")
-			}
-		}
-		return nil
-
+		return a.runDoctorCmd(ctx, args, flt, gopts.jsonOut)
 	default:
 		return fmt.Errorf("unknown command: %s", cmd)
 	}
 }
 
-func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
-	if len(args) < 2 {
-		return errors.New("usage: podctl secret <list|set> <stack> [name]")
+func (a *App) runApplyCmd(ctx context.Context, cmd string, args []string, hostCfg config.HostConfig, eng *reconcile.Engine, jsonOut bool) error {
+	fs := a.newFlagSet(cmd, fmt.Sprintf("podctl %s [FLAGS] [stack...]", cmd))
+	noStart := fs.Bool("no-start", false, "Install units without starting services")
+	dryRun := fs.Bool("dry-run", cmd == "diff", "Preview changes without modifying the host")
+	allowRootful := fs.Bool("rootful", false, "Allow installing rootful stacks under root")
+	updateMode := fs.String("update-mode", "", "Override update mode (delayed, podman, none)")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
 	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
 	if err != nil {
 		return err
 	}
-	st, ok := stacks[args[1]]
-	if !ok {
-		return fmt.Errorf("unknown stack: %s", args[1])
+	report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
+		DryRun:         *dryRun || cmd == "diff",
+		NoStart:        *noStart,
+		AllowRootful:   *allowRootful,
+		UpdateModeOver: *updateMode,
+		BinPath:        hostCfg.BinPath,
+		VarsPath:       hostCfg.VarsPath,
+	})
+	if err != nil {
+		return err
 	}
-	switch args[0] {
+	return a.outputReport(report, jsonOut)
+}
+
+func (a *App) runRemoveCmd(ctx context.Context, args []string, hostCfg config.HostConfig, eng *reconcile.Engine) error {
+	fs := a.newFlagSet("remove", "podctl remove [--purge-user] <stack>")
+	purgeUser := fs.Bool("purge-user", false, "Also remove the dedicated Linux user and home directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: podctl remove [--purge-user] <stack>")
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	return eng.Remove(ctx, stacks, fs.Arg(0), *purgeUser)
+}
+
+func (a *App) runSyncCmd(ctx context.Context, args []string, hostCfg config.HostConfig, eng *reconcile.Engine, gopts globalOpts) error {
+	fs := a.newFlagSet("sync", "podctl sync [FLAGS] [stack...]")
+	branch := fs.String("branch", "main", "Branch or bookmark to sync")
+	allowDirty := fs.Bool("allow-dirty", false, "Allow syncing with uncommitted changes")
+	skipTests := fs.Bool("skip-tests", false, "Skip go test -race during self-build")
+	allowRootful := fs.Bool("rootful", false, "Allow installing rootful stacks under root")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	syncRes, err := vcs.Sync(ctx, a.Runner, hostCfg.RepoPath, *branch, *allowDirty)
+	if err != nil {
+		return err
+	}
+	a.writeStderr("[INFO] Synced %s (%s -> %s)\n", syncRes.VCS, shortRev(syncRes.BeforeRev), shortRev(syncRes.AfterRev))
+	if syncRes.GoChanged {
+		a.writeStderr("[INFO] Go source changed. Rebuilding podctl.\n")
+		if err := vcs.SelfBuild(ctx, a.Runner, hostCfg.RepoPath, hostCfg.BinPath, *skipTests); err != nil {
+			return err
+		}
+		reexecArgs := []string{"--config", gopts.cfgPath}
+		if gopts.repoFlag != "" {
+			reexecArgs = append(reexecArgs, "--repo", gopts.repoFlag)
+		}
+		if gopts.stateDir != "" {
+			reexecArgs = append(reexecArgs, "--state-dir", gopts.stateDir)
+		}
+		if gopts.varsPath != "" {
+			reexecArgs = append(reexecArgs, "--vars", gopts.varsPath)
+		}
+		if gopts.jsonOut {
+			reexecArgs = append(reexecArgs, "--json")
+		}
+		reexecArgs = append(reexecArgs, "apply")
+		if *allowRootful {
+			reexecArgs = append(reexecArgs, "--rootful")
+		}
+		reexecArgs = append(reexecArgs, fs.Args()...)
+		_, err := a.Runner.Run(ctx, execx.RunOptions{
+			Stdin:  a.Stdin,
+			Stdout: a.Stdout,
+			Stderr: a.Stderr,
+		}, hostCfg.BinPath, reexecArgs...)
+		return err
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
+		AllowRootful: *allowRootful,
+		BinPath:      hostCfg.BinPath,
+		VarsPath:     hostCfg.VarsPath,
+	})
+	if err != nil {
+		return err
+	}
+	return a.outputReport(report, gopts.jsonOut)
+}
+
+func (a *App) runSelfBuildCmd(ctx context.Context, args []string, hostCfg config.HostConfig) error {
+	fs := a.newFlagSet("self-build", "podctl self-build [--skip-tests]")
+	skipTests := fs.Bool("skip-tests", false, "Skip go test -race before building")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: podctl self-build [--skip-tests]")
+	}
+	if err := vcs.SelfBuild(ctx, a.Runner, hostCfg.RepoPath, hostCfg.BinPath, *skipTests); err != nil {
+		return err
+	}
+	a.writeStderr("[INFO] Built and installed %s\n", hostCfg.BinPath)
+	return nil
+}
+
+func (a *App) runPSCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
+	fs := a.newFlagSet("ps", "podctl ps [stack...]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	rows, err := flt.PS(ctx, stacks, fs.Args())
+	if err != nil {
+		return err
+	}
+	return a.outputPS(rows, jsonOut)
+}
+
+func (a *App) runStatusCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
+	fs := a.newFlagSet("status", "podctl status [stack...]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	statuses, err := flt.Status(ctx, stacks, fs.Args())
+	if err != nil {
+		return err
+	}
+	return a.outputStatus(statuses, jsonOut)
+}
+
+func (a *App) runControlCmd(ctx context.Context, cmd string, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
+	fs := a.newFlagSet(cmd, fmt.Sprintf("podctl %s <stack...>", cmd))
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return fmt.Errorf("usage: podctl %s <stack...>", cmd)
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	for _, name := range fs.Args() {
+		st, ok := stacks[name]
+		if !ok {
+			return fmt.Errorf("unknown stack: %s", name)
+		}
+		if err := flt.Control(ctx, st, cmd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) runLogsCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
+	fs := a.newFlagSet("logs", "podctl logs [-f] [-n lines] [--since time] <stack> [container]")
+	follow := fs.Bool("f", false, "Follow log output")
+	lines := fs.Int("n", 100, "Number of lines to show")
+	since := fs.String("since", "", "Show logs since timestamp")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *lines <= 0 {
+		return errors.New("logs -n must be a positive integer")
+	}
+	if fs.NArg() < 1 || fs.NArg() > 2 {
+		return errors.New("usage: podctl logs [-f] [-n lines] [--since time] <stack> [container]")
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	st, ok := stacks[fs.Arg(0)]
+	if !ok {
+		return fmt.Errorf("unknown stack: %s", fs.Arg(0))
+	}
+	container := ""
+	if fs.NArg() == 2 {
+		container = fs.Arg(1)
+	}
+	return flt.Logs(ctx, st, container, *follow, *lines, *since, a.Stdout, a.Stderr)
+}
+
+func (a *App) runExecCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
+	fs := a.newFlagSet("exec", "podctl exec <stack> <container> -- <command...>")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 3 {
+		return errors.New("usage: podctl exec <stack> <container> -- <command...>")
+	}
+	cmdArgs := pos[2:]
+	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+	if len(cmdArgs) == 0 {
+		return errors.New("usage: podctl exec <stack> <container> -- <command...>")
+	}
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	st, ok := stacks[pos[0]]
+	if !ok {
+		return fmt.Errorf("unknown stack: %s", pos[0])
+	}
+	return flt.Exec(ctx, st, pos[1], cmdArgs, a.Stdin, a.Stdout, a.Stderr)
+}
+
+func (a *App) runDoctorCmd(ctx context.Context, args []string, flt *fleet.Manager, jsonOut bool) error {
+	fs := a.newFlagSet("doctor", "podctl doctor")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: podctl doctor")
+	}
+	checks := flt.Doctor(ctx)
+	if err := a.outputDoctor(checks, jsonOut); err != nil {
+		return err
+	}
+	for _, c := range checks {
+		if !c.OK {
+			return errors.New("one or more prerequisite checks failed")
+		}
+	}
+	return nil
+}
+
+func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
+	fs := a.newFlagSet("secret", "podctl secret <list|set> <stack> [name]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 1 {
+		return errors.New("usage: podctl secret <list|set> <stack> [name]")
+	}
+	sub := pos[0]
+	subArgs := pos[1:]
+
+	switch sub {
 	case "list":
-		if len(args) != 2 {
+		subFS := a.newFlagSet("secret list", "podctl secret list <stack>")
+		if err := subFS.Parse(subArgs); err != nil {
+			return err
+		}
+		if subFS.NArg() != 1 {
 			return errors.New("usage: podctl secret list <stack>")
+		}
+		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		if err != nil {
+			return err
+		}
+		st, ok := stacks[subFS.Arg(0)]
+		if !ok {
+			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
 		}
 		items, err := flt.SecretList(ctx, st)
 		if err != nil {
@@ -503,10 +667,22 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 		}
 		return tw.Flush()
 	case "set":
-		if len(args) != 3 {
+		subFS := a.newFlagSet("secret set", "podctl secret set <stack> <name>")
+		if err := subFS.Parse(subArgs); err != nil {
+			return err
+		}
+		if subFS.NArg() != 2 {
 			return errors.New("usage: podctl secret set <stack> <name>")
 		}
-		secretName := args[2]
+		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		if err != nil {
+			return err
+		}
+		st, ok := stacks[subFS.Arg(0)]
+		if !ok {
+			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
+		}
+		secretName := subFS.Arg(1)
 		sensitive := true
 		pattern := ""
 		for _, spec := range st.Secrets {
@@ -516,7 +692,7 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 				break
 			}
 		}
-		val, err := a.Prompter.Prompt(secretName, sensitive)
+		val, err := a.Prompter.Prompt(ctx, secretName, sensitive)
 		if err != nil {
 			return err
 		}
@@ -534,45 +710,84 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 		}
 		return flt.SecretSet(ctx, st, secretName, val)
 	default:
-		return fmt.Errorf("unknown secret subcommand: %s", args[0])
+		return fmt.Errorf("unknown secret subcommand: %s", sub)
 	}
 }
 
 func (a *App) runVolumeCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
-	if len(args) != 4 {
+	fs := a.newFlagSet("volume", "podctl volume <export|import> <stack> <volume> <file>")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 1 {
 		return errors.New("usage: podctl volume <export|import> <stack> <volume> <file>")
+	}
+	sub := pos[0]
+	if sub != "export" && sub != "import" {
+		return fmt.Errorf("unknown volume subcommand: %s", sub)
+	}
+	subFS := a.newFlagSet("volume "+sub, fmt.Sprintf("podctl volume %s <stack> <volume> <file>", sub))
+	if err := subFS.Parse(pos[1:]); err != nil {
+		return err
+	}
+	if subFS.NArg() != 3 {
+		return fmt.Errorf("usage: podctl volume %s <stack> <volume> <file>", sub)
 	}
 	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
 	if err != nil {
 		return err
 	}
-	st, ok := stacks[args[1]]
+	st, ok := stacks[subFS.Arg(0)]
 	if !ok {
-		return fmt.Errorf("unknown stack: %s", args[1])
+		return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
 	}
-	switch args[0] {
-	case "export":
-		return flt.VolumeExport(ctx, st, args[2], args[3])
-	case "import":
-		return flt.VolumeImport(ctx, st, args[2], args[3])
-	default:
-		return fmt.Errorf("unknown volume subcommand: %s", args[0])
+	if sub == "export" {
+		return flt.VolumeExport(ctx, st, subFS.Arg(1), subFS.Arg(2))
 	}
+	return flt.VolumeImport(ctx, st, subFS.Arg(1), subFS.Arg(2))
 }
 
 func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, jsonOut bool) error {
-	if len(args) < 1 {
-		return errors.New("usage: podctl update <check|run> [--min-age-days N] [stack...]")
+	topFS := a.newFlagSet("update", "podctl update <check|run> [--min-age-days N] [stack...]")
+	if err := topFS.Parse(args); err != nil {
+		return err
 	}
-	sub := args[0]
+	pos := topFS.Args()
+	if len(pos) < 1 {
+		return errors.New("usage: podctl update <check|run> [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [stack...]")
+	}
+	sub := pos[0]
 	if sub != "check" && sub != "run" {
 		return fmt.Errorf("unknown update subcommand: %s", sub)
 	}
-	fs := flag.NewFlagSet("update "+sub, flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	minAge := fs.Int("min-age-days", -1, "Override minimum release age in days")
-	if err := fs.Parse(args[1:]); err != nil {
+	fs := a.newFlagSet("update "+sub, fmt.Sprintf("podctl update %s [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [stack...]", sub))
+	minAge := fs.Int("min-age-days", 0, "Override minimum release age in days")
+	pullTimeout := fs.Duration("pull-timeout", updater.DefaultPullTimeout, "Timeout for each podman image pull")
+	buildTimeout := fs.Duration("build-timeout", updater.DefaultBuildTimeout, "Timeout for each podman image build")
+	if err := fs.Parse(pos[1:]); err != nil {
 		return err
+	}
+	if *pullTimeout < 0 {
+		return fmt.Errorf("pull-timeout must be non-negative: %s", *pullTimeout)
+	}
+	if *buildTimeout < 0 {
+		return fmt.Errorf("build-timeout must be non-negative: %s", *buildTimeout)
+	}
+
+	minAgeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "min-age-days" {
+			minAgeSet = true
+		}
+	})
+	var minAgePtr *int
+	if minAgeSet {
+		if *minAge < 0 {
+			return fmt.Errorf("min-age-days must be non-negative: %d", *minAge)
+		}
+		v := *minAge
+		minAgePtr = &v
 	}
 
 	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
@@ -584,18 +799,15 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 		return err
 	}
 
-	var minAgePtr *int
-	if *minAge >= 0 {
-		v := *minAge
-		minAgePtr = &v
-	}
-
 	upd := updater.New(a.Runner, a.Selector, a.Stderr)
+	if a.ModuleSelector != nil {
+		upd.ModuleSelector = a.ModuleSelector
+	}
 	allResults := make([]updater.Result, 0)
 	var errs []error
 
 	for _, st := range ordered {
-		if len(st.Update.Images) == 0 {
+		if !st.Update.HasUpdateTargets() {
 			continue
 		}
 		var user execx.TargetUser
@@ -614,8 +826,10 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 			}
 		}
 		res, updErr := upd.UpdateStack(ctx, st, user, updater.Options{
-			MinAgeDays: minAgePtr,
-			DryRun:     sub == "check",
+			MinAgeDays:   minAgePtr,
+			DryRun:       sub == "check",
+			PullTimeout:  *pullTimeout,
+			BuildTimeout: *buildTimeout,
 		})
 		allResults = append(allResults, res...)
 		if updErr != nil {
@@ -674,7 +888,11 @@ func (a *App) outputStatus(items []fleet.UnitStatus, jsonOut bool) error {
 	ew := &errWriter{w: tw}
 	ew.println("STACK\tUSER\tUNIT\tACTIVE\tSUBSTATE\tTIMER")
 	for _, it := range items {
-		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.Unit, it.Active, it.SubState, it.Timer)
+		timer := it.Timer
+		if it.TimerUnit == "" || timer == "" {
+			timer = "-"
+		}
+		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.Unit, it.Active, it.SubState, timer)
 	}
 	if ew.err != nil {
 		return ew.err
