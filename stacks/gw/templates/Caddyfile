@@ -123,6 +123,18 @@
 
 	@auth host auth.{$SITE_DOMAIN}
 	handle @auth {
+		@has_redir_query expression `{query.redirect_url} != null && {query.redirect_url}.matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && ({query.redirect_url}.split("/")[2] == "{$SITE_DOMAIN}" || {query.redirect_url}.split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
+		header @has_redir_query Set-Cookie "post_auth_redirect={query.redirect_url}; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Lax"
+
+		@authenticated_with_stash {
+			expression `{http.auth.user.id} != null && {http.auth.user.id} != "" && {http.request.cookie.post_auth_redirect} != null && {http.request.cookie.post_auth_redirect}.matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && ({http.request.cookie.post_auth_redirect}.split("/")[2] == "{$SITE_DOMAIN}" || {http.request.cookie.post_auth_redirect}.split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
+			not path /oauth2/*
+		}
+		route @authenticated_with_stash {
+			header Set-Cookie "post_auth_redirect=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+			redir {http.request.cookie.post_auth_redirect} 307
+		}
+
 		authenticate with google_portal
 	}
 
