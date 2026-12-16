@@ -48,9 +48,10 @@ main() {
   printf '==> Testing install.sh bootstrap compilation and idempotency\n'
   local bin_path="$TEST_ROOT/bin/podctl"
   local cfg_path="$TEST_ROOT/etc/podctl/config.toml"
+  local comp_path="$TEST_ROOT/etc/bash_completion.d/podctl"
   PODCTL_STATE_DIR="$TEST_ROOT/state" \
     PODCTL_VARS_PATH="$TEST_ROOT/vars.toml" \
-    bash "$REPO_DIR/install.sh" --bin "$bin_path" --config "$cfg_path" --skip-tests >/dev/null
+    bash "$REPO_DIR/install.sh" --bin "$bin_path" --config "$cfg_path" --completion "$comp_path" --skip-tests >/dev/null
 
   if [[ ! -x "$bin_path" ]]; then
     fail "install.sh did not create executable podctl binary at $bin_path"
@@ -58,11 +59,14 @@ main() {
   if [[ ! -f "$cfg_path" ]]; then
     fail "install.sh did not create host config at $cfg_path"
   fi
+  if [[ ! -f "$comp_path" ]]; then
+    fail "install.sh did not create bash completion script at $comp_path"
+  fi
   assert_contains "$(cat "$cfg_path")" "repo_path = \"$REPO_DIR\"" "config repo_path"
 
   # Second run must preserve existing config.toml.
   local rerun_out=""
-  rerun_out="$(bash "$REPO_DIR/install.sh" --bin "$bin_path" --config "$cfg_path" --skip-tests 2>&1)"
+  rerun_out="$(bash "$REPO_DIR/install.sh" --bin "$bin_path" --config "$cfg_path" --completion "$comp_path" --skip-tests 2>&1)"
   assert_contains "$rerun_out" "Preserving existing host config" "install.sh idempotent config"
   pass "bootstrap_install_sh"
 
@@ -489,6 +493,43 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
   assert_contains "$post_remove_calls" "systemctl[vw] --user stop vw-vw.service" "remove vw stops vw-vw.service"
   assert_contains "$post_remove_calls" "podman[caddy] exec caddy caddy reload" "caddy reload called after remove vw"
   pass "e2e_remove_prunes_cross_stack_drop"
+
+  # 7. Bash tab completion script syntax, shellcheck, and dynamic completion behavior
+  bash -n "$comp_path"
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -s bash "$comp_path"
+  fi
+  bash -euo pipefail -c '
+    source "$1"
+    bin="$2"
+    cfg="$3"
+
+    COMP_WORDS=("$bin" "ap")
+    COMP_CWORD=1
+    _podctl_completions
+    [[ "${COMPREPLY[*]}" == "apply" ]]
+
+    COMP_WORDS=("$bin" "--config" "$cfg" "status" "")
+    COMP_CWORD=4
+    _podctl_completions
+    [[ "${COMPREPLY[*]}" == "caddy vw" ]]
+
+    COMP_WORDS=("$bin" "--config" "$cfg" "logs" "vw" "")
+    COMP_CWORD=5
+    _podctl_completions
+    [[ "${COMPREPLY[*]}" == "vw-ts vw-vw" ]]
+
+    COMP_WORDS=("$bin" "--config" "$cfg" "apply" "--update-mode" "")
+    COMP_CWORD=5
+    _podctl_completions
+    [[ "${COMPREPLY[*]}" == "delayed podman none" ]]
+
+    COMP_WORDS=("$bin" "--config" "$cfg" "secret" "")
+    COMP_CWORD=4
+    _podctl_completions
+    [[ "${COMPREPLY[*]}" == "list set" ]]
+  ' _ "$comp_path" "$bin_path" "$host_cfg"
+  pass "e2e_bash_completion"
 
   if command -v caddy >/dev/null 2>&1; then
     printf '==> Validating gw Caddyfile and vw drops with caddy validate\n'

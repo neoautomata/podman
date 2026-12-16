@@ -81,6 +81,12 @@ sudo podctl update check
 sudo podctl update run vw
 ```
 
+Print the bash tab-completion script (`install.sh` installs it to `/etc/bash_completion.d/podctl` automatically):
+
+```bash
+podctl completion bash
+```
+
 Run the full unit and integration test suite:
 
 ```bash

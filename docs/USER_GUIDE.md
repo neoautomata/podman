@@ -10,6 +10,7 @@ This repository is public and must contain zero real domains, IP addresses, or c
 | Path                                 | Mode   | Purpose                                                        |
 | ------------------------------------ | ------ | -------------------------------------------------------------- |
 | `/usr/local/bin/podctl`              | `0755` | Compiled `podctl` binary                                       |
+| `/etc/bash_completion.d/podctl`      | `0644` | Bash tab-completion script installed by `install.sh`           |
 | `/etc/podctl/config.toml`            | `0644` | Host paths (`repo_path`, `state_dir`, `vars_path`, `bin_path`) |
 | `/etc/podctl/vars.toml`              | `0600` | Host-specific template variables outside git                   |
 | `/var/lib/podctl/state/<stack>.json` | `0600` | Managed file and cross-stack drop tracking per stack           |

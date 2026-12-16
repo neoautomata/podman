@@ -260,9 +260,22 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		}
 		return 0
 	}
+	if cmd == "completion" {
+		if err := a.runCompletionCmd(subArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			a.writeStderr("[ERROR] %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
 	hostCfg, err := config.LoadHostConfig(*cfgPath)
 	if err != nil {
+		if cmd == "__complete" {
+			return 0
+		}
 		a.writeStderr("[ERROR] %v\n", err)
 		return 1
 	}
@@ -365,6 +378,8 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg c
 		return a.runUpdateCmd(ctx, args, hostCfg, prov, gopts.jsonOut)
 	case "doctor":
 		return a.runDoctorCmd(ctx, args, flt, gopts.jsonOut)
+	case "__complete":
+		return a.runDynamicCompleteCmd(args, hostCfg)
 	default:
 		return fmt.Errorf("unknown command: %s", cmd)
 	}
@@ -985,6 +1000,7 @@ Commands:
   volume <export|import>  Export or import a stack volume archive
   update <check|run>      Check or apply delayed SemVer image updates
   doctor                  Check host prerequisites
+  completion bash         Print bash tab-completion script
   version                 Show podctl version
 `)
 	return err

@@ -3,6 +3,7 @@ set -euo pipefail
 
 BIN_PATH="${PODCTL_BIN_PATH:-/usr/local/bin/podctl}"
 CONFIG_PATH="${PODCTL_CONFIG_PATH:-/etc/podctl/config.toml}"
+COMPLETION_PATH="${PODCTL_COMPLETION_PATH:-/etc/bash_completion.d/podctl}"
 STATE_DIR="${PODCTL_STATE_DIR:-/var/lib/podctl/state}"
 VARS_PATH="${PODCTL_VARS_PATH:-/etc/podctl/vars.toml}"
 SKIP_TESTS=false
@@ -39,10 +40,11 @@ Build and install the podctl Go binary and write /etc/podctl/config.toml.
 Run as root to install system-wide.
 
 Options:
-  --bin <path>      Target path for the podctl binary (default: /usr/local/bin/podctl).
-  --config <path>   Target path for host config.toml (default: /etc/podctl/config.toml).
-  --skip-tests      Skip go test -race before building podctl.
-  -h, --help        Show this help message and exit.
+  --bin <path>         Target path for the podctl binary (default: /usr/local/bin/podctl).
+  --config <path>      Target path for host config.toml (default: /etc/podctl/config.toml).
+  --completion <path>  Target path for bash completion (default: /etc/bash_completion.d/podctl).
+  --skip-tests         Skip go test -race before building podctl.
+  -h, --help           Show this help message and exit.
 EOF
 }
 
@@ -80,6 +82,14 @@ parse_args() {
           exit 1
         fi
         CONFIG_PATH="$2"
+        shift 2
+        ;;
+      --completion)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          log_error "Option --completion requires a path."
+          exit 1
+        fi
+        COMPLETION_PATH="$2"
         shift 2
         ;;
       --skip-tests)
@@ -223,6 +233,7 @@ main() {
   check_prerequisites
   validate_target_path "$BIN_PATH" "bin"
   validate_target_path "$CONFIG_PATH" "config"
+  validate_target_path "$COMPLETION_PATH" "completion"
 
   local repo_dir=""
   repo_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -246,6 +257,13 @@ main() {
   install_atomic "$build_tmp" "$BIN_PATH" "0755"
   rm -f -- "$build_tmp"
   log_info "Installed podctl binary: $BIN_PATH"
+
+  local comp_tmp=""
+  comp_tmp="$(mktemp "${TMPDIR:-/tmp}/podctl-completion.XXXXXX")"
+  TMP_FILES+=("$comp_tmp")
+  "$BIN_PATH" completion bash >"$comp_tmp"
+  install_atomic "$comp_tmp" "$COMPLETION_PATH" "0644"
+  rm -f -- "$comp_tmp"
 
   local cfg_tmp=""
   cfg_tmp="$(mktemp "${TMPDIR:-/tmp}/podctl-config.XXXXXX")"
