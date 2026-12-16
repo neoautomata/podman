@@ -123,11 +123,11 @@
 
 	@auth host auth.{$SITE_DOMAIN}
 	handle @auth {
-		@has_redir_query expression `{query.redirect_url} != null && {query.redirect_url}.matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && ({query.redirect_url}.split("/")[2] == "{$SITE_DOMAIN}" || {query.redirect_url}.split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
+		@has_redir_query expression `string({query.redirect_url}).matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && (string({query.redirect_url}).split("/")[2] == "{$SITE_DOMAIN}" || string({query.redirect_url}).split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
 		header @has_redir_query Set-Cookie "post_auth_redirect={query.redirect_url}; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Lax"
 
 		@authenticated_with_stash {
-			expression `{http.auth.user.id} != null && {http.auth.user.id} != "" && {http.request.cookie.post_auth_redirect} != null && {http.request.cookie.post_auth_redirect}.matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && ({http.request.cookie.post_auth_redirect}.split("/")[2] == "{$SITE_DOMAIN}" || {http.request.cookie.post_auth_redirect}.split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
+			expression `string({http.auth.user.id}) != "" && string({http.request.cookie.post_auth_redirect}).matches("^https://[a-zA-Z0-9.-]+(/[^;\\s]*)?$") && (string({http.request.cookie.post_auth_redirect}).split("/")[2] == "{$SITE_DOMAIN}" || string({http.request.cookie.post_auth_redirect}).split("/")[2].endsWith(".{$SITE_DOMAIN}"))`
 			not path /oauth2/*
 		}
 		route @authenticated_with_stash {
