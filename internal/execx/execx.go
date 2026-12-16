@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // TargetUser identifies a Linux account for unprivileged command execution.
@@ -65,17 +66,22 @@ func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args .
 	// OSRunner.Run is the argv-only subprocess boundary and does not invoke a shell.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 3 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
+	// Keep TTY-attached commands in the foreground process group so the kernel does not
+	// suspend them with SIGTTIN or SIGTTOU when reading or writing the controlling terminal.
+	interactive := isTTY(opts.Stdin) || isTTY(opts.Stdout) || isTTY(opts.Stderr)
+	if !interactive {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.WaitDelay = 3 * time.Second
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
 		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
 	}
 	cmd.Dir = opts.Dir
 	if len(opts.Env) > 0 {
@@ -204,4 +210,19 @@ func SystemctlArgs(user TargetUser, args ...string) []string {
 // TrimOutput removes surrounding whitespace from captured output.
 func TrimOutput(s string) string {
 	return strings.TrimSpace(s)
+}
+
+func isTTY(stream any) bool {
+	f, ok := stream.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		f.Fd(),
+		uintptr(syscall.TCGETS),
+		uintptr(unsafe.Pointer(&termios)),
+	)
+	return errno == 0
 }

@@ -241,7 +241,7 @@ func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, 
 	if err != nil {
 		return err
 	}
-	var args []string
+	args := []string{"--no-pager"}
 	if user.UID != 0 {
 		args = append(args, "--user")
 	}

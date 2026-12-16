@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestBuildRunUserArgsAndSystemctlArgs(t *testing.T) {
@@ -377,5 +378,66 @@ func TestOSRunnerRunAsUserFromRootOnlyDir(t *testing.T) {
 	}
 	if TrimOutput(res.Stdout) != userHome {
 		t.Fatalf("expected target cwd %q, got %q", userHome, TrimOutput(res.Stdout))
+	}
+}
+
+func TestIsTTYAndInteractiveProcessGroup(t *testing.T) {
+	if isTTY(nil) {
+		t.Fatal("expected isTTY(nil) to be false")
+	}
+	if isTTY(strings.NewReader("x")) {
+		t.Fatal("expected isTTY(strings.Reader) to be false")
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	if isTTY(pr) || isTTY(pw) {
+		t.Fatal("expected isTTY(pipe) to be false")
+	}
+
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("skipping PTY test: open /dev/ptmx: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ptmx.Close()
+	})
+	var unlock int32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, ptmx.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
+		t.Skipf("skipping PTY test: TIOCSPTLCK: %v", errno)
+	}
+	var ptsNum uint32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, ptmx.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&ptsNum))); errno != 0 {
+		t.Skipf("skipping PTY test: TIOCGPTN: %v", errno)
+	}
+	pts, err := os.OpenFile("/dev/pts/"+strconv.FormatUint(uint64(ptsNum), 10), os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("skipping PTY test: open pts: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pts.Close()
+	})
+	if !isTTY(pts) {
+		t.Fatal("expected isTTY(pts) to be true")
+	}
+
+	// Verify a TTY-attached command stays in the caller's process group (no Setpgid).
+	r := NewOSRunner()
+	callerPgrp := syscall.Getpgrp()
+	res, err := r.Run(context.Background(), RunOptions{Stdin: pts}, "sh", "-c", `ps -o pgid= -p $$`)
+	if err != nil {
+		t.Fatalf("Run with TTY stdin failed: %v", err)
+	}
+	childPgrp, err := strconv.Atoi(TrimOutput(res.Stdout))
+	if err != nil {
+		t.Fatalf("parse child pgid %q: %v", res.Stdout, err)
+	}
+	if childPgrp != callerPgrp {
+		t.Fatalf("expected TTY-attached child to keep caller pgid %d, got %d", callerPgrp, childPgrp)
 	}
 }

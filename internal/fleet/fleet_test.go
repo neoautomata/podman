@@ -342,7 +342,7 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 	if err := m.Logs(context.Background(), st, "", true, 50, "1h ago", &out, &errBuf); err != nil {
 		t.Fatalf("Logs stack-wide failed: %v", err)
 	}
-	wantAll := "[vw] journalctl --user -u vw-ts.service -u vw-vw.service -f -n 50 --since 1h ago"
+	wantAll := "[vw] journalctl --no-pager --user -u vw-ts.service -u vw-vw.service -f -n 50 --since 1h ago"
 	if got := r.calls[len(r.calls)-1]; got != wantAll {
 		t.Fatalf("unexpected journalctl call:\ngot:  %s\nwant: %s", got, wantAll)
 	}
@@ -350,7 +350,7 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 	if err := m.Logs(context.Background(), st, "vw-vw", false, 10, "", &out, &errBuf); err != nil {
 		t.Fatalf("Logs single container failed: %v", err)
 	}
-	wantOne := "[vw] journalctl --user -u vw-vw.service -n 10"
+	wantOne := "[vw] journalctl --no-pager --user -u vw-vw.service -n 10"
 	if got := r.calls[len(r.calls)-1]; got != wantOne {
 		t.Fatalf("unexpected single-container journalctl call:\ngot:  %s\nwant: %s", got, wantOne)
 	}
