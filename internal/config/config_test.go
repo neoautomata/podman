@@ -39,8 +39,8 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 2 || ordered[0].Name != "gw" || ordered[1].Name != "vw" {
-		t.Fatalf("expected gw before vw, got %v", ordered)
+	if len(ordered) < 3 || ordered[0].Name != "gw" || ordered[1].Name != "pm" || ordered[2].Name != "vw" {
+		t.Fatalf("expected gw before pm and vw, got %v", ordered)
 	}
 }
 
@@ -570,6 +570,7 @@ func TestValidateUpdateBuilds(t *testing.T) {
 			PrimaryUnit: "gw.service",
 			Units:       []string{"app.container"},
 			Dir:         dir,
+			HostVars:    []HostVarSpec{{Name: "phone_mon_repo", Prompt: "Repo path"}},
 			Update: UpdateSpec{
 				Mode:       "delayed",
 				MinAgeDays: 7,
@@ -607,7 +608,40 @@ func TestValidateUpdateBuilds(t *testing.T) {
 				LocalImage:    "localhost/caddy-cloudflare:latest",
 				Service:       "gw-caddy.service",
 			}},
-			wantErr: "requires base_image or go_modules",
+			wantErr: "requires base_image, go_modules, or source_repo_var",
+		},
+		{
+			name: "valid local source build",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SourceSubdir:  "server",
+				SourceBranch:  "main",
+				SourcePull:    true,
+			}},
+		},
+		{
+			name: "undeclared source_repo_var",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "missing_repo_var",
+			}},
+			wantErr: "not declared in host_vars",
+		},
+		{
+			name: "source_subdir without source_repo_var",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "github.com/a/b", BuildArg: "MOD_V"}},
+				SourceSubdir:  "server",
+			}},
+			wantErr: "require source_repo_var",
 		},
 		{
 			name: "path traversal in containerfile",

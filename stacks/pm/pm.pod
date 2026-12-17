@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for PhoneMon
+
+[Pod]
+PodName=pm
+
+[Install]
+WantedBy=multi-user.target default.target

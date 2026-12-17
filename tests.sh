@@ -532,7 +532,7 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
   pass "e2e_bash_completion"
 
   if command -v caddy >/dev/null 2>&1; then
-    printf '==> Validating gw Caddyfile and vw drops with caddy validate\n'
+    printf '==> Validating gw Caddyfile and vw and pm drops with caddy validate\n'
     local caddy_dir="$TEST_ROOT/caddy_validate"
     local caddy_log="$TEST_ROOT/caddy_validate.log"
     mkdir -p "$caddy_dir/services" "$caddy_dir/http-services" "$caddy_dir/portal-links" "$caddy_dir/certs"
@@ -571,9 +571,11 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
       fail "caddy validate failed on base gw Caddyfile"
     fi
 
-    # Validate with vw route, portal-link, and sample http-service drops installed.
+    # Validate with vw, pm route, portal-link, and sample http-service drops installed.
     cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
+    cp "$REPO_DIR/stacks/pm/drops/pm.caddy" "$caddy_dir/services/pm.caddy"
+    cp "$REPO_DIR/stacks/pm/drops/pm-links.caddy" "$caddy_dir/portal-links/pm.caddy"
     printf 'import http_local_ts_proxy testapp testapp 8080\n' >"$caddy_dir/http-services/testapp.caddy"
     if ! ADMIN_EMAIL="admin@example.test" \
       BASE_DOMAIN="example.test" \
@@ -590,7 +592,7 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
       JWT_SHARED_KEY="$dummy_jwt_key" \
       caddy validate --config "$caddy_dir/Caddyfile" --adapter caddyfile >"$caddy_log" 2>&1; then
       cat "$caddy_log" >&2
-      fail "caddy validate failed with vw drops installed"
+      fail "caddy validate failed with vw and pm drops installed"
     fi
     pass "e2e_caddy_validate_gw_and_vw"
   else

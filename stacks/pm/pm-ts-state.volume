@@ -1,0 +1,5 @@
+[Unit]
+Description=Tailscale state volume for PhoneMon
+
+[Volume]
+VolumeName=pm-ts-state

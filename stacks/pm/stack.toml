@@ -1,0 +1,71 @@
+name = "pm"
+description = "PhoneMon server with Tailscale sidecar in a shared Podman pod"
+user = "pm"
+rootful = false
+primary_unit = "pm-pod.service"
+
+units = [
+  "pm.pod",
+  "pm-ts-state.volume",
+  "pm-data.volume",
+  "pm-ts.container",
+  "pm-pm.container",
+]
+
+[[secrets]]
+name = "pm_ts_authkey"
+prompt = "Tailscale auth key for pm"
+sensitive = true
+
+[[host_vars]]
+name = "phone_mon_repo"
+prompt = "Absolute path to local phone_mon repository"
+sensitive = false
+pattern = '^/[^[:cntrl:]]+$'
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "pm.caddy"
+src = "drops/pm.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "pm.caddy"
+src = "drops/pm-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "pm-ts.service"
+
+[[update.builds]]
+containerfile = "pm-server.containerfile"
+local_image = "localhost/phonemon-server:latest"
+service = "pm-pm.service"
+source_repo_var = "phone_mon_repo"
+source_subdir = "server"
+source_branch = "main"
+source_pull = true
+
+[backup]
+enabled = true
+volumes = ["pm-data", "pm-ts-state"]
+include_config = false
+excludes = [
+  "pm-data:phonemon.db*",
+]
+
+[[backup.sqlite]]
+name = "phonemon"
+volume = "pm-data"
+db_path = "phonemon.db"
+file_prefix = "backup-"
+file_suffix = ".sqlite3"
+retention_days = 10

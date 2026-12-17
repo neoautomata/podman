@@ -1,0 +1,4 @@
+transform user {
+	match role authp/parent
+	ui link "PhoneMon" "https://pm.{$SITE_DOMAIN}" icon "las la-mobile"
+}

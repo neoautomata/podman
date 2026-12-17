@@ -44,7 +44,7 @@ sudo ./install.sh
 `install.sh` runs `go test -race ./...`, compiles `./cmd/podctl`, installs `/usr/local/bin/podctl`, and writes `/etc/podctl/config.toml` pointing to this repository.
 Re-running `install.sh` rebuilds the binary and preserves an existing `/etc/podctl/config.toml`.
 
-Check host prerequisites. Next, apply the `gw` and `vw` stacks:
+Check host prerequisites. Next, apply the `gw`, `pm`, and `vw` stacks:
 
 ```bash
 sudo podctl doctor

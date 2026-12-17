@@ -113,13 +113,17 @@ type UpdateGoModuleSpec struct {
 	BuildArg string `toml:"build_arg"`
 }
 
-// UpdateBuildSpec defines one custom Containerfile build tracked by the delayed updater.
+// UpdateBuildSpec defines one custom Containerfile build tracked by the updater.
 type UpdateBuildSpec struct {
 	Containerfile string               `toml:"containerfile"`
 	LocalImage    string               `toml:"local_image"`
 	Service       string               `toml:"service"`
 	BaseImage     *UpdateBuildBaseSpec `toml:"base_image"`
 	GoModules     []UpdateGoModuleSpec `toml:"go_modules"`
+	SourceRepoVar string               `toml:"source_repo_var"`
+	SourceSubdir  string               `toml:"source_subdir"`
+	SourceBranch  string               `toml:"source_branch"`
+	SourcePull    bool                 `toml:"source_pull"`
 }
 
 // UpdateSpec configures automatic image updates for a stack.
@@ -601,6 +605,10 @@ func (s *Stack) Validate() error {
 }
 
 func (s *Stack) validateUpdateBuilds() error {
+	hostVarNames := make(map[string]struct{}, len(s.HostVars))
+	for _, hv := range s.HostVars {
+		hostVarNames[hv.Name] = struct{}{}
+	}
 	for _, b := range s.Update.Builds {
 		if b.Containerfile == "" || b.LocalImage == "" || b.Service == "" {
 			return errors.New("update.builds entries require containerfile, local_image, and service")
@@ -611,8 +619,25 @@ func (s *Stack) validateUpdateBuilds() error {
 		if err := validateUnitName(b.Service); err != nil {
 			return fmt.Errorf("update.builds %s service: %w", b.LocalImage, err)
 		}
-		if b.BaseImage == nil && len(b.GoModules) == 0 {
-			return fmt.Errorf("update.builds %s requires base_image or go_modules", b.LocalImage)
+		if b.BaseImage == nil && len(b.GoModules) == 0 && b.SourceRepoVar == "" {
+			return fmt.Errorf("update.builds %s requires base_image, go_modules, or source_repo_var", b.LocalImage)
+		}
+		if b.SourceRepoVar != "" {
+			if _, ok := hostVarNames[b.SourceRepoVar]; !ok {
+				return fmt.Errorf("update.builds %s source_repo_var %q is not declared in host_vars", b.LocalImage, b.SourceRepoVar)
+			}
+		} else if b.SourceSubdir != "" || b.SourceBranch != "" || b.SourcePull {
+			return fmt.Errorf("update.builds %s source_subdir, source_branch, and source_pull require source_repo_var", b.LocalImage)
+		}
+		if b.SourceSubdir != "" {
+			if err := validateRelativePath(b.SourceSubdir); err != nil {
+				return fmt.Errorf("update.builds %s source_subdir %q: %w", b.LocalImage, b.SourceSubdir, err)
+			}
+		}
+		if b.SourceBranch != "" {
+			if strings.HasPrefix(b.SourceBranch, "-") || hasControlChars(b.SourceBranch) {
+				return fmt.Errorf("update.builds %s invalid source_branch %q", b.LocalImage, b.SourceBranch)
+			}
 		}
 		seenArgs := make(map[string]struct{})
 		if b.BaseImage != nil {

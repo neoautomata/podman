@@ -1,0 +1,42 @@
+[Unit]
+Description=PhoneMon Server
+After=pm-ts.service
+Wants=pm-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=pm-pm
+Image=localhost/phonemon-server:latest
+AutoUpdate=local
+Pull=never
+Pod=pm.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=pm-data.volume:/data:Z
+
+# Environment
+Environment=PHONEMON_LISTEN=0.0.0.0:8080
+Environment=PHONEMON_DB=/data/phonemon.db
+Environment=PHONEMON_INGEST_PREFIX=/ingest/v1
+Environment=PHONEMON_CERT_HEADER=X-Client-Cert-CN
+Environment=PHONEMON_REQUIRE_CERT_HEADER=true
+
+# Health
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8080/ || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

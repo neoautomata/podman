@@ -1,0 +1,454 @@
+package updater
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/podctl/podctl/internal/config"
+	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/vcs"
+)
+
+func TestStreamBuildContextTar(t *testing.T) {
+	ctxDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ctxDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ctxDir, "cmd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, "cmd", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("cmd/main.go", filepath.Join(ctxDir, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	cf := []byte("FROM scratch\nCOPY . .\n")
+	if err := streamBuildContextTar(context.Background(), &buf, ctxDir, cf); err != nil {
+		t.Fatalf("streamBuildContextTar: %v", err)
+	}
+
+	tr := tar.NewReader(&buf)
+	found := make(map[string]string)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar next: %v", err)
+		}
+		if strings.HasPrefix(hdr.Name, ".git") {
+			t.Fatalf("expected .git skipped, saw %q", hdr.Name)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
+		}
+		found[hdr.Name] = string(body)
+	}
+	if found[tarContainerfileName] != string(cf) {
+		t.Fatalf("missing or mismatched containerfile entry: %q", found[tarContainerfileName])
+	}
+	if found["cmd/main.go"] != "package main\n" {
+		t.Fatalf("missing cmd/main.go entry: %q", found["cmd/main.go"])
+	}
+	if _, ok := found["link.go"]; !ok {
+		t.Fatal("expected valid relative symlink link.go in archive")
+	}
+
+	// Symlink escaping contextDir must be rejected.
+	if err := os.Symlink("../../etc/passwd", filepath.Join(ctxDir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := streamBuildContextTar(context.Background(), &buf, ctxDir, cf); err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("expected symlink escape error, got %v", err)
+	}
+}
+
+func TestStreamBuildContextTarRejectsReservedContainerfile(t *testing.T) {
+	ctxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ctxDir, tarContainerfileName), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err := streamBuildContextTar(context.Background(), &buf, ctxDir, []byte("FROM scratch\n"))
+	if err == nil || !strings.Contains(err.Error(), "reserved file") {
+		t.Fatalf("expected reserved file error, got %v", err)
+	}
+}
+
+type sourceBuildMockRunner struct {
+	calls              []string
+	rev                string
+	jjLogOut           string
+	imageID            string
+	receivedTarLen     int
+	stateFiles         map[string][]byte
+	pullCalled         bool
+	failFirstRestart   bool
+	restartCount       int
+	taggedFrom         string
+	taggedTo           string
+	buildErrOnReadFail error
+}
+
+func (m *sourceBuildMockRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+func (m *sourceBuildMockRunner) Run(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, name+" "+strings.Join(args, " "))
+	if name == "git" && len(args) > 0 {
+		switch args[0] {
+		case "status":
+			return execx.Result{Stdout: ""}, nil
+		case "rev-parse":
+			return execx.Result{Stdout: m.rev + "\n"}, nil
+		case "pull":
+			m.pullCalled = true
+			return execx.Result{}, nil
+		case "diff":
+			return execx.Result{}, nil
+		}
+	}
+	if name == "jj" && len(args) > 0 && args[0] == "log" {
+		return execx.Result{Stdout: m.jjLogOut}, nil
+	}
+	return execx.Result{}, nil
+}
+
+func (m *sourceBuildMockRunner) RunAsUser(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.calls = append(m.calls, name+" "+strings.Join(args, " "))
+	if name == "podman" && len(args) > 0 {
+		switch args[0] {
+		case "build":
+			if opts.Stdin != nil {
+				data, err := io.ReadAll(opts.Stdin)
+				if err != nil {
+					if m.buildErrOnReadFail != nil {
+						return execx.Result{ExitCode: 125}, m.buildErrOnReadFail
+					}
+					return execx.Result{ExitCode: 1}, err
+				}
+				m.receivedTarLen = len(data)
+			}
+			m.imageID = "sha256:newsourceimage"
+			return execx.Result{}, nil
+		case "tag":
+			if len(args) >= 3 {
+				m.taggedFrom = args[1]
+				m.taggedTo = args[2]
+				m.imageID = args[1]
+			}
+			return execx.Result{}, nil
+		case "image":
+			if m.imageID == "" {
+				return execx.Result{ExitCode: 125}, io.EOF
+			}
+			return execx.Result{Stdout: m.imageID + "\n"}, nil
+		}
+	}
+	if name == "systemctl" {
+		for _, a := range args {
+			if a == "restart" {
+				m.restartCount++
+				if m.failFirstRestart && m.restartCount == 1 {
+					return execx.Result{ExitCode: 1}, errors.New("restart failed")
+				}
+			}
+		}
+		return execx.Result{}, nil
+	}
+	if name == "bash" && opts.Stdin != nil {
+		data, err := io.ReadAll(opts.Stdin)
+		if err != nil {
+			return execx.Result{ExitCode: 1}, err
+		}
+		if len(args) >= 4 {
+			dst := args[3]
+			m.stateFiles[dst] = data
+			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+				return execx.Result{ExitCode: 1}, err
+			}
+			if err := os.WriteFile(dst, data, 0o600); err != nil {
+				return execx.Result{ExitCode: 1}, err
+			}
+		}
+		return execx.Result{}, nil
+	}
+	return execx.Result{}, nil
+}
+
+func TestUpdateStackSourceBuild(t *testing.T) {
+	srcRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRepo, "server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "server", "go.mod"), []byte("module test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stackDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stackDir, "pm-server.containerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	st := &config.Stack{
+		Name: "pm",
+		Dir:  stackDir,
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SourceSubdir:  "server",
+				SourceBranch:  "main",
+				SourcePull:    true,
+			}},
+		},
+	}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: homeDir}
+	runner := &sourceBuildMockRunner{
+		rev:        "abcdef1234567890",
+		stateFiles: make(map[string][]byte),
+	}
+	var out bytes.Buffer
+	upd := &Updater{
+		Runner: runner,
+		Now:    func() time.Time { return time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC) },
+		Out:    &out,
+	}
+
+	// Dry-run checks HEAD without pulling or building.
+	dryRes, err := upd.UpdateStack(context.Background(), st, user, Options{
+		DryRun:   true,
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("dry-run source build failed: %v", err)
+	}
+	if len(dryRes) != 1 || dryRes[0].Action != "would-update" || runner.pullCalled {
+		t.Fatalf("unexpected dry-run result: %+v (pullCalled=%v)", dryRes, runner.pullCalled)
+	}
+
+	// Real run pulls, streams tar build context, restarts service, and saves state.
+	res, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("source build failed: %v", err)
+	}
+	if len(res) != 1 || res[0].Action != "updated" || !runner.pullCalled || runner.receivedTarLen == 0 {
+		t.Fatalf("unexpected build result: %+v (pullCalled=%v tarLen=%d)", res, runner.pullCalled, runner.receivedTarLen)
+	}
+
+	// Second run on the same commit is up-to-date.
+	res2, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("second source build check failed: %v", err)
+	}
+	if len(res2) != 1 || res2[0].Action != "up-to-date" {
+		t.Fatalf("expected up-to-date on same commit, got %+v", res2)
+	}
+}
+
+func TestUpdateStackSourceBuildRollbackOnRestartFailure(t *testing.T) {
+	srcRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRepo, "server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "server", "go.mod"), []byte("module test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stackDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stackDir, "pm-server.containerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &config.Stack{
+		Name: "pm",
+		Dir:  stackDir,
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SourceSubdir:  "server",
+			}},
+		},
+	}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: t.TempDir()}
+	runner := &sourceBuildMockRunner{
+		rev:              "1111222233334444",
+		imageID:          "sha256:previmage",
+		stateFiles:       make(map[string][]byte),
+		failFirstRestart: true,
+	}
+	upd := &Updater{
+		Runner: runner,
+		Now:    func() time.Time { return time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC) },
+		Out:    io.Discard,
+	}
+
+	res, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: t.TempDir(),
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err == nil {
+		t.Fatal("expected restart failure error")
+	}
+	if len(res) != 1 || res[0].Action != "rolled-back" {
+		t.Fatalf("expected rolled-back action, got %+v", res)
+	}
+	if runner.taggedFrom != "sha256:previmage" || runner.taggedTo != "localhost/phonemon-server:latest" {
+		t.Fatalf("expected rollback tag from previmage to local image, got %q -> %q", runner.taggedFrom, runner.taggedTo)
+	}
+	if runner.restartCount != 2 {
+		t.Fatalf("expected 2 restart calls (update + rollback), got %d", runner.restartCount)
+	}
+}
+
+func TestUpdateStackSourceBuildMissingHostVar(t *testing.T) {
+	st := &config.Stack{
+		Name: "pm",
+		Dir:  t.TempDir(),
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+			}},
+		},
+	}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: t.TempDir()}
+	upd := &Updater{
+		Runner: &sourceBuildMockRunner{stateFiles: make(map[string][]byte)},
+		Now:    func() time.Time { return time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC) },
+		Out:    io.Discard,
+	}
+
+	res, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: t.TempDir(),
+		HostVars: map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing host var") {
+		t.Fatalf("expected missing host var error, got %v", err)
+	}
+	if len(res) != 1 || res[0].Action != "error" {
+		t.Fatalf("expected error action, got %+v", res)
+	}
+}
+
+func TestUpdateStackSourceBuildPropagatesTarErrorWithNonZeroPodmanBuild(t *testing.T) {
+	srcRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRepo, "server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../etc/passwd", filepath.Join(srcRepo, "server", "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	stackDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stackDir, "pm-server.containerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &config.Stack{
+		Name: "pm",
+		Dir:  stackDir,
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SourceSubdir:  "server",
+			}},
+		},
+	}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: t.TempDir()}
+	runner := &sourceBuildMockRunner{
+		rev:                "abcdef1234567890",
+		stateFiles:         make(map[string][]byte),
+		buildErrOnReadFail: errors.New("exit status 125"),
+	}
+	upd := &Updater{
+		Runner: runner,
+		Now:    func() time.Time { return time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC) },
+		Out:    io.Discard,
+	}
+
+	res, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: t.TempDir(),
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err == nil {
+		t.Fatal("expected tar streaming error")
+	}
+	if !strings.Contains(err.Error(), "stream build context") || !strings.Contains(err.Error(), "escapes") || !strings.Contains(err.Error(), "podman build") {
+		t.Fatalf("expected propagated tar error with podman build error, got %v", err)
+	}
+	if len(res) != 1 || res[0].Action != "error" {
+		t.Fatalf("expected error action, got %+v", res)
+	}
+}
+
+func TestHeadRevJJ(t *testing.T) {
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &sourceBuildMockRunner{jjLogOut: "jjcommit123456\n"}
+	rev, err := vcs.HeadRev(context.Background(), runner, jjDir)
+	if err != nil {
+		t.Fatalf("HeadRev jj single parent failed: %v", err)
+	}
+	if rev != "jjcommit123456" {
+		t.Fatalf("expected jjcommit123456, got %q", rev)
+	}
+
+	runner.jjLogOut = "jjcommit1\njjcommit2\n"
+	if _, err := vcs.HeadRev(context.Background(), runner, jjDir); err == nil || !strings.Contains(err.Error(), "parents") {
+		t.Fatalf("expected multi-parent error, got %v", err)
+	}
+}

@@ -233,6 +233,29 @@ module = "github.com/caddy-dns/cloudflare"
 build_arg = "CF_DNS_VERSION"
 ```
 
+You can also track a local Git or Jujutsu source repository in `[[update.builds]]` using `source_repo_var`, `source_subdir`, `source_branch`, and `source_pull`:
+
+```toml
+[[update.builds]]
+containerfile = "pm-server.containerfile"
+local_image = "localhost/phonemon-server:latest"
+service = "pm-pm.service"
+source_repo_var = "phone_mon_repo"
+source_subdir = "server"
+source_branch = "main"
+source_pull = true
+```
+
+During `podctl update run`, `podctl` reads the path from `source_repo_var` in `/etc/podctl/vars.toml`.
+It pulls new commits when `source_pull = true` and streams the build context over standard input to `podman build`.
+Source builds rebuild immediately when the commit or Containerfile changes and revert if service restart fails.
+
+To bootstrap a stack that uses `source_repo_var` on a new host:
+
+1. Run `sudo podctl apply --no-start <stack>` to create the user, secrets, and units.
+1. Run `sudo podctl update run <stack>` to build the initial local image.
+1. Run `sudo podctl apply <stack>` to start the stack services.
+
 - **`delayed` (default)**: Installs a single host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` whenever at least one stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` directly in Go and selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure.
 - **`podman`**: Injects `AutoUpdate=registry` into installed `.container` units and enables the per-user `podman-auto-update.timer`. Removes `podctl-update.timer` when no installed stack uses `delayed`.
 - **`none`**: Skips update timers for the stack. Removes `podctl-update.timer` when no installed stack uses `delayed`.

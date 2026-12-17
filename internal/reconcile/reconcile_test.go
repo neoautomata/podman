@@ -688,6 +688,8 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"vw_ts_authkey":           "tskey-vw",
 			"vw_admin_token":          "vw-admin",
 			"vw_domain":               "https://vw.home.example.test",
+			"pm_ts_authkey":           "tskey-pm",
+			"phone_mon_repo":          "/opt/src/phone_mon",
 		}},
 		Out: &out,
 	}
@@ -707,7 +709,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-gw.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-gw.toml", "podctl-pm.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}

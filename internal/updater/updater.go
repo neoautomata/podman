@@ -32,6 +32,7 @@ type Options struct {
 	StateDir     string
 	PullTimeout  time.Duration
 	BuildTimeout time.Duration
+	HostVars     map[string]string
 }
 
 // Result summarizes one image update check or execution.
@@ -113,7 +114,7 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 		}
 	}
 	for _, build := range st.Update.Builds {
-		res, err := u.updateOneBuild(ctx, st.Name, user, build, minAge, buildTimeout, now, stateDir, opts.DryRun)
+		res, err := u.updateOneBuild(ctx, st, user, build, minAge, buildTimeout, now, stateDir, opts.HostVars, opts.DryRun)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
@@ -219,15 +220,17 @@ func (u *Updater) updateOneImage(
 
 func (u *Updater) updateOneBuild(
 	ctx context.Context,
-	stackName string,
+	st *config.Stack,
 	user execx.TargetUser,
 	build config.UpdateBuildSpec,
 	minAge time.Duration,
 	buildTimeout time.Duration,
 	now time.Time,
 	stateDir string,
+	hostVars map[string]string,
 	dryRun bool,
 ) (Result, error) {
+	stackName := st.Name
 	res := Result{
 		Stack:   stackName,
 		Service: build.Service,
@@ -279,6 +282,46 @@ func (u *Updater) updateOneBuild(
 		digestParts = append(digestParts, fmt.Sprintf("%s@%s", mod.Module, cand.Version))
 	}
 
+	var sourceContextDir string
+	var containerfileBytes []byte
+	if build.SourceRepoVar != "" {
+		repoPath := strings.TrimSpace(hostVars[build.SourceRepoVar])
+		if repoPath == "" {
+			err := fmt.Errorf("missing host var %q for source build %s", build.SourceRepoVar, build.LocalImage)
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, err
+		}
+		ctxDir, rev, err := resolveSourceRepoContext(ctx, u.Runner, repoPath, build.SourceSubdir, build.SourceBranch, build.SourcePull, dryRun)
+		if err != nil {
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, err
+		}
+		cfSrc, err := filepath.Abs(filepath.Join(st.Dir, build.Containerfile))
+		if err != nil {
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, fmt.Errorf("resolve containerfile path %s: %w", build.Containerfile, err)
+		}
+		cfData, _, cfExists, cfErr := fsutil.ReadFileNoFollowLimited(cfSrc, maxContainerfileSize)
+		if cfErr != nil {
+			res.Action = "error"
+			res.ErrorDetail = cfErr.Error()
+			return res, fmt.Errorf("read containerfile %s: %w", cfSrc, cfErr)
+		}
+		if !cfExists {
+			err := fmt.Errorf("containerfile not found: %s", cfSrc)
+			res.Action = "error"
+			res.ErrorDetail = err.Error()
+			return res, err
+		}
+		sourceContextDir = ctxDir
+		containerfileBytes = cfData
+		versionParts = append(versionParts, "src="+shortCommit(rev))
+		digestParts = append(digestParts, fmt.Sprintf("src:%s+cf:%s", rev, fsutil.SHA256Hex(cfData)[:12]))
+	}
+
 	targetSummary := strings.Join(versionParts, ",")
 	fingerprint := strings.Join(digestParts, ",")
 	res.TargetTag = targetSummary
@@ -303,25 +346,65 @@ func (u *Updater) updateOneBuild(
 		prevID = execx.TrimOutput(inspectRes.Stdout)
 	}
 
-	quadletDir := "/etc/containers/systemd"
-	if user.UID != 0 {
-		quadletDir = filepath.Join(user.Home, ".config", "containers", "systemd")
-	}
-	containerfilePath := filepath.Join(quadletDir, build.Containerfile)
+	var podmanArgs []string
+	var runOpts execx.RunOptions
+	var pipeErrCh chan error
 
-	podmanArgs := []string{
-		"build",
-		"--pull=missing",
-		"--file", containerfilePath,
-		"--tag", build.LocalImage,
+	if sourceContextDir != "" {
+		podmanArgs = []string{
+			"build",
+			"--pull=missing",
+			"--file", tarContainerfileName,
+			"--tag", build.LocalImage,
+		}
+		podmanArgs = append(podmanArgs, buildArgs...)
+		podmanArgs = append(podmanArgs, "-")
+	} else {
+		quadletDir := "/etc/containers/systemd"
+		if user.UID != 0 {
+			quadletDir = filepath.Join(user.Home, ".config", "containers", "systemd")
+		}
+		containerfilePath := filepath.Join(quadletDir, build.Containerfile)
+		podmanArgs = []string{
+			"build",
+			"--pull=missing",
+			"--file", containerfilePath,
+			"--tag", build.LocalImage,
+		}
+		podmanArgs = append(podmanArgs, buildArgs...)
+		podmanArgs = append(podmanArgs, quadletDir)
 	}
-	podmanArgs = append(podmanArgs, buildArgs...)
-	podmanArgs = append(podmanArgs, quadletDir)
 
 	u.logf("[INFO] Building %s (%s) for %s/%s\n", build.LocalImage, targetSummary, stackName, build.Service)
 	buildCtx, cancelBuild := context.WithTimeout(ctx, buildTimeout)
-	_, buildErr := u.Runner.RunAsUser(buildCtx, user, execx.RunOptions{}, "podman", podmanArgs...)
+	var pipeReader *io.PipeReader
+	if sourceContextDir != "" {
+		pr, pw := io.Pipe()
+		pipeReader = pr
+		runOpts.Stdin = pr
+		pipeErrCh = make(chan error, 1)
+		go func() {
+			err := streamBuildContextTar(buildCtx, pw, sourceContextDir, containerfileBytes)
+			// CloseWithError signals EOF or the tar streaming failure to podman build stdin.
+			_ = pw.CloseWithError(err)
+			pipeErrCh <- err
+		}()
+	}
+	_, buildErr := u.Runner.RunAsUser(buildCtx, user, runOpts, "podman", podmanArgs...)
 	cancelBuild()
+	if pipeReader != nil {
+		// Close read end before awaiting the writer goroutine so it unblocks if podman exited early.
+		_ = pipeReader.Close()
+	}
+	if pipeErrCh != nil {
+		if tarErr := <-pipeErrCh; tarErr != nil {
+			if buildErr == nil {
+				buildErr = fmt.Errorf("stream build context: %w", tarErr)
+			} else if !errors.Is(tarErr, io.ErrClosedPipe) && !errors.Is(tarErr, context.Canceled) {
+				buildErr = fmt.Errorf("stream build context: %w (podman build: %v)", tarErr, buildErr)
+			}
+		}
+	}
 	if buildErr != nil {
 		res.Action = "error"
 		res.ErrorDetail = buildErr.Error()

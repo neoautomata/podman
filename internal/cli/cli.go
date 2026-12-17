@@ -815,6 +815,10 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 	if err != nil {
 		return err
 	}
+	hostVars, err := config.LoadHostVars(hostCfg.VarsPath)
+	if err != nil {
+		return err
+	}
 
 	upd := updater.New(a.Runner, a.Selector, a.Stderr)
 	if a.ModuleSelector != nil {
@@ -842,11 +846,18 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 				continue
 			}
 		}
+		stackVars := make(map[string]string, len(st.HostVars))
+		for _, hv := range st.HostVars {
+			if val, ok := hostVars.Get(st.Name, hv.Name); ok {
+				stackVars[hv.Name] = val
+			}
+		}
 		res, updErr := upd.UpdateStack(ctx, st, user, updater.Options{
 			MinAgeDays:   minAgePtr,
 			DryRun:       sub == "check",
 			PullTimeout:  *pullTimeout,
 			BuildTimeout: *buildTimeout,
+			HostVars:     stackVars,
 		})
 		allResults = append(allResults, res...)
 		if updErr != nil {

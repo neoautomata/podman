@@ -44,6 +44,43 @@ type SyncResult struct {
 	AnyChanged bool
 }
 
+// HeadRev returns the current HEAD commit ID for a git or jj repository without changing it.
+func HeadRev(ctx context.Context, runner execx.Runner, repoPath string) (string, error) {
+	kind := Detect(repoPath)
+	if kind == KindNone {
+		return "", fmt.Errorf("no .jj or .git repository found in %s", repoPath)
+	}
+	opts := execx.RunOptions{Dir: repoPath}
+	switch kind {
+	case KindGit:
+		out, err := runner.Run(ctx, opts, "git", "rev-parse", "HEAD")
+		if err != nil {
+			return "", fmt.Errorf("read git HEAD in %s: %w", repoPath, err)
+		}
+		return execx.TrimOutput(out.Stdout), nil
+	case KindJJ:
+		out, err := runner.Run(ctx, opts, "jj", "log", "-r", "@-", "--no-graph", "-T", `commit_id ++ "\n"`)
+		if err != nil {
+			return "", fmt.Errorf("read jj commit id in %s: %w", repoPath, err)
+		}
+		var revs []string
+		for _, line := range strings.Split(out.Stdout, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				revs = append(revs, trimmed)
+			}
+		}
+		if len(revs) == 0 {
+			return "", fmt.Errorf("empty jj parent commit id in %s", repoPath)
+		}
+		if len(revs) > 1 {
+			return "", fmt.Errorf("jj working copy in %s has %d parents, expected one", repoPath, len(revs))
+		}
+		return revs[0], nil
+	default:
+		return "", fmt.Errorf("unsupported VCS kind %q", kind)
+	}
+}
+
 // Sync pulls the latest commits using git or jj and reports whether Go sources changed.
 func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, allowDirty bool) (SyncResult, error) {
 	kind := Detect(repoPath)

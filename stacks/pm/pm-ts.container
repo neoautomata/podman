@@ -1,0 +1,45 @@
+[Unit]
+Description=Tailscale for PhoneMon
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=pm-ts
+Image=ghcr.io/tailscale/tailscale:stable
+Pull=missing
+Pod=pm.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+AddCapability=NET_ADMIN
+AddCapability=NET_RAW
+AddDevice=/dev/net/tun:/dev/net/tun
+
+# Storage
+Volume=pm-ts-state.volume:/var/lib/tailscale:Z
+
+# Secrets
+Secret=pm_ts_authkey,type=env,target=TS_AUTHKEY
+
+# Environment
+Environment=TS_USERSPACE=false
+Environment=TS_STATE_DIR=/var/lib/tailscale
+Environment=TS_HOSTNAME=pm
+Environment=TS_ENABLE_HEALTH_CHECK=true
+Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:9002
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:9002/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target default.target
