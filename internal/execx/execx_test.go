@@ -109,7 +109,7 @@ func TestBuildRunUserArgsExecutesEnv(t *testing.T) {
 		runArgs[4:]...,
 	)
 	if err != nil {
-		t.Fatalf("real env execution failed: %v (stderr=%q)", err, res.Stderr)
+		t.Fatalf("real env execution failed: %v", err)
 	}
 	want := "unset|" + homeDir + "|/run/user/1001|ok"
 	if res.Stdout != want {
@@ -312,15 +312,18 @@ func TestOSRunnerRunAsUserDefaultsDirToHome(t *testing.T) {
 
 func TestOSRunnerRunAsUserFromRootOnlyDir(t *testing.T) {
 	if os.Geteuid() != 0 {
+		// Skip when running unprivileged because real runuser requires root.
 		t.Skip("requires root to test real runuser privilege drop from a root-only cwd")
 	}
 	r := NewOSRunner()
 	if _, err := r.LookPath("runuser"); err != nil {
+		// Skip when the host environment omits runuser from PATH.
 		t.Skip("runuser not found on PATH")
 	}
 
 	acct, err := user.Lookup("nobody")
 	if err != nil {
+		// Skip when the host environment lacks a nobody user account.
 		t.Skipf("lookup nobody user: %v", err)
 	}
 	uid, err := strconv.Atoi(acct.Uid)
@@ -393,7 +396,9 @@ func TestIsTTYAndInteractiveProcessGroup(t *testing.T) {
 		t.Fatalf("os.Pipe: %v", err)
 	}
 	t.Cleanup(func() {
+		// Ignore close errors in test cleanup because the pipe assertions already finished.
 		_ = pr.Close()
+		// Ignore close errors in test cleanup because the pipe assertions already finished.
 		_ = pw.Close()
 	})
 	if isTTY(pr) || isTTY(pw) {
@@ -402,24 +407,30 @@ func TestIsTTYAndInteractiveProcessGroup(t *testing.T) {
 
 	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
 	if err != nil {
+		// Skip when PTY allocation is unavailable in the sandbox.
 		t.Skipf("skipping PTY test: open /dev/ptmx: %v", err)
 	}
 	t.Cleanup(func() {
+		// Ignore close error in test cleanup because the PTY test already finished.
 		_ = ptmx.Close()
 	})
 	var unlock int32
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, ptmx.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
+		// Skip when the sandbox blocks PTY unlock ioctl.
 		t.Skipf("skipping PTY test: TIOCSPTLCK: %v", errno)
 	}
 	var ptsNum uint32
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, ptmx.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&ptsNum))); errno != 0 {
+		// Skip when the sandbox blocks PTY index lookup ioctl.
 		t.Skipf("skipping PTY test: TIOCGPTN: %v", errno)
 	}
 	pts, err := os.OpenFile("/dev/pts/"+strconv.FormatUint(uint64(ptsNum), 10), os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
+		// Skip when the sandbox blocks /dev/pts device access.
 		t.Skipf("skipping PTY test: open pts: %v", err)
 	}
 	t.Cleanup(func() {
+		// Ignore close error in test cleanup because the PTY test already finished.
 		_ = pts.Close()
 	})
 	if !isTTY(pts) {

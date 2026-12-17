@@ -55,3 +55,21 @@ repo = "docker.io/vaultwarden/server"
 local_image = "docker.io/vaultwarden/server:latest"
 tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
 service = "vw-vw.service"
+
+[backup]
+enabled = true
+volumes = ["vw-data", "vw-ts-state"]
+include_config = false
+excludes = [
+  "vw-data:icon_cache/**",
+  "vw-data:tmp/**",
+  "vw-data:db.sqlite3*",
+]
+
+[[backup.sqlite]]
+name = "vaultwarden"
+volume = "vw-data"
+db_path = "db.sqlite3"
+file_prefix = "backup-"
+file_suffix = ".sqlite3"
+retention_days = 10

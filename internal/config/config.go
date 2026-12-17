@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	DefaultConfigPath = "/etc/podctl/config.toml"
-	DefaultVarsPath   = "/etc/podctl/vars.toml"
-	DefaultStateDir   = "/var/lib/podctl/state"
-	DefaultBinPath    = "/usr/local/bin/podctl"
+	DefaultConfigPath    = "/etc/podctl/config.toml"
+	DefaultVarsPath      = "/etc/podctl/vars.toml"
+	DefaultStateDir      = "/var/lib/podctl/state"
+	DefaultBinPath       = "/usr/local/bin/podctl"
+	DefaultResticConfDir = "/etc/restic/conf.d"
 	// MaxMinAgeDays caps update.min_age_days at 100 years to prevent time.Duration overflow.
 	MaxMinAgeDays = 36500
 )
@@ -38,10 +39,11 @@ var (
 
 // HostConfig stores host-local paths outside the public repository.
 type HostConfig struct {
-	RepoPath string `toml:"repo_path"`
-	StateDir string `toml:"state_dir"`
-	VarsPath string `toml:"vars_path"`
-	BinPath  string `toml:"bin_path"`
+	RepoPath      string `toml:"repo_path"`
+	StateDir      string `toml:"state_dir"`
+	VarsPath      string `toml:"vars_path"`
+	BinPath       string `toml:"bin_path"`
+	ResticConfDir string `toml:"restic_conf_dir"`
 }
 
 // HostVars stores non-secret host-specific template values outside the repository.
@@ -140,6 +142,36 @@ type PortRedirectSpec struct {
 	ToPort   int    `toml:"to_port"`
 }
 
+// BackupSQLiteSpec declares an online SQLite backup hook inside a restic-ops drop-in.
+type BackupSQLiteSpec struct {
+	Name          string `toml:"name"`
+	Volume        string `toml:"volume"`
+	DBPath        string `toml:"db_path"`
+	BackupDir     string `toml:"backup_dir"`
+	FilePrefix    string `toml:"file_prefix"`
+	FileSuffix    string `toml:"file_suffix"`
+	RetentionDays *int   `toml:"retention_days"`
+	SQLiteBinary  string `toml:"sqlite_binary"`
+}
+
+// BackupHookSpec declares a custom pre-backup or post-backup command hook.
+type BackupHookSpec struct {
+	Name    string `toml:"name"`
+	Command string `toml:"command"`
+}
+
+// BackupSpec configures file-based restic-ops conf.d backup integration for a stack.
+type BackupSpec struct {
+	Enabled       bool               `toml:"enabled"`
+	Volumes       []string           `toml:"volumes"`
+	IncludeConfig bool               `toml:"include_config"`
+	ExtraTargets  []string           `toml:"extra_targets"`
+	Excludes      []string           `toml:"excludes"`
+	SQLite        []BackupSQLiteSpec `toml:"sqlite"`
+	Pre           []BackupHookSpec   `toml:"pre"`
+	Post          []BackupHookSpec   `toml:"post"`
+}
+
 // Stack represents a validated stack.toml manifest and its source directory.
 type Stack struct {
 	Name                string                  `toml:"name"`
@@ -158,6 +190,7 @@ type Stack struct {
 	DropSlots           map[string]DropSlotSpec `toml:"drop_slots"`
 	Drops               []DropSpec              `toml:"drops"`
 	Update              UpdateSpec              `toml:"update"`
+	Backup              BackupSpec              `toml:"backup"`
 
 	Dir string `toml:"-"`
 }
@@ -193,6 +226,7 @@ func validateHostConfig(cfg HostConfig) error {
 		{"state_dir", cfg.StateDir},
 		{"vars_path", cfg.VarsPath},
 		{"bin_path", cfg.BinPath},
+		{"restic_conf_dir", cfg.ResticConfDir},
 	}
 	for _, f := range fields {
 		if strings.ContainsAny(f.value, "\n\r\x00") {
@@ -205,9 +239,10 @@ func validateHostConfig(cfg HostConfig) error {
 // LoadHostConfig loads /etc/podctl/config.toml and applies defaults for omitted fields.
 func LoadHostConfig(path string) (HostConfig, error) {
 	cfg := HostConfig{
-		StateDir: DefaultStateDir,
-		VarsPath: DefaultVarsPath,
-		BinPath:  DefaultBinPath,
+		StateDir:      DefaultStateDir,
+		VarsPath:      DefaultVarsPath,
+		BinPath:       DefaultBinPath,
+		ResticConfDir: DefaultResticConfDir,
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -231,6 +266,11 @@ func LoadHostConfig(path string) (HostConfig, error) {
 	}
 	if cfg.BinPath == "" {
 		cfg.BinPath = DefaultBinPath
+	}
+	if cfg.ResticConfDir == "" {
+		cfg.ResticConfDir = DefaultResticConfDir
+	} else {
+		cfg.ResticConfDir = filepath.Clean(cfg.ResticConfDir)
 	}
 	if err := validateHostConfig(cfg); err != nil {
 		return cfg, err
@@ -553,6 +593,9 @@ func (s *Stack) Validate() error {
 	if err := s.validateUpdateBuilds(); err != nil {
 		return err
 	}
+	if err := s.validateBackup(); err != nil {
+		return err
+	}
 
 	return s.validateMixedNetworks()
 }
@@ -860,4 +903,180 @@ func TopologicalOrder(stacks map[string]*Stack, filter []string) ([]*Stack, erro
 		}
 	}
 	return order, nil
+}
+
+// DeclaredVolumes returns the sorted Podman volume names declared by this stack's .volume units.
+func (s *Stack) DeclaredVolumes() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, u := range s.Units {
+		trimmed := strings.TrimSuffix(u, ".tmpl")
+		if !strings.HasSuffix(trimmed, ".volume") {
+			continue
+		}
+		name := "systemd-" + strings.TrimSuffix(trimmed, ".volume")
+		if parsed := readVolumeName(filepath.Join(s.Dir, u)); parsed != "" {
+			name = parsed
+		}
+		if _, dup := seen[name]; !dup {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func readVolumeName(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if val, ok := strings.CutPrefix(line, "VolumeName="); ok {
+			val = strings.TrimSpace(val)
+			if val != "" && !strings.Contains(val, "{{") {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Stack) validateBackup() error {
+	b := s.Backup
+	hasFields := len(b.Volumes) > 0 || b.IncludeConfig || len(b.ExtraTargets) > 0 ||
+		len(b.Excludes) > 0 || len(b.SQLite) > 0 || len(b.Pre) > 0 || len(b.Post) > 0
+	if !b.Enabled {
+		if hasFields {
+			return errors.New("backup fields require backup.enabled = true")
+		}
+		return nil
+	}
+
+	declared := make(map[string]struct{})
+	for _, v := range s.DeclaredVolumes() {
+		declared[v] = struct{}{}
+	}
+	selectedVols := make(map[string]struct{}, len(b.Volumes))
+	for _, vol := range b.Volumes {
+		if !validSecretRe.MatchString(vol) {
+			return fmt.Errorf("backup.volumes contains invalid volume name %q", vol)
+		}
+		if _, ok := declared[vol]; !ok {
+			return fmt.Errorf("backup.volumes references undeclared volume %q", vol)
+		}
+		if _, dup := selectedVols[vol]; dup {
+			return fmt.Errorf("backup.volumes contains duplicate volume %q", vol)
+		}
+		selectedVols[vol] = struct{}{}
+	}
+
+	for _, target := range b.ExtraTargets {
+		if err := validateAbsoluteCleanPath(target); err != nil {
+			return fmt.Errorf("backup.extra_targets %q: %w", target, err)
+		}
+	}
+
+	for _, ex := range b.Excludes {
+		if strings.TrimSpace(ex) == "" || hasControlChars(ex) {
+			return fmt.Errorf("backup.excludes contains invalid pattern %q", ex)
+		}
+		if vol, rel, ok := strings.Cut(ex, ":"); ok && !strings.HasPrefix(ex, "/") {
+			if _, ok := selectedVols[vol]; !ok {
+				return fmt.Errorf("backup.excludes %q references volume %q not in backup.volumes", ex, vol)
+			}
+			if err := validateRelativePath(rel); err != nil {
+				return fmt.Errorf("backup.excludes %q: %w", ex, err)
+			}
+		}
+	}
+
+	seenSQLite := make(map[string]struct{}, len(b.SQLite))
+	for _, sq := range b.SQLite {
+		if !validSecretRe.MatchString(sq.Name) {
+			return fmt.Errorf("backup.sqlite invalid hook name %q", sq.Name)
+		}
+		if _, dup := seenSQLite[sq.Name]; dup {
+			return fmt.Errorf("backup.sqlite duplicate hook name %q", sq.Name)
+		}
+		seenSQLite[sq.Name] = struct{}{}
+		if _, ok := declared[sq.Volume]; !ok {
+			return fmt.Errorf("backup.sqlite %q references undeclared volume %q", sq.Name, sq.Volume)
+		}
+		if err := validateRelativePath(sq.DBPath); err != nil {
+			return fmt.Errorf("backup.sqlite %q db_path %q: %w", sq.Name, sq.DBPath, err)
+		}
+		if sq.BackupDir != "" {
+			if err := validateAbsoluteCleanPath(sq.BackupDir); err != nil {
+				return fmt.Errorf("backup.sqlite %q backup_dir %q: %w", sq.Name, sq.BackupDir, err)
+			}
+		}
+		if sq.RetentionDays != nil && *sq.RetentionDays < 0 {
+			return fmt.Errorf("backup.sqlite %q retention_days must be non-negative", sq.Name)
+		}
+		if hasControlChars(sq.DBPath) || hasControlChars(sq.FilePrefix) || hasControlChars(sq.FileSuffix) || hasControlChars(sq.SQLiteBinary) {
+			return fmt.Errorf("backup.sqlite %q contains control characters", sq.Name)
+		}
+		if strings.Contains(sq.FilePrefix, "/") || strings.Contains(sq.FilePrefix, "..") {
+			return fmt.Errorf("backup.sqlite %q file_prefix must not contain slashes or parent traversal", sq.Name)
+		}
+		if strings.Contains(sq.FileSuffix, "/") || strings.Contains(sq.FileSuffix, "..") {
+			return fmt.Errorf("backup.sqlite %q file_suffix must not contain slashes or parent traversal", sq.Name)
+		}
+	}
+
+	if err := validateBackupHooks("backup.pre", b.Pre); err != nil {
+		return err
+	}
+	if err := validateBackupHooks("backup.post", b.Post); err != nil {
+		return err
+	}
+
+	if len(b.Volumes) == 0 && !b.IncludeConfig && len(b.ExtraTargets) == 0 && len(b.SQLite) == 0 {
+		return errors.New("backup.enabled = true requires at least one volume, include_config, extra_targets, or sqlite entry")
+	}
+	return nil
+}
+
+func validateBackupHooks(field string, hooks []BackupHookSpec) error {
+	seen := make(map[string]struct{}, len(hooks))
+	for _, h := range hooks {
+		if !validSecretRe.MatchString(h.Name) {
+			return fmt.Errorf("%s invalid hook name %q", field, h.Name)
+		}
+		if _, dup := seen[h.Name]; dup {
+			return fmt.Errorf("%s duplicate hook name %q", field, h.Name)
+		}
+		seen[h.Name] = struct{}{}
+		if strings.TrimSpace(h.Command) == "" || hasControlChars(h.Command) {
+			return fmt.Errorf("%s hook %q requires a valid command", field, h.Name)
+		}
+	}
+	return nil
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAbsoluteCleanPath(p string) error {
+	if p == "" || !filepath.IsAbs(p) {
+		return errors.New("path must be absolute")
+	}
+	if hasControlChars(p) {
+		return errors.New("path contains control characters")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return errors.New("path must not contain parent traversal")
+		}
+	}
+	return nil
 }

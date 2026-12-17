@@ -348,7 +348,7 @@ func (a *App) runDynamicCompleteCmd(args []string, hostCfg config.HostConfig) er
 		if !ok {
 			return nil
 		}
-		items = stackVolumeNames(st)
+		items = st.DeclaredVolumes()
 	default:
 		return nil
 	}
@@ -372,26 +372,6 @@ func stackContainerNames(st *config.Stack) []string {
 		}
 		name := strings.TrimSuffix(trimmed, ".container")
 		if parsed := readQuadletKey(filepath.Join(st.Dir, u), "ContainerName"); parsed != "" {
-			name = parsed
-		}
-		if _, exists := seen[name]; !exists {
-			seen[name] = struct{}{}
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func stackVolumeNames(st *config.Stack) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, u := range st.Units {
-		trimmed := strings.TrimSuffix(u, ".tmpl")
-		if !strings.HasSuffix(trimmed, ".volume") {
-			continue
-		}
-		name := strings.TrimSuffix(trimmed, ".volume")
-		if parsed := readQuadletKey(filepath.Join(st.Dir, u), "VolumeName"); parsed != "" {
 			name = parsed
 		}
 		if _, exists := seen[name]; !exists {

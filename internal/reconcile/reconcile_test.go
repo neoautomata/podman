@@ -30,18 +30,20 @@ func (m mapPrompter) Prompt(_ context.Context, label string, _ bool) (string, er
 }
 
 type mockReconcileRunner struct {
-	calls           []string
-	homesDir        string
-	users           map[string]execx.TargetUser
-	secrets         map[string]map[string]string
-	activeUnits     map[string]bool
-	validateFail    bool
-	validateFailFor map[string]bool
-	reloadFailFor   map[string]bool
-	catFailUnit     string
-	startFailUnit   string
-	userdelFail     bool
-	getentErrFor    map[string]error
+	calls             []string
+	homesDir          string
+	users             map[string]execx.TargetUser
+	secrets           map[string]map[string]string
+	activeUnits       map[string]bool
+	validateFail      bool
+	validateFailFor   map[string]bool
+	reloadFailFor     map[string]bool
+	catFailUnit       string
+	startFailUnit     string
+	userdelFail       bool
+	resticInspectFail bool
+	getentErrFor      map[string]error
+	missingBins       map[string]bool
 }
 
 func newMockReconcileRunner(homesDir string) *mockReconcileRunner {
@@ -53,10 +55,16 @@ func newMockReconcileRunner(homesDir string) *mockReconcileRunner {
 		validateFailFor: make(map[string]bool),
 		reloadFailFor:   make(map[string]bool),
 		getentErrFor:    make(map[string]error),
+		missingBins:     make(map[string]bool),
 	}
 }
 
-func (m *mockReconcileRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+func (m *mockReconcileRunner) LookPath(file string) (string, error) {
+	if m.missingBins[file] {
+		return "", errors.New("executable not found")
+	}
+	return "/usr/bin/" + file, nil
+}
 
 func (m *mockReconcileRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
 	return m.execCmd(ctx, execx.TargetUser{Name: "root", UID: 0}, opts, name, args...)
@@ -143,6 +151,12 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 				return execx.Result{ExitCode: 1}, errors.New("reload failed")
 			}
 			return execx.Result{}, nil
+		}
+		return execx.Result{}, nil
+
+	case "restic-ops":
+		if m.resticInspectFail {
+			return execx.Result{ExitCode: 1}, errors.New("restic-ops inspect failed")
 		}
 		return execx.Result{}, nil
 
@@ -678,13 +692,25 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 		Out: &out,
 	}
 
+	resticDir := filepath.Join(tmp, "restic", "conf.d")
+	if err := os.MkdirAll(resticDir, 0o755); err != nil {
+		t.Fatalf("mkdir resticDir: %v", err)
+	}
+	backupBase := filepath.Join(tmp, "podctl-backups")
 	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
-		BinPath:     "/usr/local/bin/podctl",
-		VarsPath:    varsPath,
-		SystemdDir:  sysDir,
-		NftablesDir: nftDir,
+		BinPath:       "/usr/local/bin/podctl",
+		VarsPath:      varsPath,
+		SystemdDir:    sysDir,
+		NftablesDir:   nftDir,
+		ResticConfDir: resticDir,
+		BackupBaseDir: backupBase,
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
+	}
+	for _, dropIn := range []string{"podctl-gw.toml", "podctl-vw.toml"} {
+		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
+			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
+		}
 	}
 
 	// Verify nftables ruleset includes both prerouting and local output redirects.

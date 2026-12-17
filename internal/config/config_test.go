@@ -668,3 +668,295 @@ func TestValidateUpdateBuilds(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBackup(t *testing.T) {
+	neg := -1
+	baseStack := func(t *testing.T, backup BackupSpec) *Stack {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "app-data.volume"), []byte("[Volume]\nVolumeName=app-data\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "app.container"), []byte("[Container]\nImage=localhost/app:latest\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return &Stack{
+			Name:        "app",
+			User:        "app",
+			PrimaryUnit: "app.service",
+			Units:       []string{"app-data.volume", "app.container"},
+			Dir:         dir,
+			Update:      UpdateSpec{Mode: "none"},
+			Backup:      backup,
+		}
+	}
+
+	cases := []struct {
+		name    string
+		backup  BackupSpec
+		wantErr string
+	}{
+		{
+			name:   "disabled empty",
+			backup: BackupSpec{},
+		},
+		{
+			name: "valid volumes excludes and sqlite",
+			backup: BackupSpec{
+				Enabled:       true,
+				Volumes:       []string{"app-data"},
+				IncludeConfig: true,
+				Excludes:      []string{"app-data:tmp/**", "app-data:db.sqlite3*"},
+				SQLite: []BackupSQLiteSpec{{
+					Name:      "appdb",
+					Volume:    "app-data",
+					DBPath:    "db.sqlite3",
+					BackupDir: "/var/local/podctl-backups/app",
+				}},
+			},
+		},
+		{
+			name:    "fields when disabled",
+			backup:  BackupSpec{Enabled: false, Volumes: []string{"app-data"}},
+			wantErr: "backup.enabled = true",
+		},
+		{
+			name:    "enabled with no targets",
+			backup:  BackupSpec{Enabled: true},
+			wantErr: "at least one",
+		},
+		{
+			name:    "undeclared volume",
+			backup:  BackupSpec{Enabled: true, Volumes: []string{"missing-vol"}},
+			wantErr: "undeclared volume",
+		},
+		{
+			name:    "duplicate volume",
+			backup:  BackupSpec{Enabled: true, Volumes: []string{"app-data", "app-data"}},
+			wantErr: "duplicate volume",
+		},
+		{
+			name:    "exclude references unselected volume",
+			backup:  BackupSpec{Enabled: true, Volumes: []string{"app-data"}, Excludes: []string{"other:tmp/**"}},
+			wantErr: "not in backup.volumes",
+		},
+		{
+			name:    "exclude parent traversal",
+			backup:  BackupSpec{Enabled: true, Volumes: []string{"app-data"}, Excludes: []string{"app-data:../secret"}},
+			wantErr: "backup.excludes",
+		},
+		{
+			name: "sqlite negative retention",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				SQLite: []BackupSQLiteSpec{{
+					Name:          "appdb",
+					Volume:        "app-data",
+					DBPath:        "db.sqlite3",
+					RetentionDays: &neg,
+				}},
+			},
+			wantErr: "non-negative",
+		},
+		{
+			name: "sqlite relative backup_dir",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				SQLite: []BackupSQLiteSpec{{
+					Name:      "appdb",
+					Volume:    "app-data",
+					DBPath:    "db.sqlite3",
+					BackupDir: "relative/dir",
+				}},
+			},
+			wantErr: "must be absolute",
+		},
+		{
+			name: "empty pre hook command",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				Pre:     []BackupHookSpec{{Name: "pre1", Command: "   "}},
+			},
+			wantErr: "requires a valid command",
+		},
+		{
+			name: "sqlite-only backup with declared volume",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:   "appdb",
+					Volume: "app-data",
+					DBPath: "db.sqlite3",
+				}},
+			},
+		},
+		{
+			name: "sqlite undeclared volume",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:   "appdb",
+					Volume: "missing-vol",
+					DBPath: "db.sqlite3",
+				}},
+			},
+			wantErr: "undeclared volume",
+		},
+		{
+			name: "exclude with control char",
+			backup: BackupSpec{
+				Enabled:  true,
+				Volumes:  []string{"app-data"},
+				Excludes: []string{"app-data:tmp/\x1b[31m"},
+			},
+			wantErr: "invalid pattern",
+		},
+		{
+			name: "extra_targets with control char",
+			backup: BackupSpec{
+				Enabled:      true,
+				ExtraTargets: []string{"/var/lib/app\x07"},
+			},
+			wantErr: "control characters",
+		},
+		{
+			name: "sqlite db_path with control char",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:   "appdb",
+					Volume: "app-data",
+					DBPath: "db\x7f.sqlite3",
+				}},
+			},
+			wantErr: "control characters",
+		},
+		{
+			name: "sqlite file_prefix with slash",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "sub/backup-",
+				}},
+			},
+			wantErr: "file_prefix must not contain slashes or parent traversal",
+		},
+		{
+			name: "sqlite file_prefix with parent traversal",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "..backup-",
+				}},
+			},
+			wantErr: "file_prefix must not contain slashes or parent traversal",
+		},
+		{
+			name: "sqlite file_suffix with slash",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FileSuffix: "/.sqlite3",
+				}},
+			},
+			wantErr: "file_suffix must not contain slashes or parent traversal",
+		},
+		{
+			name: "sqlite file_suffix with parent traversal",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FileSuffix: "..sqlite3",
+				}},
+			},
+			wantErr: "file_suffix must not contain slashes or parent traversal",
+		},
+		{
+			name: "sqlite binary with control char",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:         "appdb",
+					Volume:       "app-data",
+					DBPath:       "db.sqlite3",
+					SQLiteBinary: "/usr/bin/sqlite3\x1b",
+				}},
+			},
+			wantErr: "control characters",
+		},
+		{
+			name: "post hook command with control char",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				Post:    []BackupHookSpec{{Name: "post1", Command: "echo ok\x07"}},
+			},
+			wantErr: "requires a valid command",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := baseStack(t, tc.backup)
+			err := st.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestDeclaredVolumesDefaultPrefix(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "explicit.volume"), []byte("[Volume]\nVolumeName=custom-vol\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "implicit.volume"), []byte("[Volume]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &Stack{
+		Dir:   dir,
+		Units: []string{"explicit.volume", "implicit.volume", "app.container"},
+	}
+	got := st.DeclaredVolumes()
+	want := []string{"custom-vol", "systemd-implicit"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("DeclaredVolumes() = %v, want %v", got, want)
+	}
+}
+
+func TestLoadHostConfigCleansResticConfDir(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("restic_conf_dir = \"/etc/restic/conf.d/\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadHostConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadHostConfig: %v", err)
+	}
+	if cfg.ResticConfDir != "/etc/restic/conf.d" {
+		t.Fatalf("ResticConfDir = %q, want /etc/restic/conf.d", cfg.ResticConfDir)
+	}
+}

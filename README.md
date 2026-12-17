@@ -22,6 +22,7 @@ Key design choices:
 - **Unprivileged file writes**: `podctl` checks all ancestor path components for symlinks. It then streams file bytes over standard input to `runuser`, so `root` never writes inside a user-owned directory.
 - **Zero secrets in the repo**: Secrets live in each user's Podman secret store, and non-secret host values live in `/etc/podctl/vars.toml` (`0600`).
 - **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `gw`'s `services` and `portal_links`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
+- **File-based `restic-ops` backups**: Stacks with `[backup]` generate `/etc/restic/conf.d/podctl-<stack>.toml` drop-ins that target volume `_data` directories directly. Each drop-in excludes ephemeral Podman storage and configures online SQLite snapshot hooks.
 - **Mixed-network topologies**: `podctl` supports both shared `.pod` stacks and multi-network stacks with `Internal=true` networks for internet-isolated containers.
 - **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
 

@@ -185,3 +185,11 @@ build_arg = "CADDY_SECURITY_VERSION"
 [[update.builds.go_modules]]
 module = "github.com/mholt/caddy-l4"
 build_arg = "CADDY_L4_VERSION"
+
+[backup]
+enabled = true
+volumes = ["gw-caddy-data", "gw-ts-state"]
+include_config = true
+excludes = [
+  "gw-caddy-data:caddy/locks/**",
+]

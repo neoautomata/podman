@@ -97,6 +97,8 @@ type Options struct {
 	SysctlDir        string
 	UnprivPortProcFs string
 	NftablesDir      string
+	ResticConfDir    string
+	BackupBaseDir    string
 }
 
 // FileChange records one planned or applied file mutation.
@@ -145,6 +147,10 @@ func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, 
 		sysSystemdDir = resolveSystemdDir(e.SystemdDir)
 	}
 	nftDir := resolveNftablesDir(opts.NftablesDir)
+	resticConfDir := opts.ResticConfDir
+	if resticConfDir == "" {
+		resticConfDir = config.DefaultResticConfDir
+	}
 
 	var tracker dropTracker
 	committed := false
@@ -162,7 +168,7 @@ func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, 
 			updateMode = opts.UpdateModeOver
 		}
 		appliedModes[st.Name] = updateMode
-		res, err := e.applyStack(ctx, allStacks, st, resolvedUsers, &hostVars, opts, sysSystemdDir, nftDir, &tracker, &report)
+		res, err := e.applyStack(ctx, allStacks, st, resolvedUsers, &hostVars, opts, sysSystemdDir, nftDir, resticConfDir, &tracker, &report)
 		if err != nil {
 			return report, err
 		}
@@ -297,7 +303,7 @@ func (e *Engine) applyStack(
 	resolvedUsers map[string]execx.TargetUser,
 	hostVars *config.HostVars,
 	opts Options,
-	sysSystemdDir, nftDir string,
+	sysSystemdDir, nftDir, resticConfDir string,
 	tracker *dropTracker,
 	report *Report,
 ) (stackApplyResult, error) {
@@ -371,6 +377,10 @@ func (e *Engine) applyStack(
 	}
 	if nftSysChanged {
 		systemUnitsChanged = true
+	}
+
+	if err := e.applyBackupDropIn(ctx, st, user, resticConfDir, opts.BackupBaseDir, opts.DryRun, &managed, report); err != nil {
+		return stackApplyResult{}, err
 	}
 
 	dropsMutated, err := e.applyDrops(ctx, allStacks, st, resolvedUsers, renderData, opts.DryRun, tracker, &managed, report)

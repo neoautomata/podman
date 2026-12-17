@@ -405,6 +405,7 @@ func (a *App) runApplyCmd(ctx context.Context, cmd string, args []string, hostCf
 		UpdateModeOver: *updateMode,
 		BinPath:        hostCfg.BinPath,
 		VarsPath:       hostCfg.VarsPath,
+		ResticConfDir:  hostCfg.ResticConfDir,
 	})
 	if err != nil {
 		return err
@@ -477,9 +478,10 @@ func (a *App) runSyncCmd(ctx context.Context, args []string, hostCfg config.Host
 		return err
 	}
 	report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
-		AllowRootful: *allowRootful,
-		BinPath:      hostCfg.BinPath,
-		VarsPath:     hostCfg.VarsPath,
+		AllowRootful:  *allowRootful,
+		BinPath:       hostCfg.BinPath,
+		VarsPath:      hostCfg.VarsPath,
+		ResticConfDir: hostCfg.ResticConfDir,
 	})
 	if err != nil {
 		return err
