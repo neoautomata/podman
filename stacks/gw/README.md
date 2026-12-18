@@ -1,0 +1,54 @@
+# Gateway Stack (`gw`)
+
+This stack runs the central Caddy reverse proxy, CoreDNS, Tailscale, and WireGuard containers in a rootless Podman pod managed by `podctl`.
+
+## Components
+
+- `gw.pod`: Shared pod publishing ports `8080:80` and `8443:443`.
+- `caddy-custom.build.tmpl` and `caddy-custom.containerfile`: Builds `localhost/caddy-cloudflare:latest` with Cloudflare DNS, `caddy-security`, and `caddy-l4`.
+- `gw-caddy.container.tmpl`: Reverse proxy serving a single wildcard certificate for `*.{$SITE_DOMAIN}` with Google OAuth2 and optional mTLS client authentication.
+- `gw-dns.container.tmpl`: CoreDNS server resolving `*.{$SITE_DOMAIN}` to the gateway Tailscale IP.
+- `gw-ts.container`: Tailscale sidecar (`TS_HOSTNAME=gw`).
+- `gw-wg.container.tmpl`: WireGuard client connecting to the public VPS tunnel.
+- `gw-caddy-data.volume`, `gw-caddy-config.volume`, and `gw-ts-state.volume`: Persistent storage volumes.
+
+## Port Redirects
+
+`podctl` writes `/etc/nftables.d/podctl-gw.nft` and enables `podctl-nft-gw.service`.
+The ruleset redirects TCP ports `80` to `8080` and `443` to `8443` for incoming and local host traffic.
+
+## Host-Only Files
+
+Place two private files outside this repository before starting `gw`:
+
+1. `/home/gw/config/wg0.conf` (`0600`, owned by `gw:gw`): WireGuard client config. Set `MTU = 1420` under `[Interface]` so packets do not inherit rootless Podman's `65520` MTU.
+1. `/data/certs/private-ca.crt` inside the `gw-caddy-data` volume: Private CA certificate for mTLS client verification.
+
+## Drop Slots
+
+Other stacks drop Caddy snippets into three validated slots under `/home/gw/config/`:
+
+- `services` (`config/services/*.caddy`): Host-matcher route blocks imported inside `*.{$SITE_DOMAIN}`.
+- `http_services` (`config/http-services/*.caddy`): Top-level `http://` site blocks.
+- `portal_links` (`config/portal-links/*.caddy`): `transform user` portal UI link blocks.
+
+## Deployment and Updates
+
+Stage users, host variables, secrets, and units first:
+
+```bash
+podctl apply --no-start gw
+```
+
+Copy `wg0.conf` and `/data/certs/private-ca.crt`, then start the stack:
+
+```bash
+podctl apply gw
+```
+
+`podctl update run gw` applies 7-day delayed SemVer updates for `gw-ts`, `gw-dns`, `gw-wg`, and custom Caddy builds.
+
+## Backups
+
+When `restic-ops` is present, `podctl` writes `/etc/restic/conf.d/podctl-gw.toml`.
+The drop-in backs up `gw-caddy-data`, `gw-ts-state`, and `/home/gw/config`, and excludes `gw-caddy-config` and Caddy lock files.
