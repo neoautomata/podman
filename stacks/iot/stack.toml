@@ -2,7 +2,6 @@ name = "iot"
 description = "Mosquitto MQTT broker and Zigbee2MQTT with Tailscale sidecar in a shared Podman pod"
 user = "iot"
 rootful = false
-supplementary_groups = ["dialout"]
 primary_unit = "iot-pod.service"
 
 units = [
@@ -30,6 +29,11 @@ name = "zigbee_device"
 prompt = "Absolute path to Zigbee USB serial device (for example /dev/serial/by-id/usb-...)"
 sensitive = false
 pattern = '^/dev/[A-Za-z0-9._/-]+$'
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+mode = "0660"
 
 [[templates]]
 src = "templates/mosquitto.conf"

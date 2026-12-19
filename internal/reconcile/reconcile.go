@@ -99,6 +99,7 @@ type Options struct {
 	SysctlDir        string
 	UnprivPortProcFs string
 	NftablesDir      string
+	UdevRulesDir     string
 	ResticConfDir    string
 	ResticConfigPath string
 	BackupBaseDir    string
@@ -150,6 +151,7 @@ func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, 
 		sysSystemdDir = resolveSystemdDir(e.SystemdDir)
 	}
 	nftDir := resolveNftablesDir(opts.NftablesDir)
+	udevDir := resolveUdevRulesDir(opts.UdevRulesDir)
 	resticConfDir := opts.ResticConfDir
 	if resticConfDir == "" {
 		resticConfDir = config.DefaultResticConfDir
@@ -171,7 +173,7 @@ func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, 
 			updateMode = opts.UpdateModeOver
 		}
 		appliedModes[st.Name] = updateMode
-		res, err := e.applyStack(ctx, allStacks, st, resolvedUsers, &hostVars, opts, sysSystemdDir, nftDir, resticConfDir, &tracker, &report)
+		res, err := e.applyStack(ctx, allStacks, st, resolvedUsers, &hostVars, opts, sysSystemdDir, nftDir, udevDir, resticConfDir, &tracker, &report)
 		if err != nil {
 			return report, err
 		}
@@ -306,7 +308,7 @@ func (e *Engine) applyStack(
 	resolvedUsers map[string]execx.TargetUser,
 	hostVars *config.HostVars,
 	opts Options,
-	sysSystemdDir, nftDir, resticConfDir string,
+	sysSystemdDir, nftDir, udevDir, resticConfDir string,
 	tracker *dropTracker,
 	report *Report,
 ) (stackApplyResult, error) {
@@ -382,6 +384,14 @@ func (e *Engine) applyStack(
 		systemUnitsChanged = true
 	}
 
+	udevChanged, udevSubsystems, err := e.applyUdevRules(ctx, st, user, udevDir, renderData.HostVars, opts.DryRun, &managed, report)
+	if err != nil {
+		return stackApplyResult{}, err
+	}
+	if udevChanged {
+		needRestart = true
+	}
+
 	if err := e.applyBackupDropIn(ctx, st, user, resticConfDir, opts.ResticConfigPath, opts.BackupBaseDir, opts.DryRun, &managed, report); err != nil {
 		return stackApplyResult{}, err
 	}
@@ -415,6 +425,12 @@ func (e *Engine) applyStack(
 
 	if opts.DryRun {
 		return stackApplyResult{}, nil
+	}
+
+	if udevChanged {
+		if err := e.reloadUdevRules(ctx, udevSubsystems); err != nil {
+			return stackApplyResult{}, err
+		}
 	}
 
 	if err := e.reloadAndStartStack(ctx, st, prevState, user, updateMode, systemUnitsChanged, nftServiceName, nftRulePath, nftChanged, needRestart || unitsChanged, needReload, opts.NoStart); err != nil {
@@ -1118,6 +1134,7 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 
 	affectedReceivers := make(map[receiverSlotKey]struct{})
 	removedSystemUnit := false
+	removedUdevRule := false
 	for _, f := range prevState.Files {
 		owner := execx.TargetUser{
 			Name: f.OwnerUser,
@@ -1129,7 +1146,11 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 			return fmt.Errorf("remove %s: %w", f.Path, err)
 		}
 		if owner.UID == 0 {
-			removedSystemUnit = true
+			if strings.HasSuffix(f.Path, ".rules") {
+				removedUdevRule = true
+			} else {
+				removedSystemUnit = true
+			}
 		}
 		if f.TargetStack != "" && f.Slot != "" {
 			affectedReceivers[receiverSlotKey{stack: f.TargetStack, slot: f.Slot}] = struct{}{}
@@ -1141,6 +1162,10 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 	if removedSystemUnit && user.UID != 0 {
 		// Ignore system daemon-reload failure during removal because unit files are already removed.
 		_, _ = e.Runner.RunAsUser(ctx, rootTargetUser, execx.RunOptions{}, "systemctl", execx.SystemctlArgs(rootTargetUser, "daemon-reload")...)
+	}
+	if removedUdevRule {
+		// Ignore udevadm failure during removal because the udev rule file is already removed.
+		_, _ = e.Runner.Run(ctx, execx.RunOptions{}, "udevadm", "control", "--reload-rules")
 	}
 
 	receiverKeys := make([]receiverSlotKey, 0, len(affectedReceivers))

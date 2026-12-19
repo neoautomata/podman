@@ -31,12 +31,13 @@ const (
 )
 
 var (
-	validUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	validStackRe    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	validSlotRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	validSecretRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	validBuildArgRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	validGoModuleRe = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
+	validUsernameRe  = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	validStackRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSlotRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSecretRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	validBuildArgRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	validGoModuleRe  = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
+	validSubsystemRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
 // HostConfig stores host-local paths outside the public repository.
@@ -149,6 +150,13 @@ type PortRedirectSpec struct {
 	ToPort   int    `toml:"to_port"`
 }
 
+// UdevDeviceSpec declares a host udev rule granting a rootless stack user access to a device.
+type UdevDeviceSpec struct {
+	Subsystem string `toml:"subsystem"`
+	DeviceVar string `toml:"device_var"`
+	Mode      string `toml:"mode"`
+}
+
 // BackupSQLiteSpec declares an online SQLite backup hook inside a restic-ops drop-in.
 type BackupSQLiteSpec struct {
 	Name          string `toml:"name"`
@@ -188,6 +196,7 @@ type Stack struct {
 	User                string                  `toml:"user"`
 	Rootful             bool                    `toml:"rootful"`
 	SupplementaryGroups []string                `toml:"supplementary_groups"`
+	UdevDevices         []UdevDeviceSpec        `toml:"udev_devices"`
 	MinUnprivilegedPort int                     `toml:"min_unprivileged_port"`
 	PortRedirects       []PortRedirectSpec      `toml:"port_redirects"`
 	PrimaryUnit         string                  `toml:"primary_unit"`
@@ -411,6 +420,11 @@ func LoadStack(stackDir string) (*Stack, error) {
 	for i := range st.PortRedirects {
 		if st.PortRedirects[i].Protocol == "" {
 			st.PortRedirects[i].Protocol = "tcp"
+		}
+	}
+	for i := range st.UdevDevices {
+		if st.UdevDevices[i].Mode == "" {
+			st.UdevDevices[i].Mode = "0660"
 		}
 	}
 	if err := st.Validate(); err != nil {
@@ -639,11 +653,47 @@ func (s *Stack) Validate() error {
 	if err := s.validateUpdateBuilds(); err != nil {
 		return err
 	}
+	if err := s.validateUdevDevices(); err != nil {
+		return err
+	}
 	if err := s.validateBackup(); err != nil {
 		return err
 	}
 
 	return s.validateMixedNetworks()
+}
+
+func (s *Stack) validateUdevDevices() error {
+	if len(s.UdevDevices) == 0 {
+		return nil
+	}
+	if s.Rootful {
+		return errors.New("rootful stack cannot declare udev_devices")
+	}
+	hostVarNames := make(map[string]struct{}, len(s.HostVars))
+	for _, hv := range s.HostVars {
+		hostVarNames[hv.Name] = struct{}{}
+	}
+	seenVars := make(map[string]struct{}, len(s.UdevDevices))
+	for _, d := range s.UdevDevices {
+		if !validSubsystemRe.MatchString(d.Subsystem) {
+			return fmt.Errorf("udev_devices invalid subsystem %q", d.Subsystem)
+		}
+		if d.DeviceVar == "" {
+			return errors.New("udev_devices entry requires device_var")
+		}
+		if _, ok := hostVarNames[d.DeviceVar]; !ok {
+			return fmt.Errorf("udev_devices device_var %q is not declared in host_vars", d.DeviceVar)
+		}
+		if _, dup := seenVars[d.DeviceVar]; dup {
+			return fmt.Errorf("duplicate udev_devices entry for device_var %q", d.DeviceVar)
+		}
+		seenVars[d.DeviceVar] = struct{}{}
+		if _, err := ParseFileMode(d.Mode, 0o660); err != nil {
+			return fmt.Errorf("udev_devices %s mode: %w", d.DeviceVar, err)
+		}
+	}
+	return nil
 }
 
 func (s *Stack) validateUpdateBuilds() error {

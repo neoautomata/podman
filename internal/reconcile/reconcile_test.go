@@ -705,12 +705,14 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	if err := os.MkdirAll(resticDir, 0o755); err != nil {
 		t.Fatalf("mkdir resticDir: %v", err)
 	}
+	udevDir := filepath.Join(tmp, "udev", "rules.d")
 	backupBase := filepath.Join(tmp, "podctl-backups")
 	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      varsPath,
 		SystemdDir:    sysDir,
 		NftablesDir:   nftDir,
+		UdevRulesDir:  udevDir,
 		ResticConfDir: resticDir,
 		BackupBaseDir: backupBase,
 	}); err != nil {
@@ -749,8 +751,15 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	if !strings.Contains(joinedCalls, "[root] systemctl enable --now podctl-nft-gw.service") {
 		t.Fatalf("expected podctl-nft-gw.service enabled in:\n%s", joinedCalls)
 	}
-	if !strings.Contains(joinedCalls, "[root] usermod -aG dialout -- iot") {
-		t.Fatalf("expected iot added to dialout group in:\n%s", joinedCalls)
+	udevBytes, err := os.ReadFile(filepath.Join(udevDir, "90-podctl-iot.rules"))
+	if err != nil {
+		t.Fatalf("read 90-podctl-iot.rules: %v", err)
+	}
+	if !strings.Contains(string(udevBytes), `SYMLINK=="serial/by-id/usb-test-zigbee", OWNER="iot", MODE="0660"`) {
+		t.Fatalf("unexpected 90-podctl-iot.rules:\n%s", string(udevBytes))
+	}
+	if !strings.Contains(joinedCalls, "[root] udevadm control --reload-rules") {
+		t.Fatalf("expected udevadm reload in:\n%s", joinedCalls)
 	}
 
 	// Verify rendered Quadlet .build and .container units (without .tmpl suffix).

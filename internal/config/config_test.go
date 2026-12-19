@@ -1365,7 +1365,157 @@ func TestLoadRepoStacks(t *testing.T) {
 		}
 	}
 	iot := stacks["iot"]
-	if len(iot.SupplementaryGroups) != 1 || iot.SupplementaryGroups[0] != "dialout" {
-		t.Fatalf("expected iot supplementary_groups=[dialout], got %v", iot.SupplementaryGroups)
+	if len(iot.UdevDevices) != 1 || iot.UdevDevices[0].Subsystem != "tty" || iot.UdevDevices[0].DeviceVar != "zigbee_device" || iot.UdevDevices[0].Mode != "0660" {
+		t.Fatalf("expected iot udev_devices for zigbee_device, got %+v", iot.UdevDevices)
+	}
+}
+
+func TestUdevDevicesValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name: "valid default mode",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+`,
+		},
+		{
+			name: "valid explicit mode",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+mode = "0600"
+`,
+		},
+		{
+			name: "undeclared device_var rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "missing_var"
+`,
+			wantErr: "is not declared in host_vars",
+		},
+		{
+			name: "duplicate device_var rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+`,
+			wantErr: "duplicate udev_devices entry",
+		},
+		{
+			name: "invalid subsystem rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty\",RUN+=\"/bin/sh"
+device_var = "zigbee_device"
+`,
+			wantErr: "invalid subsystem",
+		},
+		{
+			name: "invalid mode rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+mode = "9999"
+`,
+			wantErr: "invalid octal file mode",
+		},
+		{
+			name: "rootful stack rejects udev_devices",
+			toml: `
+name = "iot"
+rootful = true
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Device"
+
+[[udev_devices]]
+subsystem = "tty"
+device_var = "zigbee_device"
+`,
+			wantErr: "rootful stack cannot declare udev_devices",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=app:1\n")
+			writeFile(t, filepath.Join(dir, "stack.toml"), tc.toml)
+			st, err := LoadStack(dir)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("LoadStack unexpected error: %v", err)
+				}
+				if len(st.UdevDevices) == 1 && st.UdevDevices[0].Mode == "" {
+					t.Fatalf("expected default mode populated on UdevDevices")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadStack error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
 	}
 }

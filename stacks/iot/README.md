@@ -15,8 +15,9 @@ This stack runs Eclipse Mosquitto, Zigbee2MQTT, and a Tailscale sidecar in a roo
 
 ## USB Serial Device Access
 
-`stack.toml` sets `supplementary_groups = ["dialout"]` so `podctl` adds user `iot` to the `dialout` group.
-`iot-z2m.container.tmpl` sets `GroupAdd=keep-groups` and maps `{{.HostVars.zigbee_device}}` to `/dev/ttyUSB0`.
+`stack.toml` declares `[[udev_devices]]` for `zigbee_device` under subsystem `tty`.
+During `podctl apply iot`, `podctl` writes `/etc/udev/rules.d/90-podctl-iot.rules` to set `OWNER="iot"` and `MODE="0660"` on only that adapter, then reloads udev.
+This works with both `runc` and `crun` without adding `iot` to the host `dialout` group.
 Store the host adapter path (for example `/dev/serial/by-id/usb-...`) when `podctl` prompts for `zigbee_device`.
 
 ## Authentication
@@ -40,7 +41,7 @@ Apply `gw` first. Next, stage `iot` before starting it so you can initialize the
 sudo podctl apply --no-start iot
 ```
 
-`podctl` prompts for `iot_ts_authkey`, `iot_z2m_mqtt_password`, and `zigbee_device`, adds user `iot` to `dialout`, and installs units and `gw` drops.
+`podctl` prompts for `iot_ts_authkey`, `iot_z2m_mqtt_password`, and `zigbee_device`, installs `/etc/udev/rules.d/90-podctl-iot.rules`, and installs units and `gw` drops.
 
 Start the stack:
 

@@ -12,11 +12,10 @@ Image=ghcr.io/koenkk/zigbee2mqtt:latest
 Pull=missing
 Pod=iot.pod
 
-# Security, devices, and supplementary groups
+# Security and devices
 NoNewPrivileges=true
 DropCapability=ALL
-# Preserve host supplementary groups (dialout) so rootless Podman can open the USB serial device.
-GroupAdd=keep-groups
+# podctl writes a udev rule that grants user iot direct ownership of this adapter.
 AddDevice={{.HostVars.zigbee_device}}:/dev/ttyUSB0
 
 # Storage
