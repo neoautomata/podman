@@ -1,0 +1,659 @@
+package reconcile
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+const (
+	testSiteDomain    = "home.example.test"
+	testBaseDomain    = "example.test"
+	testTailnetDomain = "tail0000.ts.net"
+	testLANIP         = "192.168.1.50"
+	testTailnetIP     = "100.64.0.50"
+	testExternalIP    = "203.0.113.10"
+)
+
+type testPKI struct {
+	serverCAPEM        []byte
+	serverCertPath     string
+	serverKeyPath      string
+	clientCAPath       string
+	vwClientCert       tls.Certificate
+	pmClientCert       tls.Certificate
+	untrustedCert      tls.Certificate
+	serverRootCertPool *x509.CertPool
+}
+
+func buildTestPKI(t *testing.T, dir string) testPKI {
+	t.Helper()
+	now := time.Now().UTC()
+
+	newCA := func(cn string) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate CA key: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatalf("create CA cert: %v", err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("parse CA cert: %v", err)
+		}
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		return cert, key, pemBytes
+	}
+
+	issueCert := func(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, serial int64, cn string, dnsNames []string, extUsage x509.ExtKeyUsage) ([]byte, []byte, tls.Certificate) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate leaf key: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     dnsNames,
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create leaf cert %s: %v", cn, err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("marshal key %s: %v", cn, err)
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("load tls cert %s: %v", cn, err)
+		}
+		return certPEM, keyPEM, tlsCert
+	}
+
+	srvCA, srvCAKey, srvCAPEM := newCA("podctl-test-server-ca")
+	srvCertPEM, srvKeyPEM, _ := issueCert(srvCA, srvCAKey, 2, "*."+testSiteDomain, []string{"*." + testSiteDomain, testSiteDomain}, x509.ExtKeyUsageServerAuth)
+	srvCertPath := filepath.Join(dir, "wildcard.crt")
+	srvKeyPath := filepath.Join(dir, "wildcard.key")
+	writeBackupTestFile(t, srvCertPath, string(srvCertPEM))
+	writeBackupTestFile(t, srvKeyPath, string(srvKeyPEM))
+
+	clientCA, clientCAKey, clientCAPEM := newCA("podctl-test-client-ca")
+	clientCAPath := filepath.Join(dir, "private-ca.crt")
+	writeBackupTestFile(t, clientCAPath, string(clientCAPEM))
+
+	_, _, vwCert := issueCert(clientCA, clientCAKey, 3, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
+	_, _, pmCert := issueCert(clientCA, clientCAKey, 4, "kid-phone-1", nil, x509.ExtKeyUsageClientAuth)
+
+	badCA, badCAKey, _ := newCA("podctl-test-untrusted-ca")
+	_, _, untrustedCert := issueCert(badCA, badCAKey, 5, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(srvCAPEM) {
+		t.Fatal("append test server CA to pool")
+	}
+
+	return testPKI{
+		serverCAPEM:        srvCAPEM,
+		serverCertPath:     srvCertPath,
+		serverKeyPath:      srvKeyPath,
+		clientCAPath:       clientCAPath,
+		vwClientCert:       vwCert,
+		pmClientCert:       pmCert,
+		untrustedCert:      untrustedCert,
+		serverRootCertPool: pool,
+	}
+}
+
+func mintTestJWT(t *testing.T, secret string, roles []string) string {
+	t.Helper()
+	now := time.Now().UTC().Unix()
+	header := `{"alg":"HS256","typ":"JWT"}`
+	payloadObj := map[string]any{
+		"exp":   now + 3600,
+		"iat":   now - 10,
+		"nbf":   now - 10,
+		"iss":   "https://auth." + testSiteDomain + "/oauth2/google",
+		"sub":   "test-user-1",
+		"email": "test@example.test",
+		"roles": roles,
+	}
+	payloadBytes, err := json.Marshal(payloadObj)
+	if err != nil {
+		t.Fatalf("marshal JWT payload: %v", err)
+	}
+	hEnc := base64.RawURLEncoding.EncodeToString([]byte(header))
+	pEnc := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	signingInput := hEnc + "." + pEnc
+	mac := hmac.New(sha256.New, []byte(secret))
+	if _, err := mac.Write([]byte(signingInput)); err != nil {
+		t.Fatalf("sign JWT: %v", err)
+	}
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signingInput + "." + sig
+}
+
+func testCaddyEnv(jwtKey string) []string {
+	return append(os.Environ(),
+		"ADMIN_EMAIL=admin@example.test",
+		"BASE_DOMAIN="+testBaseDomain,
+		"SITE_DOMAIN="+testSiteDomain,
+		"TAILNET_DOMAIN="+testTailnetDomain,
+		`PARENT_EMAILS_REGEX=^parent@example\.test$`,
+		`KID_EMAILS_REGEX=^kid@example\.test$`,
+		"TRUSTED_PROXIES=127.0.0.1/32",
+		"LOCAL_IP_CIDRS=192.168.1.0/24",
+		"REMOTE_IP_CIDRS=100.64.0.0/10",
+		"CLOUDFLARE_API_TOKEN="+strings.Repeat("0", 40),
+		"GOOGLE_CLIENT_ID=test-google-client-id",
+		"GOOGLE_CLIENT_SECRET=test-google-client-secret",
+		"JWT_SHARED_KEY="+jwtKey,
+	)
+}
+
+func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
+	t.Helper()
+	repoRoot := filepath.Join("..", "..")
+	dir := t.TempDir()
+	for _, sub := range []string{"services", "http-services", "portal-links"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+	}
+	for _, cp := range []struct {
+		src string
+		dst string
+	}{
+		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw.caddy"), filepath.Join(dir, "services", "vw.caddy")},
+		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw-links.caddy"), filepath.Join(dir, "portal-links", "vw.caddy")},
+		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm.caddy"), filepath.Join(dir, "services", "pm.caddy")},
+		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy")},
+	} {
+		raw, err := os.ReadFile(cp.src)
+		if err != nil {
+			t.Fatalf("read %s: %v", cp.src, err)
+		}
+		writeBackupTestFile(t, cp.dst, string(raw))
+	}
+
+	rawCaddyfile, err := os.ReadFile(filepath.Join(repoRoot, "stacks", "gw", "templates", "Caddyfile"))
+	if err != nil {
+		t.Fatalf("read gw Caddyfile: %v", err)
+	}
+	text := string(rawCaddyfile)
+	text = strings.ReplaceAll(text, "/etc/caddy/services/*.caddy", filepath.Join(dir, "services", "*.caddy"))
+	text = strings.ReplaceAll(text, "/etc/caddy/http-services/*.caddy", filepath.Join(dir, "http-services", "*.caddy"))
+	text = strings.ReplaceAll(text, "/etc/caddy/portal-links/*.caddy", filepath.Join(dir, "portal-links", "*.caddy"))
+	text = strings.ReplaceAll(text, "/data/certs/private-ca.crt", pki.clientCAPath)
+
+	caddyfilePath := filepath.Join(dir, "Caddyfile")
+	writeBackupTestFile(t, caddyfilePath, text)
+	return dir, caddyfilePath
+}
+
+// TestCaddyAdaptRoutePolicyAST statically verifies the adapted JSON route tree
+// and caddy-security authorization policies for gw, vw, and pm.
+func TestCaddyAdaptRoutePolicyAST(t *testing.T) {
+	caddyBin, err := exec.LookPath("caddy")
+	if err != nil {
+		// Skip when caddy binary is not installed in the test environment.
+		t.Skip("caddy binary not found on PATH")
+	}
+
+	pki := buildTestPKI(t, t.TempDir())
+	_, caddyfilePath := stageTestCaddyDir(t, pki)
+	jwtKey := strings.Repeat("a", 32)
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(caddyBin, "adapt", "--config", caddyfilePath, "--adapter", "caddyfile")
+	cmd.Env = testCaddyEnv(jwtKey)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("caddy adapt failed: %v\n%s", err, stderr.String())
+	}
+	jsonText := stdout.String()
+
+	var adapted map[string]any
+	if err := json.Unmarshal([]byte(jsonText), &adapted); err != nil {
+		t.Fatalf("unmarshal adapted JSON: %v", err)
+	}
+
+	// Verify all three authorization policies are present in caddy-security config.
+	for _, want := range []string{
+		`"name":"google_auth"`,
+		`"name":"google_auth_parent"`,
+		`"name":"google_auth_admin"`,
+		`"gatekeeper_name":"google_auth_parent"`,
+		`"gatekeeper_name":"google_auth"`,
+		`"delete":["X-Client-Cert-CN"]`,
+		`"/ingest/v1"`,
+		`"/ingest/v1/*"`,
+		`^CN=vw\\.home.example.test(,|$)`,
+	} {
+		if !strings.Contains(jsonText, want) {
+			t.Fatalf("adapted Caddy JSON missing %s", want)
+		}
+	}
+
+	// Verify auth.home.example.test sets Secure HttpOnly SameSite=Lax cookie without Domain=.
+	if !strings.Contains(jsonText, `post_auth_redirect={http.request.uri.query.redirect_url}; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Lax`) {
+		t.Fatal("adapted Caddy JSON missing hardened post_auth_redirect Set-Cookie header")
+	}
+	if strings.Contains(jsonText, `post_auth_redirect={http.request.uri.query.redirect_url}; Path=/; Domain=`) {
+		t.Fatal("post_auth_redirect cookie must be host-only without Domain=")
+	}
+}
+
+// TestCaddyLiveAuthMatrix runs an ephemeral Caddy instance with real TLS/mTLS
+// and HS256 JWTs to empirically verify every documented auth rule for gw, vw, pm, and auth.
+func TestCaddyLiveAuthMatrix(t *testing.T) {
+	caddyBin, err := exec.LookPath("caddy")
+	if err != nil {
+		// Skip when caddy binary is not installed in the test environment.
+		t.Skip("caddy binary not found on PATH")
+	}
+
+	// Start a mock upstream that echoes request metadata and X-Client-Cert-CN.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Ignore write error in mock upstream handler because client disconnects are expected in abort tests.
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"host":        r.Host,
+			"path":        r.URL.Path,
+			"client_cert": r.Header.Get("X-Client-Cert-CN"),
+		})
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
+
+	// Reserve a free loopback port for Caddy HTTPS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	httpsPort := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close probe listener: %v", err)
+	}
+
+	pki := buildTestPKI(t, t.TempDir())
+	_, caddyfilePath := stageTestCaddyDir(t, pki)
+	raw, err := os.ReadFile(caddyfilePath)
+	if err != nil {
+		t.Fatalf("read staged Caddyfile: %v", err)
+	}
+
+	// Replace only Cloudflare ACME TLS, Tailscale dynamic DNS, and listen address for loopback testing.
+	text := string(raw)
+	text = strings.Replace(text, "{\n\temail {$ADMIN_EMAIL}", "{\n\tadmin off\n\tauto_https disable_redirects\n\temail {$ADMIN_EMAIL}", 1)
+	oldWildcardTLS := "(wildcard_tls) {\n\ttls {\n\t\tdns cloudflare {env.CLOUDFLARE_API_TOKEN}\n\t}\n}"
+	newWildcardTLS := fmt.Sprintf("(wildcard_tls) {\n\ttls %s %s\n}", pki.serverCertPath, pki.serverKeyPath)
+	if !strings.Contains(text, oldWildcardTLS) {
+		t.Fatalf("could not locate (wildcard_tls) snippet in Caddyfile")
+	}
+	text = strings.Replace(text, oldWildcardTLS, newWildcardTLS, 1)
+
+	oldTSUpstream := "(ts_upstream) {\n\tdynamic a {args[0]}.{$TAILNET_DOMAIN} {args[1]} {\n\t\tresolvers 100.100.100.100\n\t\trefresh 1m\n\t}\n}"
+	newTSUpstream := fmt.Sprintf("(ts_upstream) {\n\tto %s\n}", upstreamAddr)
+	if !strings.Contains(text, oldTSUpstream) {
+		t.Fatalf("could not locate (ts_upstream) snippet in Caddyfile")
+	}
+	text = strings.Replace(text, oldTSUpstream, newTSUpstream, 1)
+
+	oldSiteHeader := "*.{$SITE_DOMAIN} {"
+	newSiteHeader := fmt.Sprintf("https://*.{$SITE_DOMAIN}:%d {\n\tbind 127.0.0.1", httpsPort)
+	if !strings.Contains(text, oldSiteHeader) {
+		t.Fatalf("could not locate wildcard site header in Caddyfile")
+	}
+	text = strings.Replace(text, oldSiteHeader, newSiteHeader, 1)
+	writeBackupTestFile(t, caddyfilePath, text)
+
+	jwtKey := strings.Repeat("b", 32)
+	var caddyLog syncBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, caddyBin, "run", "--config", caddyfilePath, "--adapter", "caddyfile")
+	cmd.Env = testCaddyEnv(jwtKey)
+	cmd.Stdout = &caddyLog
+	cmd.Stderr = &caddyLog
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start caddy: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		// Ignore wait error after context cancellation stops the test caddy process.
+		_ = cmd.Wait()
+	})
+
+	// Wait until Caddy accepts TLS connections on 127.0.0.1:httpsPort.
+	addr := fmt.Sprintf("127.0.0.1:%d", httpsPort)
+	ready := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if dialErr == nil {
+			// Ignore close error on readiness probe socket.
+			_ = conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("caddy did not listen on %s in time:\n%s", addr, caddyLog.String())
+	}
+
+	newClient := func(clientCert *tls.Certificate, forceSend bool) *http.Client {
+		tlsCfg := &tls.Config{
+			RootCAs:    pki.serverRootCertPool,
+			MinVersion: tls.VersionTLS12,
+		}
+		if clientCert != nil {
+			if forceSend {
+				certCopy := *clientCert
+				tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &certCopy, nil
+				}
+			} else {
+				tlsCfg.Certificates = []tls.Certificate{*clientCert}
+			}
+		}
+		tr := &http.Transport{
+			TLSClientConfig: tlsCfg,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+			},
+		}
+		return &http.Client{
+			Transport: tr,
+			Timeout:   5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+
+	doReq := func(t *testing.T, client *http.Client, host, path, xff, jwt, spoofCertHeader string) (*http.Response, string) {
+		t.Helper()
+		url := fmt.Sprintf("https://%s:%d%s", host, httpsPort, path)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if jwt != "" {
+			req.Header.Set("Authorization", "Bearer "+jwt)
+		}
+		if spoofCertHeader != "" {
+			req.Header.Set("X-Client-Cert-CN", spoofCertHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", url, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		// Ignore close error after reading full test response body.
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read response body: %v", readErr)
+		}
+		return resp, string(body)
+	}
+
+	kidJWT := mintTestJWT(t, jwtKey, []string{"authp/user", "authp/kid"})
+	parentJWT := mintTestJWT(t, jwtKey, []string{"authp/user", "authp/parent"})
+	adminJWT := mintTestJWT(t, jwtKey, []string{"authp/user", "authp/parent", "authp/admin"})
+
+	noCertClient := newClient(nil, false)
+	vwCertClient := newClient(&pki.vwClientCert, false)
+	pmCertClient := newClient(&pki.pmClientCert, false)
+	untrustedClient := newClient(&pki.untrustedCert, true)
+
+	// --- gw.home.example.test ---
+	t.Run("gw_lan_no_auth", func(t *testing.T) {
+		resp, body := doReq(t, noCertClient, "gw."+testSiteDomain, "/", testLANIP, "", "")
+		if resp.StatusCode != http.StatusOK || body != "Internal connection" {
+			t.Fatalf("got %d %q, want 200 Internal connection", resp.StatusCode, body)
+		}
+	})
+	t.Run("gw_tailnet_no_auth", func(t *testing.T) {
+		resp, body := doReq(t, noCertClient, "gw."+testSiteDomain, "/", testTailnetIP, "", "")
+		if resp.StatusCode != http.StatusOK || body != "Tailscale connection" {
+			t.Fatalf("got %d %q, want 200 Tailscale connection", resp.StatusCode, body)
+		}
+	})
+	t.Run("gw_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "gw."+testSiteDomain, "/", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 to auth oauth2/google", resp.StatusCode, loc)
+		}
+	})
+	t.Run("gw_external_kid_jwt_allowed", func(t *testing.T) {
+		resp, body := doReq(t, noCertClient, "gw."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+		if resp.StatusCode != http.StatusOK || body != "Internet connection" {
+			t.Fatalf("got %d %q, want 200 Internet connection", resp.StatusCode, body)
+		}
+	})
+
+	// --- vw.home.example.test ---
+	t.Run("vw_lan_no_auth", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testLANIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+	t.Run("vw_tailnet_no_auth", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testTailnetIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+	t.Run("vw_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		}
+	})
+	t.Run("vw_external_matching_client_cert_bypasses_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, vwCertClient, "vw."+testSiteDomain, "/alive", testExternalIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200 for CN=vw.%s cert", resp.StatusCode, testSiteDomain)
+		}
+	})
+	t.Run("vw_external_wrong_cn_cert_requires_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, pmCertClient, "vw."+testSiteDomain, "/alive", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 for wrong CN cert", resp.StatusCode, loc)
+		}
+	})
+	t.Run("vw_external_valid_jwt_allowed", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+
+	// --- pm.home.example.test ---
+	t.Run("pm_ingest_no_cert_forbidden_lan_and_external", func(t *testing.T) {
+		for _, tc := range []struct {
+			path string
+			xff  string
+		}{
+			{"/ingest/v1/ping", testLANIP},
+			{"/ingest/v1/ping", testExternalIP},
+			{"/ingest/v1", testLANIP},
+		} {
+			resp, _ := doReq(t, noCertClient, "pm."+testSiteDomain, tc.path, tc.xff, "", "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("path=%s xff=%s: got %d, want 403", tc.path, tc.xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("pm_ingest_valid_cert_allowed_and_forwards_cn", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, body := doReq(t, pmCertClient, "pm."+testSiteDomain, "/ingest/v1/ping", xff, "", "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("xff=%s: got %d, want 200 (body=%q)", xff, resp.StatusCode, body)
+			}
+			var echo map[string]string
+			if err := json.Unmarshal([]byte(body), &echo); err != nil {
+				t.Fatalf("unmarshal upstream echo: %v", err)
+			}
+			if echo["client_cert"] != "CN=kid-phone-1" {
+				t.Fatalf("xff=%s: expected X-Client-Cert-CN=CN=kid-phone-1, got %q", xff, echo["client_cert"])
+			}
+		}
+	})
+	t.Run("pm_web_requires_google_auth_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "pm."+testSiteDomain, "/", xff, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("xff=%s: got %d Location=%q, want 302 to auth", xff, resp.StatusCode, loc)
+			}
+		}
+	})
+	t.Run("pm_web_rejects_kid_role", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "pm."+testSiteDomain, "/", xff, kidJWT, "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("xff=%s: expected 403 for authp/kid, got %d", xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("pm_web_allows_parent_and_admin_and_strips_spoofed_cert_header", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			path string
+			xff  string
+			jwt  string
+		}{
+			{"parent_lan", "/", testLANIP, parentJWT},
+			{"admin_external", "/api/v1/devices", testExternalIP, adminJWT},
+		} {
+			resp, body := doReq(t, noCertClient, "pm."+testSiteDomain, tc.path, tc.xff, tc.jwt, "CN=spoofed")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: got %d, want 200", tc.name, resp.StatusCode)
+			}
+			var echo map[string]string
+			if err := json.Unmarshal([]byte(body), &echo); err != nil {
+				t.Fatalf("%s: unmarshal echo: %v", tc.name, err)
+			}
+			if echo["client_cert"] != "" {
+				t.Fatalf("%s: expected spoofed X-Client-Cert-CN stripped, got %q", tc.name, echo["client_cert"])
+			}
+		}
+	})
+
+	// --- Untrusted CA client cert fails TLS handshake ---
+	t.Run("untrusted_client_cert_rejected_at_tls", func(t *testing.T) {
+		url := fmt.Sprintf("https://pm.%s:%d/ingest/v1/ping", testSiteDomain, httpsPort)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := untrustedClient.Do(req)
+		if err == nil {
+			// Ignore close error before failing the test.
+			_ = resp.Body.Close()
+			t.Fatalf("expected TLS handshake error for untrusted client cert, got HTTP %d", resp.StatusCode)
+		}
+	})
+
+	// --- auth.home.example.test post_auth_redirect cookie hardening ---
+	t.Run("auth_post_auth_redirect_cookie_hardening", func(t *testing.T) {
+		respGood, _ := doReq(t, noCertClient, "auth."+testSiteDomain, "/?redirect_url=https://pm."+testSiteDomain+"/", testExternalIP, "", "")
+		cookiesGood := strings.Join(respGood.Header.Values("Set-Cookie"), "\n")
+		if !strings.Contains(cookiesGood, "post_auth_redirect=https://pm."+testSiteDomain+"/; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Lax") {
+			t.Fatalf("expected hardened post_auth_redirect cookie, got:\n%s", cookiesGood)
+		}
+
+		respEvil, _ := doReq(t, noCertClient, "auth."+testSiteDomain, "/?redirect_url=https://evil.example.net/", testExternalIP, "", "")
+		cookiesEvil := strings.Join(respEvil.Header.Values("Set-Cookie"), "\n")
+		if strings.Contains(cookiesEvil, "post_auth_redirect=") {
+			t.Fatalf("expected open redirect rejected, but Set-Cookie contained post_auth_redirect:\n%s", cookiesEvil)
+		}
+	})
+
+	// --- Unknown subdomain aborted ---
+	t.Run("unknown_subdomain_aborted", func(t *testing.T) {
+		url := fmt.Sprintf("https://unknown.%s:%d/", testSiteDomain, httpsPort)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := noCertClient.Do(req)
+		if err == nil {
+			// Ignore close error before failing the test.
+			_ = resp.Body.Close()
+			t.Fatalf("expected connection abort for unknown subdomain, got HTTP %d", resp.StatusCode)
+		}
+	})
+
+	// --- Zero CEL/matcher errors in Caddy logs ---
+	if strings.Contains(strings.ToLower(caddyLog.String()), "no such overload") {
+		t.Fatalf("Caddy logged CEL overload error:\n%s", caddyLog.String())
+	}
+}

@@ -11,13 +11,15 @@ This stack runs VaultWarden and a Tailscale sidecar in a rootless Podman pod man
 - `drops/vw.caddy`: Caddy route for `vw.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/vw-links.caddy`: Portal link for role `authp/user`.
 
-## Access Control
+## Authentication
 
-`drops/vw.caddy` applies three access rules:
+`drops/vw.caddy` combines network checks, mTLS client certificates, and Google OAuth2:
 
-- Clients presenting a valid private-CA certificate with `CN=vw.{$SITE_DOMAIN}` bypass Google OAuth2 so mobile and desktop sync clients work from the internet.
-- Local LAN and Tailscale traffic connects directly to `vw` on port `80`.
-- Internet requests without a matching client certificate require `google_auth`.
+| Route               | LAN / Tailscale | Internet (with `CN=vw.{$SITE_DOMAIN}` cert) | Internet (no matching cert) |
+| ------------------- | --------------- | ------------------------------------------- | --------------------------- |
+| `vw.{$SITE_DOMAIN}` | No auth         | Client cert only (bypasses Google auth)     | Google auth (`google_auth`) |
+
+Mobile and desktop sync clients present a private-CA certificate with `CN=vw.{$SITE_DOMAIN}` so they sync over the internet without Google OAuth2 redirects.
 
 ## Deployment and Updates
 

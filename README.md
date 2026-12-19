@@ -98,6 +98,16 @@ Run the full unit and integration test suite:
 
 - [User Guide](docs/USER_GUIDE.md): Full CLI reference, `stack.toml` schema, templates, cross-stack drops, mixed networks, secrets, and troubleshooting.
 - [Agent Guide](AGENTS.md): Repository map, package boundaries, testing commands, and engineering rules for AI coding agents.
+- Stack Guides: [Gateway (`gw`)](stacks/gw/README.md), [PhoneMon (`pm`)](stacks/pm/README.md), and [VaultWarden (`vw`)](stacks/vw/README.md).
+
+## Gateway Authentication Options
+
+Stacks exposed through `gw` can protect routes with four authentication patterns:
+
+- **No authentication**: Allow requests directly on trusted networks (`@localnet`, `@tailnet`) or on public endpoints.
+- **Client certificate (mTLS)**: Check a private-CA certificate from `/data/certs/private-ca.crt` and match `{http.request.tls.client.subject}` via `vars_regexp`.
+- **Google OAuth2**: Require `google_auth` (all roles), `google_auth_parent` (`authp/admin` and `authp/parent`), or `google_auth_admin` (`authp/admin` only).
+- **Combined rules**: Mix network matchers, path prefixes, mTLS bypasses, and Google OAuth2 policies per route. See each stack's `README.md` for its exact rules.
 
 ## Security Model
 

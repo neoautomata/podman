@@ -19,9 +19,19 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `phon
 - `pm-pm.container`: PhoneMon server built from `pm-server.containerfile` (`0.0.0.0:8080`, SQLite DB at `/data/phonemon.db`).
 - `pm-data.volume` and `pm-ts-state.volume`: Persistent storage volumes for SQLite data and Tailscale state.
 - `drops/pm.caddy`: Caddy routes for `pm.{$SITE_DOMAIN}` dropped into `gw`.
-  - `/ingest/v1` and `/ingest/v1/*`: Require a valid private-CA client certificate and forward `X-Client-Cert-CN`.
-  - `/` and `/api/v1/*`: Always require `google_auth_parent` (`authp/parent` or `authp/admin`) on all networks.
 - `drops/pm-links.caddy`: Portal link for role `authp/parent`.
+
+## Authentication
+
+`drops/pm.caddy` splits routes between client-certificate mTLS and Google OAuth2:
+
+| Path                         | LAN / Tailscale                    | Internet                           |
+| ---------------------------- | ---------------------------------- | ---------------------------------- |
+| `/ingest/v1`, `/ingest/v1/*` | Client cert only (no Google auth)  | Client cert only (no Google auth)  |
+| `/` and `/api/v1/*`          | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) |
+
+Ingest requests require a valid private-CA client certificate and forward `X-Client-Cert-CN` to `pm-pm`.
+Web interface requests always require `google_auth_parent` (`authp/parent` or `authp/admin`) and strip `X-Client-Cert-CN`.
 
 ## Initial Deployment
 
