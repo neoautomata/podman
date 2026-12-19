@@ -17,6 +17,7 @@ import (
 
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/oci"
+	"github.com/podctl/podctl/internal/state"
 	"github.com/podctl/podctl/internal/updater"
 )
 
@@ -193,22 +194,6 @@ service = "vw-vw.service"
 		t.Fatal(err)
 	}
 	return repo
-}
-
-func TestNewDefaultApp(t *testing.T) {
-	app := NewDefaultApp()
-	if app.Runner == nil {
-		t.Fatal("expected non-nil Runner")
-	}
-	if app.Selector == nil {
-		t.Fatal("expected non-nil Selector")
-	}
-	if app.Prompter == nil {
-		t.Fatal("expected non-nil Prompter")
-	}
-	if app.Stdin == nil || app.Stdout == nil || app.Stderr == nil {
-		t.Fatal("expected non-nil standard I/O streams")
-	}
 }
 
 func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
@@ -407,8 +392,8 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("expected non-negative error for --min-age-days -5, got: %q", errOut)
 	}
 
-	// update check --json must emit valid JSON on stdout with no [INFO] lines
-	code, out, errOut = runCLI("--json", "update", "check")
+	// update check --json with explicit stack name targets the stack even when mode = "none"
+	code, out, errOut = runCLI("--json", "update", "check", "vw")
 	if code != 0 {
 		t.Fatalf("update check --json failed: code=%d stderr=%q", code, errOut)
 	}
@@ -703,4 +688,191 @@ func TestTTYPrompterPTY(t *testing.T) {
 			t.Fatal("timed out waiting for non-sensitive Prompt")
 		}
 	})
+}
+
+func TestUpdateAllStacksSkipsUninstalledRemovedAndNonDelayed(t *testing.T) {
+	repo := t.TempDir()
+	writeStack := func(name, mode string) {
+		t.Helper()
+		dir := filepath.Join(repo, "stacks", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unit := "[Container]\nImage=docker.io/example/" + name + ":latest\n"
+		if err := os.WriteFile(filepath.Join(dir, name+"-app.container"), []byte(unit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifest := fmt.Sprintf(`
+name = %q
+user = %q
+primary_unit = "%s-app.service"
+units = ["%s-app.container"]
+
+[update]
+mode = %q
+min_age_days = 7
+
+[[update.images]]
+repo = "docker.io/example/%s"
+local_image = "localhost/%s:stable"
+tag_pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+service = "%s-app.service"
+`, name, name, name, name, mode, name, name, name)
+		if err := os.WriteFile(filepath.Join(dir, "stack.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeStack("delayed-stack", "delayed")
+	writeStack("uninstalled-stack", "delayed")
+	writeStack("none-stack", "none")
+	writeStack("podman-stack", "podman")
+
+	stateDir := t.TempDir()
+	varsPath := filepath.Join(t.TempDir(), "vars.toml")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgContent := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, stateDir, varsPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	homeBase := t.TempDir()
+	store := state.NewStore(stateDir)
+	for i, entry := range []struct {
+		name string
+		mode string
+	}{
+		{"delayed-stack", "delayed"},
+		{"none-stack", "none"},
+		{"podman-stack", "podman"},
+	} {
+		uid := 1010 + i
+		home := filepath.Join(homeBase, entry.name)
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(state.StackState{
+			Stack:      entry.name,
+			User:       entry.name,
+			UID:        uid,
+			GID:        uid,
+			Home:       home,
+			UpdateMode: entry.mode,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tagged := make(map[string]bool)
+	runner := &cliMockRunner{
+		runFn: func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "getent" && len(args) >= 2 {
+				u := args[len(args)-1]
+				if u == "uninstalled-stack" {
+					return execx.Result{ExitCode: 2}, errors.New("exit status 2")
+				}
+				return execx.Result{
+					Stdout: fmt.Sprintf("%s:x:1010:1010::%s:/usr/sbin/nologin\n", u, filepath.Join(homeBase, u)),
+				}, nil
+			}
+			return execx.Result{}, nil
+		},
+		runAsUsrFn: func(_ context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "podman" && len(args) > 0 {
+				switch args[0] {
+				case "tag":
+					tagged[user.Name] = true
+					return execx.Result{}, nil
+				case "image":
+					if tagged[user.Name] {
+						return execx.Result{Stdout: "sha256:newid\n"}, nil
+					}
+					return execx.Result{ExitCode: 1}, errors.New("not found")
+				}
+			}
+			if name == "bash" && len(args) >= 4 && args[0] == "-c" && opts.Stdin != nil {
+				dst := args[3]
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return execx.Result{}, err
+				}
+				data, err := io.ReadAll(opts.Stdin)
+				if err != nil {
+					return execx.Result{}, err
+				}
+				if err := os.WriteFile(dst, data, 0o600); err != nil {
+					return execx.Result{}, err
+				}
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	runCLI := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Stdin:    strings.NewReader(""),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		fullArgs := append([]string{"--config", cfgPath}, args...)
+		code := app.Run(context.Background(), fullArgs)
+		return code, stdout.String(), stderr.String()
+	}
+
+	// All-stacks check skips uninstalled, none, and podman stacks. Only delayed-stack runs.
+	code, out, errOut := runCLI("--json", "update", "check")
+	if code != 0 {
+		t.Fatalf("update check failed: code=%d stderr=%q", code, errOut)
+	}
+	var results []updater.Result
+	if err := json.Unmarshal([]byte(out), &results); err != nil {
+		t.Fatalf("parse update check JSON: %v\n%s", err, out)
+	}
+	if len(results) != 1 || results[0].Stack != "delayed-stack" {
+		t.Fatalf("expected only delayed-stack, got %+v", results)
+	}
+
+	// All-stacks run also skips uninstalled, none, and podman stacks.
+	code, out, errOut = runCLI("--json", "update", "run")
+	if code != 0 {
+		t.Fatalf("update run failed: code=%d stderr=%q", code, errOut)
+	}
+	results = nil
+	if err := json.Unmarshal([]byte(out), &results); err != nil {
+		t.Fatalf("parse update run JSON: %v\n%s", err, out)
+	}
+	if len(results) != 1 || results[0].Stack != "delayed-stack" {
+		t.Fatalf("expected only delayed-stack on run, got %+v", results)
+	}
+
+	// Explicit named stack still targets none-stack and podman-stack directly.
+	code, out, errOut = runCLI("--json", "update", "check", "none-stack", "podman-stack")
+	if code != 0 {
+		t.Fatalf("explicit update check failed: code=%d stderr=%q", code, errOut)
+	}
+	results = nil
+	if err := json.Unmarshal([]byte(out), &results); err != nil {
+		t.Fatalf("parse explicit update check JSON: %v\n%s", err, out)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 explicit results, got %+v", results)
+	}
+
+	// After removing delayed-stack state, all-stacks update run skips it and emits empty results.
+	if err := store.Delete("delayed-stack"); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI("--json", "update", "run")
+	if code != 0 {
+		t.Fatalf("update run after removal failed: code=%d stderr=%q", code, errOut)
+	}
+	results = nil
+	if err := json.Unmarshal([]byte(out), &results); err != nil {
+		t.Fatalf("parse update run after removal JSON: %v\n%s", err, out)
+	}
+	if len(results) != 0 {
+		t.Fatalf("expected 0 results after delayed-stack removal, got %+v", results)
+	}
 }

@@ -113,7 +113,7 @@ sensitive = false
 pattern = '^[0-9a-fA-F:./]+( [0-9a-fA-F:./]+)*$'
 
 [[templates]]
-src = "templates/Caddyfile"
+src = "templates/Caddyfile.tmpl"
 dest = "config/Caddyfile"
 mode = "0644"
 on_change = "restart"

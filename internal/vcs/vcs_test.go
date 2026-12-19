@@ -167,7 +167,7 @@ func TestSyncJJSlashBranchQuotesRevset(t *testing.T) {
 	if err != nil || !res.AnyChanged || res.GoChanged {
 		t.Fatalf("unexpected jj sync result for slash branch: %+v err=%v", res, err)
 	}
-	wantLog := `jj log -r bookmarks(exact:"release/v1") --no-graph -T commit_id`
+	wantLog := `jj log -r bookmarks(exact:"release/v1") --no-graph -T commit_id ++ "\n"`
 	logCount := 0
 	sawNew := false
 	for _, c := range rJJ.calls {
@@ -326,5 +326,70 @@ func TestSelfBuild(t *testing.T) {
 		if strings.HasPrefix(c, "go test") {
 			t.Fatalf("unexpected go test call when skipTests=true: %v", rSkip.calls)
 		}
+	}
+}
+
+func TestSyncJJRejectsMultiParentAndEmptyRevs(t *testing.T) {
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rMultiParent := &mockVCSRunner{
+		jjBefore: "jj111",
+		jjParent: "jj111\njj222",
+		jjAfter:  "jj333",
+	}
+	if _, err := Sync(context.Background(), rMultiParent, jjDir, "main", false); err == nil || !strings.Contains(err.Error(), "parents") {
+		t.Fatalf("expected multi-parent error, got %v", err)
+	}
+
+	rMultiBookmark := &mockVCSRunner{
+		jjBefore: "jj111\njj222",
+		jjParent: "jj111",
+		jjAfter:  "jj333",
+	}
+	if _, err := Sync(context.Background(), rMultiBookmark, jjDir, "main", false); err == nil || !strings.Contains(err.Error(), "matched 2 commits") {
+		t.Fatalf("expected multi-commit bookmark error, got %v", err)
+	}
+
+	rEmptyBookmark := &mockVCSRunner{
+		jjBefore: "   ",
+		jjParent: "jj111",
+		jjAfter:  "jj333",
+	}
+	if _, err := Sync(context.Background(), rEmptyBookmark, jjDir, "main", false); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty bookmark error, got %v", err)
+	}
+}
+
+func TestHeadRev(t *testing.T) {
+	noRepo := t.TempDir()
+	if _, err := HeadRev(context.Background(), &mockVCSRunner{}, noRepo); err == nil || !strings.Contains(err.Error(), "no .jj or .git") {
+		t.Fatalf("expected no repo error, got %v", err)
+	}
+
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := HeadRev(context.Background(), &mockVCSRunner{}, gitDir)
+	if err != nil || rev != "aaa111" {
+		t.Fatalf("HeadRev git: rev=%q err=%v", rev, err)
+	}
+
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jjRev, err := HeadRev(context.Background(), &mockVCSRunner{jjParent: "jj999"}, jjDir)
+	if err != nil || jjRev != "jj999" {
+		t.Fatalf("HeadRev jj single parent: rev=%q err=%v", jjRev, err)
+	}
+	if _, err := HeadRev(context.Background(), &mockVCSRunner{jjParent: "jj1\njj2"}, jjDir); err == nil || !strings.Contains(err.Error(), "parents") {
+		t.Fatalf("HeadRev jj multi-parent expected error, got %v", err)
+	}
+	if _, err := HeadRev(context.Background(), &mockVCSRunner{jjParent: "   "}, jjDir); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("HeadRev jj empty expected error, got %v", err)
 	}
 }

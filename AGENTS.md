@@ -18,9 +18,10 @@ This document describes the architecture, conventions, and verification steps fo
 - `internal/reconcile/`: Full stack `Apply`, `Diff`, and `Remove` engine (secrets, host vars, units, templates, cross-stack drop checks, reverts, reloads, orphan pruning, and timers).
 - `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `secret`, `volume`, and `doctor`.
 - `internal/cli/`: Flag parsing, subcommand routing, TTY-safe secret prompting, and table/JSON output.
-- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `Caddyfile`/`Corefile.tmpl`).
+- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`).
 - `stacks/iot/`: Mosquitto MQTT, Zigbee2MQTT, and Tailscale Quadlet stack (`stack.toml`, 7 Quadlet unit files, `templates/mosquitto.conf`, `drops/iot.caddy`, and `drops/iot-links.caddy`).
-- `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy`, and `drops/vw-links.caddy`).
+- `stacks/pm/`: PhoneMon server and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files including `pm-pm.container.tmpl`, `pm-server.containerfile`, `drops/pm.caddy.tmpl`, and `drops/pm-links.caddy`).
+- `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy.tmpl`, and `drops/vw-links.caddy`).
 - `install.sh`: Bootstrap script that tests, builds, and installs `podctl` and `/etc/podctl/config.toml`.
 - `tests.sh`: Full unit (`go test -race -cover ./...`) and end-to-end integration test runner.
 
@@ -41,5 +42,5 @@ gofmt -w ./cmd ./internal
 go vet ./...
 ./tests.sh
 shellcheck -x install.sh tests.sh
-mdformat README.md AGENTS.md docs/USER_GUIDE.md
+mdformat README.md AGENTS.md docs/USER_GUIDE.md stacks/*/README.md
 ```

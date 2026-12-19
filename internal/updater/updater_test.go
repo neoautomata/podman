@@ -633,6 +633,7 @@ func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
 	}
 	joined := strings.Join(r.calls, "\n")
 	for _, want := range []string{
+		"podman build --pull=missing",
 		"--build-arg CADDY_VERSION=2.11.9",
 		"--build-arg CF_DNS_VERSION=v0.2.4",
 		"--build-arg CADDY_SECURITY_VERSION=v1.8.1",
@@ -676,4 +677,167 @@ func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || len(res4) != 1 || res4[0].Action != "error" {
 		t.Fatalf("expected build deadline exceeded error, got (%+v, %v)", res4, err)
 	}
+}
+
+func TestUpdaterBuildPullNewerWithoutBaseImage(t *testing.T) {
+	st := &config.Stack{
+		Name: "pm",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				GoModules: []config.UpdateGoModuleSpec{
+					{Module: "github.com/example/mod", BuildArg: "MOD_VERSION"},
+				},
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	r := &mockUpdaterRunner{localID: "prev-pm-id", serviceActive: true}
+	var buf bytes.Buffer
+	u := New(r, &stubSelector{}, &buf)
+	u.ModuleSelector = &stubModuleSelector{versions: map[string]string{"github.com/example/mod": "v1.0.0"}}
+
+	res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir()})
+	if err != nil || len(res) != 1 || res[0].Action != "updated" {
+		t.Fatalf("expected updated build, got (%+v, %v)", res, err)
+	}
+	joined := strings.Join(r.calls, "\n")
+	if !strings.Contains(joined, "podman build --pull=newer") {
+		t.Fatalf("expected --pull=newer when BaseImage is nil, calls:\n%s", joined)
+	}
+}
+
+type cancelAwareRollbackRunner struct {
+	base                  *mockUpdaterRunner
+	cancelOnFirstRestart  bool
+	cancelOnIsActive      bool
+	cancelFn              context.CancelFunc
+	rollbackTagDeadline   bool
+	rollbackRestDeadline  bool
+	sawRollbackTag        bool
+	sawRollbackRestart    bool
+	firstRestartCancelled bool
+}
+
+func (r *cancelAwareRollbackRunner) LookPath(file string) (string, error) {
+	return r.base.LookPath(file)
+}
+
+func (r *cancelAwareRollbackRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return execx.Result{ExitCode: -1}, err
+	}
+	return r.base.Run(ctx, opts, name, args...)
+}
+
+func (r *cancelAwareRollbackRunner) RunAsUser(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return execx.Result{ExitCode: -1}, err
+	}
+	if name == "systemctl" && len(args) > 0 {
+		sub := args[0]
+		if sub == "--user" && len(args) > 1 {
+			sub = args[1]
+		}
+		if sub == "is-active" && r.cancelOnIsActive {
+			r.cancelFn()
+			return execx.Result{ExitCode: -1}, context.Canceled
+		}
+		if sub == "restart" {
+			if r.cancelOnFirstRestart && !r.firstRestartCancelled {
+				r.firstRestartCancelled = true
+				r.cancelFn()
+				return execx.Result{ExitCode: -1}, context.Canceled
+			}
+			r.sawRollbackRestart = true
+			if _, ok := ctx.Deadline(); ok {
+				r.rollbackRestDeadline = true
+			}
+		}
+	}
+	if name == "podman" && len(args) >= 3 && args[0] == "tag" && !strings.Contains(args[1], "@sha256:") {
+		r.sawRollbackTag = true
+		if _, ok := ctx.Deadline(); ok {
+			r.rollbackTagDeadline = true
+		}
+	}
+	return r.base.RunAsUser(ctx, user, opts, name, args...)
+}
+
+func TestUpdaterRollbackSucceedsWhenParentContextCancelled(t *testing.T) {
+	const digest = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{Repo: "docker.io/vaultwarden/server", Tag: "1.36.0", Digest: digest}}
+
+	t.Run("restartServiceOrRollback uses detached context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		base := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+		runner := &cancelAwareRollbackRunner{
+			base:                 base,
+			cancelOnFirstRestart: true,
+			cancelFn:             cancel,
+		}
+		var buf bytes.Buffer
+		u := New(runner, sel, &buf)
+		res, err := u.UpdateStack(ctx, st, rootUser, Options{StateDir: t.TempDir()})
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got (%+v, %v)", res, err)
+		}
+		if len(res) != 1 || res[0].Action != "rolled-back" {
+			t.Fatalf("expected rolled-back action, got %+v", res)
+		}
+		if !runner.sawRollbackTag || !runner.rollbackTagDeadline {
+			t.Fatalf("expected rollback podman tag with deadline, saw=%v deadline=%v", runner.sawRollbackTag, runner.rollbackTagDeadline)
+		}
+		if !runner.sawRollbackRestart || !runner.rollbackRestDeadline {
+			t.Fatalf("expected rollback systemctl restart with deadline, saw=%v deadline=%v", runner.sawRollbackRestart, runner.rollbackRestDeadline)
+		}
+		if base.localID != "prev-id" {
+			t.Fatalf("expected localID restored to prev-id, got %q", base.localID)
+		}
+	})
+
+	t.Run("rollbackImageTag uses detached context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		base := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+		runner := &cancelAwareRollbackRunner{
+			base:             base,
+			cancelOnIsActive: true,
+			cancelFn:         cancel,
+		}
+		var buf bytes.Buffer
+		u := New(runner, sel, &buf)
+		res, err := u.UpdateStack(ctx, st, rootUser, Options{StateDir: t.TempDir()})
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got (%+v, %v)", res, err)
+		}
+		if len(res) != 1 || res[0].Action != "rolled-back" {
+			t.Fatalf("expected rolled-back action, got %+v", res)
+		}
+		if !runner.sawRollbackTag || !runner.rollbackTagDeadline {
+			t.Fatalf("expected rollback podman tag with deadline, saw=%v deadline=%v", runner.sawRollbackTag, runner.rollbackTagDeadline)
+		}
+		if base.localID != "prev-id" {
+			t.Fatalf("expected localID restored to prev-id, got %q", base.localID)
+		}
+	})
 }

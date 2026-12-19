@@ -236,22 +236,47 @@ if [[ "${1:-}" == "show-user" ]]; then
 fi
 EOF
 
-  cat >"$mock_bin/runuser" <<'EOF'
+  cat >"$mock_bin/runuser" <<EOF
 #!/bin/bash
 set -euo pipefail
 u=""
-if [[ "${1:-}" == "-u" ]]; then
-  u="$2"
+if [[ "\${1:-}" == "-u" ]]; then
+  u="\$2"
 fi
-printf 'runuser[%s] %s\n' "$u" "$*" >> "$MOCK_STATE_DIR/calls.log"
-while [[ $# -gt 0 ]]; do
-  if [[ "$1" == "--" ]]; then
+printf 'runuser[%s] %s\n' "\$u" "\$*" >> "\$MOCK_STATE_DIR/calls.log"
+while [[ \$# -gt 0 ]]; do
+  if [[ "\$1" == "--" ]]; then
     shift
     break
   fi
   shift
 done
-MOCK_ACTIVE_USER="$u" exec "$@"
+if [[ "\${1:-}" == "env" ]]; then
+  shift
+  while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+      -i)
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  while [[ \$# -gt 0 && "\$1" == *=* ]]; do
+    if [[ "\$1" == PATH=* ]]; then
+      export "PATH=$mock_bin:\${1#PATH=}"
+    else
+      export "\$1"
+    fi
+    shift
+  done
+fi
+MOCK_ACTIVE_USER="\$u" exec "\$@"
 EOF
 
   cat >"$mock_bin/systemctl" <<'EOF'
@@ -540,12 +565,21 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
       -keyout "$caddy_dir/certs/ca.key" \
       -out "$caddy_dir/certs/private-ca.crt" \
       -days 1 -nodes -subj "/CN=podctl-test-ca" >/dev/null 2>&1
+    python3 -c '
+import sys
+src, dst, domain = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, encoding="utf-8") as fh:
+    text = fh.read()
+text = text.replace("{{replace .HostVars.site_domain \".\" \"\\\\.\"}}", domain.replace(".", "\\."))
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+' "$REPO_DIR/stacks/gw/templates/Caddyfile.tmpl" "$caddy_dir/Caddyfile.rendered" "home.example.test"
     sed \
       -e "s|/etc/caddy/services/\\*.caddy|$caddy_dir/services/*.caddy|g" \
       -e "s|/etc/caddy/http-services/\\*.caddy|$caddy_dir/http-services/*.caddy|g" \
       -e "s|/etc/caddy/portal-links/\\*.caddy|$caddy_dir/portal-links/*.caddy|g" \
       -e "s|/data/certs/private-ca.crt|$caddy_dir/certs/private-ca.crt|g" \
-      "$REPO_DIR/stacks/gw/templates/Caddyfile" >"$caddy_dir/Caddyfile"
+      "$caddy_dir/Caddyfile.rendered" >"$caddy_dir/Caddyfile"
 
     local dummy_cf_token=""
     local dummy_jwt_key=""
@@ -572,9 +606,20 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     fi
 
     # Validate with vw, pm, iot route, portal-link, and sample http-service drops installed.
-    cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
+    for tmpl_pair in \
+      "$REPO_DIR/stacks/vw/drops/vw.caddy.tmpl:$caddy_dir/services/vw.caddy" \
+      "$REPO_DIR/stacks/pm/drops/pm.caddy.tmpl:$caddy_dir/services/pm.caddy"; do
+      python3 -c '
+import sys
+src, dst, domain = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, encoding="utf-8") as fh:
+    text = fh.read()
+text = text.replace("{{replace .HostVars.site_domain \".\" \"\\\\.\"}}", domain.replace(".", "\\."))
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+' "${tmpl_pair%%:*}" "${tmpl_pair#*:}" "home.example.test"
+    done
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
-    cp "$REPO_DIR/stacks/pm/drops/pm.caddy" "$caddy_dir/services/pm.caddy"
     cp "$REPO_DIR/stacks/pm/drops/pm-links.caddy" "$caddy_dir/portal-links/pm.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot.caddy" "$caddy_dir/services/iot.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"

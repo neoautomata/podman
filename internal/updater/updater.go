@@ -19,6 +19,7 @@ import (
 
 const (
 	maxStateFileBytes = 64 * 1024
+	rollbackTimeout   = 30 * time.Second
 	// DefaultPullTimeout bounds each podman pull so one stalled registry cannot block all stacks.
 	DefaultPullTimeout = 5 * time.Minute
 	// DefaultBuildTimeout bounds each podman build for custom Containerfile updates.
@@ -350,10 +351,15 @@ func (u *Updater) updateOneBuild(
 	var runOpts execx.RunOptions
 	var pipeErrCh chan error
 
+	pullPolicy := "--pull=missing"
+	if build.BaseImage == nil {
+		pullPolicy = "--pull=newer"
+	}
+
 	if sourceContextDir != "" {
 		podmanArgs = []string{
 			"build",
-			"--pull=missing",
+			pullPolicy,
 			"--file", tarContainerfileName,
 			"--tag", build.LocalImage,
 		}
@@ -367,7 +373,7 @@ func (u *Updater) updateOneBuild(
 		containerfilePath := filepath.Join(quadletDir, build.Containerfile)
 		podmanArgs = []string{
 			"build",
-			"--pull=missing",
+			pullPolicy,
 			"--file", containerfilePath,
 			"--tag", build.LocalImage,
 		}
@@ -469,7 +475,9 @@ func (u *Updater) restartServiceOrRollback(
 			return res, wrappedRestart
 		}
 		u.logf("[WARN] Restoring %s to previous image %s\n", localImage, prevID)
-		if _, rbTagErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
+		rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancelRB()
+		if _, rbTagErr := u.Runner.RunAsUser(rbCtx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
 			u.logf("[ERROR] Rollback tag failed for %s: %v\n", localImage, rbTagErr)
 			rbErr := fmt.Errorf("rollback tag %s to %s: %w", localImage, prevID, rbTagErr)
 			joined := errors.Join(wrappedRestart, rbErr)
@@ -477,7 +485,7 @@ func (u *Updater) restartServiceOrRollback(
 			res.ErrorDetail = joined.Error()
 			return res, joined
 		}
-		if _, rbRestartErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
+		if _, rbRestartErr := u.Runner.RunAsUser(rbCtx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
 			u.logf("[ERROR] Rollback restart failed for %s/%s: %v\n", stackName, service, rbRestartErr)
 			rbErr := fmt.Errorf("rollback restart %s: %w", service, rbRestartErr)
 			joined := errors.Join(wrappedRestart, rbErr)
@@ -506,7 +514,9 @@ func (u *Updater) rollbackImageTag(
 		return res, cause
 	}
 	u.logf("[WARN] Restoring %s to previous image %s\n", localImage, prevID)
-	if _, rbTagErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
+	rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancelRB()
+	if _, rbTagErr := u.Runner.RunAsUser(rbCtx, user, execx.RunOptions{}, "podman", "tag", prevID, localImage); rbTagErr != nil {
 		u.logf("[ERROR] Rollback tag failed for %s: %v\n", localImage, rbTagErr)
 		rbErr := fmt.Errorf("rollback tag %s to %s: %w", localImage, prevID, rbTagErr)
 		joined := errors.Join(cause, rbErr)

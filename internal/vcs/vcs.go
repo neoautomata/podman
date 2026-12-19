@@ -59,26 +59,33 @@ func HeadRev(ctx context.Context, runner execx.Runner, repoPath string) (string,
 		}
 		return execx.TrimOutput(out.Stdout), nil
 	case KindJJ:
-		out, err := runner.Run(ctx, opts, "jj", "log", "-r", "@-", "--no-graph", "-T", `commit_id ++ "\n"`)
-		if err != nil {
-			return "", fmt.Errorf("read jj commit id in %s: %w", repoPath, err)
-		}
-		var revs []string
-		for _, line := range strings.Split(out.Stdout, "\n") {
-			if trimmed := strings.TrimSpace(line); trimmed != "" {
-				revs = append(revs, trimmed)
-			}
-		}
-		if len(revs) == 0 {
-			return "", fmt.Errorf("empty jj parent commit id in %s", repoPath)
-		}
-		if len(revs) > 1 {
-			return "", fmt.Errorf("jj working copy in %s has %d parents, expected one", repoPath, len(revs))
-		}
-		return revs[0], nil
+		return readSingleJJRev(ctx, runner, opts, "@-", fmt.Sprintf("jj working copy parent in %s", repoPath))
 	default:
 		return "", fmt.Errorf("unsupported VCS kind %q", kind)
 	}
+}
+
+func readSingleJJRev(ctx context.Context, runner execx.Runner, opts execx.RunOptions, revset, desc string) (string, error) {
+	out, err := runner.Run(ctx, opts, "jj", "log", "-r", revset, "--no-graph", "-T", `commit_id ++ "\n"`)
+	if err != nil {
+		return "", fmt.Errorf("read %s commit id: %w", desc, err)
+	}
+	var revs []string
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			revs = append(revs, trimmed)
+		}
+	}
+	if len(revs) == 0 {
+		return "", fmt.Errorf("empty %s commit id", desc)
+	}
+	if len(revs) > 1 {
+		if revset == "@-" {
+			return "", fmt.Errorf("%s has %d parents, expected one", desc, len(revs))
+		}
+		return "", fmt.Errorf("%s matched %d commits, expected one", desc, len(revs))
+	}
+	return revs[0], nil
 }
 
 // Sync pulls the latest commits using git or jj and reports whether Go sources changed.
@@ -143,27 +150,24 @@ func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, all
 			}
 		}
 		bookmarkRevset := fmt.Sprintf("bookmarks(exact:%q)", branch)
-		beforeBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", bookmarkRevset, "--no-graph", "-T", "commit_id")
+		beforeBranchRev, err := readSingleJJRev(ctx, runner, opts, bookmarkRevset, fmt.Sprintf("jj bookmark %s", branch))
 		if err != nil {
-			return res, fmt.Errorf("read jj bookmark %s commit id: %w", branch, err)
+			return res, err
 		}
-		beforeBranchRev := execx.TrimOutput(beforeBookmark.Stdout)
 
-		parentOut, err := runner.Run(ctx, opts, "jj", "log", "-r", "@-", "--no-graph", "-T", "commit_id")
+		parentRev, err := readSingleJJRev(ctx, runner, opts, "@-", fmt.Sprintf("jj working copy parent in %s", repoPath))
 		if err != nil {
-			return res, fmt.Errorf("read jj parent commit id: %w", err)
+			return res, err
 		}
-		parentRev := execx.TrimOutput(parentOut.Stdout)
 		res.BeforeRev = parentRev
 
 		if _, err := runner.Run(ctx, opts, "jj", "git", "fetch"); err != nil {
 			return res, fmt.Errorf("jj git fetch: %w", err)
 		}
-		afterBookmark, err := runner.Run(ctx, opts, "jj", "log", "-r", bookmarkRevset, "--no-graph", "-T", "commit_id")
+		afterBranchRev, err := readSingleJJRev(ctx, runner, opts, bookmarkRevset, fmt.Sprintf("updated jj bookmark %s", branch))
 		if err != nil {
-			return res, fmt.Errorf("read updated jj bookmark %s commit id: %w", branch, err)
+			return res, err
 		}
-		afterBranchRev := execx.TrimOutput(afterBookmark.Stdout)
 		res.AfterRev = afterBranchRev
 
 		if beforeBranchRev != afterBranchRev || parentRev != afterBranchRev {

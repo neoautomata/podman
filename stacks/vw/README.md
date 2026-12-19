@@ -8,18 +8,24 @@ This stack runs VaultWarden and a Tailscale sidecar in a rootless Podman pod man
 - `vw-ts.container`: Tailscale sidecar (`TS_HOSTNAME=vw`, health check on `127.0.0.1:8080`).
 - `vw-vw.container`: VaultWarden server (`docker.io/vaultwarden/server:latest`, `SIGNUPS_ALLOWED=false`).
 - `vw-data.volume` and `vw-ts-state.volume`: Persistent storage volumes for VaultWarden data and Tailscale state.
-- `drops/vw.caddy`: Caddy route for `vw.{$SITE_DOMAIN}` dropped into `gw`.
+- `drops/vw.caddy.tmpl`: Caddy route template for `vw.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/vw-links.caddy`: Portal link for role `authp/user`.
 
-## Authentication
+## Authentication and Network Isolation
 
-`drops/vw.caddy` combines network checks, mTLS client certificates, and Google OAuth2:
+`drops/vw.caddy.tmpl` combines network checks, mTLS client certificates, and Google OAuth2:
 
-| Route               | LAN / Tailscale | Internet (with `CN=vw.{$SITE_DOMAIN}` cert) | Internet (no matching cert) |
-| ------------------- | --------------- | ------------------------------------------- | --------------------------- |
-| `vw.{$SITE_DOMAIN}` | No auth         | Client cert only (bypasses Google auth)     | Google auth (`google_auth`) |
+| Route               | LAN / Tailscale | Internet (with `CN=vw.<site_domain>` cert) | Internet (no matching cert) |
+| ------------------- | --------------- | ------------------------------------------ | --------------------------- |
+| `vw.{$SITE_DOMAIN}` | No auth         | Client cert only (bypasses Google auth)    | Google auth (`google_auth`) |
 
-Mobile and desktop sync clients present a private-CA certificate with `CN=vw.{$SITE_DOMAIN}` so they sync over the internet without Google OAuth2 redirects.
+Mobile and desktop sync clients present a private-CA certificate with `CN=vw.<site_domain>` so they sync over the internet without Google OAuth2 redirects.
+`drops/vw.caddy.tmpl` renders `^CN=vw\.{{replace .HostVars.site_domain "." "\\."}}(,|$)` from the `site_domain` host variable.
+Escaping literal dots in `site_domain` rejects lookalike certificate CNs.
+
+> [!IMPORTANT]
+> `vw-ts.container` advertises `tag:vw`.
+> Configure Tailscale ACLs to allow only `tag:gw` to access `tag:vw:80` so tailnet peers cannot bypass `gw` authentication.
 
 ## Deployment and Updates
 
@@ -29,7 +35,7 @@ Apply `gw` first, then apply `vw`:
 podctl apply vw
 ```
 
-`podctl` prompts for `vw_ts_authkey`, `vw_admin_token`, and `vw_domain`, installs units and `gw` drops, and reloads Caddy.
+`podctl` prompts for `vw_ts_authkey`, `vw_admin_token`, `vw_domain`, and `site_domain`, installs units and `gw` drops, and reloads Caddy.
 `podctl update run vw` applies 7-day delayed SemVer updates for `vw-ts` and `vw-vw`.
 
 ## Backups

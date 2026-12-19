@@ -34,7 +34,7 @@ Other stacks drop Caddy snippets into three validated slots under `/home/gw/conf
 
 ## Authentication and Authorization Policies
 
-`templates/Caddyfile` defines three `caddy-security` policies for use in service routes:
+`templates/Caddyfile.tmpl` defines three `caddy-security` policies for use in service routes:
 
 - `google_auth`: Allows `authp/admin`, `authp/user`, `authp/parent`, and `authp/kid`.
 - `google_auth_parent`: Allows `authp/admin` and `authp/parent`.
@@ -46,6 +46,10 @@ Built-in `gw` endpoints use these authentication rules:
 | --------------------- | --------------- | --------------------------- |
 | `auth.{$SITE_DOMAIN}` | Google portal   | Google portal               |
 | `gw.{$SITE_DOMAIN}`   | No auth         | Google auth (`google_auth`) |
+
+On `auth.{$SITE_DOMAIN}`, `templates/Caddyfile.tmpl` validates `redirect_url` and the `post_auth_redirect` cookie with `{{replace .HostVars.site_domain "." "\\."}}`.
+Escaping literal dots in `site_domain` prevents lookalike domains from matching the open-redirect regex.
+`post_auth_redirect` is a host-only `HttpOnly; Secure; SameSite=Lax` cookie (`Max-Age=300`) with no `Domain` attribute.
 
 ## Deployment and Updates
 

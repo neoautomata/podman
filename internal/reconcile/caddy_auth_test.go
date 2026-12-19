@@ -27,6 +27,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/podctl/podctl/internal/templatex"
 )
 
 type syncBuffer struct {
@@ -61,7 +63,10 @@ type testPKI struct {
 	serverKeyPath      string
 	clientCAPath       string
 	vwClientCert       tls.Certificate
+	vwLookalikeCert    tls.Certificate
 	pmClientCert       tls.Certificate
+	pmLookalikeCert    tls.Certificate
+	pmLegacyKidCert    tls.Certificate
 	untrustedCert      tls.Certificate
 	serverRootCertPool *x509.CertPool
 }
@@ -139,10 +144,13 @@ func buildTestPKI(t *testing.T, dir string) testPKI {
 	writeBackupTestFile(t, clientCAPath, string(clientCAPEM))
 
 	_, _, vwCert := issueCert(clientCA, clientCAKey, 3, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
-	_, _, pmCert := issueCert(clientCA, clientCAKey, 4, "kid-phone-1", nil, x509.ExtKeyUsageClientAuth)
+	_, _, vwLookalikeCert := issueCert(clientCA, clientCAKey, 4, "vw.homeXexampleYtest", nil, x509.ExtKeyUsageClientAuth)
+	_, _, pmCert := issueCert(clientCA, clientCAKey, 5, "pm."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
+	_, _, pmLookalikeCert := issueCert(clientCA, clientCAKey, 6, "pm.homeXexampleYtest", nil, x509.ExtKeyUsageClientAuth)
+	_, _, pmLegacyKidCert := issueCert(clientCA, clientCAKey, 7, "pm-kid1", nil, x509.ExtKeyUsageClientAuth)
 
 	badCA, badCAKey, _ := newCA("podctl-test-untrusted-ca")
-	_, _, untrustedCert := issueCert(badCA, badCAKey, 5, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
+	_, _, untrustedCert := issueCert(badCA, badCAKey, 8, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
 
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(srvCAPEM) {
@@ -155,7 +163,10 @@ func buildTestPKI(t *testing.T, dir string) testPKI {
 		serverKeyPath:      srvKeyPath,
 		clientCAPath:       clientCAPath,
 		vwClientCert:       vwCert,
+		vwLookalikeCert:    vwLookalikeCert,
 		pmClientCert:       pmCert,
+		pmLookalikeCert:    pmLookalikeCert,
+		pmLegacyKidCert:    pmLegacyKidCert,
 		untrustedCert:      untrustedCert,
 		serverRootCertPool: pool,
 	}
@@ -216,29 +227,45 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 			t.Fatalf("mkdir %s: %v", sub, err)
 		}
 	}
+	renderData := templatex.RenderData{
+		HostVars: map[string]string{
+			"site_domain": testSiteDomain,
+		},
+	}
 	for _, cp := range []struct {
-		src string
-		dst string
+		src    string
+		dst    string
+		render bool
 	}{
-		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw.caddy"), filepath.Join(dir, "services", "vw.caddy")},
-		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw-links.caddy"), filepath.Join(dir, "portal-links", "vw.caddy")},
-		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm.caddy"), filepath.Join(dir, "services", "pm.caddy")},
-		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy")},
-		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy")},
-		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy")},
+		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw.caddy.tmpl"), filepath.Join(dir, "services", "vw.caddy"), true},
+		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw-links.caddy"), filepath.Join(dir, "portal-links", "vw.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm.caddy.tmpl"), filepath.Join(dir, "services", "pm.caddy"), true},
+		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy"), false},
 	} {
 		raw, err := os.ReadFile(cp.src)
 		if err != nil {
 			t.Fatalf("read %s: %v", cp.src, err)
 		}
+		if cp.render {
+			raw, err = templatex.Render(filepath.Base(cp.src), raw, renderData)
+			if err != nil {
+				t.Fatalf("render %s: %v", cp.src, err)
+			}
+		}
 		writeBackupTestFile(t, cp.dst, string(raw))
 	}
 
-	rawCaddyfile, err := os.ReadFile(filepath.Join(repoRoot, "stacks", "gw", "templates", "Caddyfile"))
+	rawCaddyfile, err := os.ReadFile(filepath.Join(repoRoot, "stacks", "gw", "templates", "Caddyfile.tmpl"))
 	if err != nil {
-		t.Fatalf("read gw Caddyfile: %v", err)
+		t.Fatalf("read gw Caddyfile.tmpl: %v", err)
 	}
-	text := string(rawCaddyfile)
+	renderedCaddyfile, err := templatex.Render("Caddyfile.tmpl", rawCaddyfile, renderData)
+	if err != nil {
+		t.Fatalf("render gw Caddyfile.tmpl: %v", err)
+	}
+	text := string(renderedCaddyfile)
 	text = strings.ReplaceAll(text, "/etc/caddy/services/*.caddy", filepath.Join(dir, "services", "*.caddy"))
 	text = strings.ReplaceAll(text, "/etc/caddy/http-services/*.caddy", filepath.Join(dir, "http-services", "*.caddy"))
 	text = strings.ReplaceAll(text, "/etc/caddy/portal-links/*.caddy", filepath.Join(dir, "portal-links", "*.caddy"))
@@ -288,7 +315,8 @@ func TestCaddyAdaptRoutePolicyAST(t *testing.T) {
 		`"delete":["X-Client-Cert-CN"]`,
 		`"/ingest/v1"`,
 		`"/ingest/v1/*"`,
-		`^CN=vw\\.home.example.test(,|$)`,
+		`(^|,)CN=pm\\.home\\.example\\.test(,|$)`,
+		`^CN=vw\\.home\\.example\\.test(,|$)`,
 	} {
 		if !strings.Contains(jsonText, want) {
 			t.Fatalf("adapted Caddy JSON missing %s", want)
@@ -389,6 +417,8 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", httpsPort)
 	ready := false
 	deadline := time.Now().Add(5 * time.Second)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
 	for time.Now().Before(deadline) {
 		conn, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if dialErr == nil {
@@ -397,7 +427,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			ready = true
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		<-ticker.C
 	}
 	if !ready {
 		t.Fatalf("caddy did not listen on %s in time:\n%s", addr, caddyLog.String())
@@ -468,7 +498,10 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 
 	noCertClient := newClient(nil, false)
 	vwCertClient := newClient(&pki.vwClientCert, false)
+	vwLookalikeClient := newClient(&pki.vwLookalikeCert, false)
 	pmCertClient := newClient(&pki.pmClientCert, false)
+	pmLookalikeClient := newClient(&pki.pmLookalikeCert, false)
+	pmLegacyKidClient := newClient(&pki.pmLegacyKidCert, false)
 	untrustedClient := newClient(&pki.untrustedCert, true)
 
 	// --- gw.home.example.test ---
@@ -531,6 +564,13 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			t.Fatalf("got %d Location=%q, want 302 for wrong CN cert", resp.StatusCode, loc)
 		}
 	})
+	t.Run("vw_external_lookalike_cn_cert_requires_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, vwLookalikeClient, "vw."+testSiteDomain, "/alive", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 for lookalike CN cert", resp.StatusCode, loc)
+		}
+	})
 	t.Run("vw_external_valid_jwt_allowed", func(t *testing.T) {
 		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testExternalIP, kidJWT, "")
 		if resp.StatusCode != http.StatusOK {
@@ -555,6 +595,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		}
 	})
 	t.Run("pm_ingest_valid_cert_allowed_and_forwards_cn", func(t *testing.T) {
+		wantCN := "CN=pm." + testSiteDomain
 		for _, xff := range []string{testLANIP, testExternalIP} {
 			resp, body := doReq(t, pmCertClient, "pm."+testSiteDomain, "/ingest/v1/ping", xff, "", "")
 			if resp.StatusCode != http.StatusOK {
@@ -564,8 +605,32 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			if err := json.Unmarshal([]byte(body), &echo); err != nil {
 				t.Fatalf("unmarshal upstream echo: %v", err)
 			}
-			if echo["client_cert"] != "CN=kid-phone-1" {
-				t.Fatalf("xff=%s: expected X-Client-Cert-CN=CN=kid-phone-1, got %q", xff, echo["client_cert"])
+			if echo["client_cert"] != wantCN {
+				t.Fatalf("xff=%s: expected X-Client-Cert-CN=%s, got %q", xff, wantCN, echo["client_cert"])
+			}
+		}
+	})
+	t.Run("pm_ingest_vw_cert_forbidden", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, _ := doReq(t, vwCertClient, "pm."+testSiteDomain, "/ingest/v1/ping", xff, "", "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("xff=%s: expected 403 for vw cert on pm ingest, got %d", xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("pm_ingest_legacy_kid_cert_forbidden", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, _ := doReq(t, pmLegacyKidClient, "pm."+testSiteDomain, "/ingest/v1/ping", xff, "", "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("xff=%s: expected 403 for legacy pm-kid1 cert on pm ingest, got %d", xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("pm_ingest_lookalike_cert_forbidden", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, _ := doReq(t, pmLookalikeClient, "pm."+testSiteDomain, "/ingest/v1/ping", xff, "", "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("xff=%s: expected 403 for lookalike CN cert on pm ingest, got %d", xff, resp.StatusCode)
 			}
 		}
 	})
@@ -693,6 +758,12 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		cookiesEvil := strings.Join(respEvil.Header.Values("Set-Cookie"), "\n")
 		if strings.Contains(cookiesEvil, "post_auth_redirect=") {
 			t.Fatalf("expected open redirect rejected, but Set-Cookie contained post_auth_redirect:\n%s", cookiesEvil)
+		}
+
+		respLookalike, _ := doReq(t, noCertClient, "auth."+testSiteDomain, "/?redirect_url=https://home-example.test/", testExternalIP, "", "")
+		cookiesLookalike := strings.Join(respLookalike.Header.Values("Set-Cookie"), "\n")
+		if strings.Contains(cookiesLookalike, "post_auth_redirect=") {
+			t.Fatalf("expected lookalike domain redirect rejected, but Set-Cookie contained post_auth_redirect:\n%s", cookiesLookalike)
 		}
 	})
 

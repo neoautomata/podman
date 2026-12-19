@@ -19,7 +19,8 @@ func TestBuildRunUserArgsAndSystemctlArgs(t *testing.T) {
 	args := BuildRunUserArgs(u, "podman", "ps", "--all")
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"-u vw -- env -u TMPDIR -- HOME=/home/vw",
+		"-u vw -- env -i -- PATH=" + defaultUserPath,
+		"USER=vw LOGNAME=vw HOME=/home/vw",
 		"XDG_CONFIG_HOME=/home/vw/.config",
 		"XDG_DATA_HOME=/home/vw/.local/share",
 		"XDG_CACHE_HOME=/home/vw/.cache",
@@ -76,7 +77,7 @@ func TestBuildRunUserArgsWithEnv(t *testing.T) {
 	args := buildRunUserArgs(u, []string{"FOO=bar", "BAZ=1"}, "podman", "--flag")
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"-u vw -- env -u TMPDIR -- HOME=/home/vw",
+		"-u vw -- env -i -- PATH=" + defaultUserPath + " USER=vw LOGNAME=vw HOME=/home/vw",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus FOO=bar BAZ=1 podman --flag",
 	} {
 		if !strings.Contains(joined, want) {
@@ -97,21 +98,26 @@ func TestBuildRunUserArgsExecutesEnv(t *testing.T) {
 		[]string{"PODCTL_TEST_VAR=ok"},
 		"sh",
 		"-c",
-		`printf "%s|%s|%s|%s" "${TMPDIR-unset}" "$HOME" "$XDG_RUNTIME_DIR" "$PODCTL_TEST_VAR"`,
+		`printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "${TMPDIR-unset}" "${RESTIC_PASSWORD-unset}" "${SSH_AUTH_SOCK-unset}" "${SUDO_USER-unset}" "$USER" "$LOGNAME" "$HOME" "$XDG_RUNTIME_DIR" "$PODCTL_TEST_VAR"`,
 	)
 	if len(runArgs) < 4 || runArgs[3] != "env" {
 		t.Fatalf("unexpected runuser args prefix: %v", runArgs)
 	}
 	res, err := r.Run(
 		context.Background(),
-		RunOptions{Env: []string{"TMPDIR=/tmp/stale"}},
+		RunOptions{Env: []string{
+			"TMPDIR=/tmp/stale",
+			"RESTIC_PASSWORD=topsecret",
+			"SSH_AUTH_SOCK=/tmp/root-agent.sock",
+			"SUDO_USER=root",
+		}},
 		runArgs[3],
 		runArgs[4:]...,
 	)
 	if err != nil {
 		t.Fatalf("real env execution failed: %v", err)
 	}
-	want := "unset|" + homeDir + "|/run/user/1001|ok"
+	want := "unset|unset|unset|unset|vw|vw|" + homeDir + "|/run/user/1001|ok"
 	if res.Stdout != want {
 		t.Fatalf("unexpected env output: got %q, want %q", res.Stdout, want)
 	}
@@ -263,6 +269,71 @@ func TestOSRunnerRunCancelsProcessGroup(t *testing.T) {
 	// Ignore SIGKILL errors because the child may have already exited and the test fails next.
 	_ = syscall.Kill(childPID, syscall.SIGKILL)
 	t.Fatalf("grandchild process %d remained alive after context cancellation", childPID)
+}
+
+func TestOSRunnerRunSigkillsTermIgnoringGrandchild(t *testing.T) {
+	r := NewOSRunner()
+	pidFile := filepath.Join(t.TempDir(), "grandchild-term-ignore.pid")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(
+			ctx,
+			RunOptions{},
+			"sh",
+			"-c",
+			`(trap '' TERM; exec sleep 30) & printf "%d" "$!" > "$1"; wait`,
+			"_",
+			pidFile,
+		)
+		done <- err
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(pidFile)
+		if err == nil && len(raw) > 0 {
+			parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if parseErr == nil && parsed > 0 {
+				childPID = parsed
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if childPID == 0 {
+		cancel()
+		t.Fatal("timed out waiting for grandchild PID")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after context cancellation")
+		}
+	case <-time.After(6 * time.Second):
+		// Ignore SIGKILL error during test timeout cleanup.
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatal("timed out waiting for cancelled Run to return")
+	}
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Ignore SIGKILL errors because the child may have already exited and the test fails next.
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("TERM-ignoring grandchild process %d remained alive after context cancellation", childPID)
 }
 
 func TestOSRunnerRunAsUserDefaultsDirToHome(t *testing.T) {

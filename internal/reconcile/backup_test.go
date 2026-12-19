@@ -34,12 +34,16 @@ type resticDropInSchema struct {
 			SQLiteBinary  string `toml:"sqlite_binary"`
 		} `toml:"sqlite"`
 		Pre []struct {
-			Name    string `toml:"name"`
-			Command string `toml:"command"`
+			Name    string   `toml:"name"`
+			Command string   `toml:"command"`
+			Args    []string `toml:"args"`
+			Timeout string   `toml:"timeout"`
 		} `toml:"pre"`
 		Post []struct {
-			Name    string `toml:"name"`
-			Command string `toml:"command"`
+			Name    string   `toml:"name"`
+			Command string   `toml:"command"`
+			Args    []string `toml:"args"`
+			Timeout string   `toml:"timeout"`
 		} `toml:"post"`
 	} `toml:"hooks"`
 }
@@ -106,6 +110,61 @@ func TestRenderResticDropInForRealStacks(t *testing.T) {
 	if !strings.Contains(string(vwRaw), "/home/vw/.local/share/containers/storage/volumes/vw-data/_data/db.sqlite3*") {
 		t.Fatalf("vw drop-in missing raw db.sqlite3* exclude:\n%s", vwRaw)
 	}
+
+	pm := stacks["pm"]
+	if pm == nil || !pm.Backup.Enabled {
+		t.Fatal("expected pm stack with backup.enabled = true")
+	}
+	pmRaw, pmDirs := RenderResticDropIn(pm, execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: "/home/pm"}, "")
+	if len(pmDirs) != 1 || pmDirs[0] != "/var/local/podctl-backups/pm" {
+		t.Fatalf("unexpected pm backup dirs: %v", pmDirs)
+	}
+	var pmDrop resticDropInSchema
+	md, err = toml.Decode(string(pmRaw), &pmDrop)
+	if err != nil {
+		t.Fatalf("decode pm drop-in TOML: %v\n%s", err, pmRaw)
+	}
+	if len(md.Undecoded()) > 0 {
+		t.Fatalf("pm drop-in has unknown keys for restic-ops: %v", md.Undecoded())
+	}
+	if len(pmDrop.Hooks.SQLite) != 1 || pmDrop.Hooks.SQLite[0].Name != "phonemon" {
+		t.Fatalf("unexpected pm sqlite hooks: %+v", pmDrop.Hooks.SQLite)
+	}
+	if pmDrop.Hooks.SQLite[0].SourceDB != "/home/pm/.local/share/containers/storage/volumes/pm-data/_data/phonemon.db" {
+		t.Fatalf("unexpected pm sqlite source_db: %q", pmDrop.Hooks.SQLite[0].SourceDB)
+	}
+	if !strings.Contains(string(pmRaw), "/home/pm/.local/share/containers/storage/volumes/pm-data/_data/phonemon.db*") {
+		t.Fatalf("pm drop-in missing raw phonemon.db* exclude:\n%s", pmRaw)
+	}
+
+	iot := stacks["iot"]
+	if iot == nil || !iot.Backup.Enabled {
+		t.Fatal("expected iot stack with backup.enabled = true")
+	}
+	iotRaw, iotDirs := RenderResticDropIn(iot, execx.TargetUser{Name: "iot", UID: 1004, GID: 1004, Home: "/home/iot"}, "")
+	if len(iotDirs) != 0 {
+		t.Fatalf("expected no sqlite backup dirs for iot, got %v", iotDirs)
+	}
+	var iotDrop resticDropInSchema
+	md, err = toml.Decode(string(iotRaw), &iotDrop)
+	if err != nil {
+		t.Fatalf("decode iot drop-in TOML: %v\n%s", err, iotRaw)
+	}
+	if len(md.Undecoded()) > 0 {
+		t.Fatalf("iot drop-in has unknown keys for restic-ops: %v", md.Undecoded())
+	}
+	iotText := string(iotRaw)
+	for _, want := range []string{
+		"/home/iot/.local/share/containers/storage/volumes/iot-mqtt-data/_data",
+		"/home/iot/.local/share/containers/storage/volumes/iot-z2m-data/_data",
+		"/home/iot/.local/share/containers/storage/volumes/iot-ts-state/_data",
+		"/home/iot/config",
+		"/home/iot/.local/share/containers/storage/volumes/iot-z2m-data/_data/log/**",
+	} {
+		if !strings.Contains(iotText, want) {
+			t.Fatalf("iot drop-in missing %q:\n%s", want, iotText)
+		}
+	}
 }
 
 func TestApplyAndRemoveBackupDropIn(t *testing.T) {
@@ -138,6 +197,7 @@ name = "app-db"
 volume = "app-data"
 db_path = "app.db"
 backup_dir = "`+backupOutDir+`"
+file_prefix = "backup-"
 retention_days = 7
 `)
 
@@ -251,6 +311,7 @@ name = "app-db"
 volume = "app-data"
 db_path = "app.db"
 backup_dir = "`+backupOutDir+`"
+file_prefix = "backup-"
 `)
 
 	tmp := t.TempDir()
@@ -323,6 +384,7 @@ name = "app-db"
 volume = "app-data"
 db_path = "app.db"
 backup_dir = "` + backupOutDir + `"
+file_prefix = "backup-"
 `
 	}
 	writeBackupTestFile(t, filepath.Join(stDir, "stack.toml"), `
@@ -545,9 +607,21 @@ func TestRenderResticDropInRootful(t *testing.T) {
 			Enabled: true,
 			Volumes: []string{"app-data"},
 			SQLite: []config.BackupSQLiteSpec{{
-				Name:   "app-db",
-				Volume: "app-data",
-				DBPath: "app.db",
+				Name:       "app-db",
+				Volume:     "app-data",
+				DBPath:     "app.db",
+				FilePrefix: "backup-",
+			}},
+			Pre: []config.BackupHookSpec{{
+				Name:    "pre-flush",
+				Command: "/usr/bin/sync",
+				Args:    []string{"-f", "/var/lib/app"},
+				Timeout: "15s",
+			}},
+			Post: []config.BackupHookSpec{{
+				Name:    "post-mark",
+				Command: "/usr/bin/true",
+				Timeout: "5s",
 			}},
 		},
 	}
@@ -563,6 +637,12 @@ func TestRenderResticDropInRootful(t *testing.T) {
 	}
 	if len(md.Undecoded()) > 0 {
 		t.Fatalf("rootful drop-in has unknown keys: %v", md.Undecoded())
+	}
+	if len(parsed.Hooks.Pre) != 1 || parsed.Hooks.Pre[0].Timeout != "15s" || len(parsed.Hooks.Pre[0].Args) != 2 || parsed.Hooks.Pre[0].Args[0] != "-f" {
+		t.Fatalf("unexpected pre hooks: %+v", parsed.Hooks.Pre)
+	}
+	if len(parsed.Hooks.Post) != 1 || parsed.Hooks.Post[0].Timeout != "5s" {
+		t.Fatalf("unexpected post hooks: %+v", parsed.Hooks.Post)
 	}
 	text := string(raw)
 	for _, want := range []string{
@@ -625,5 +705,85 @@ func TestApplyBackupRejectsSymlinkBackupDir(t *testing.T) {
 	dropInPath := filepath.Join(resticDir, "podctl-app.toml")
 	if _, statErr := os.Stat(dropInPath); !os.IsNotExist(statErr) {
 		t.Fatalf("drop-in %s must not be written when backup_dir is a symlink", dropInPath)
+	}
+}
+
+func TestValidateResticDropInUsesCustomConfigPath(t *testing.T) {
+	_, stacks := setupBackupTestStack(t, "")
+	tmp := t.TempDir()
+	resticDir := filepath.Join(tmp, "restic", "conf.d")
+	if err := os.MkdirAll(resticDir, 0o755); err != nil {
+		t.Fatalf("mkdir resticDir: %v", err)
+	}
+	customCfg := filepath.Join(tmp, "custom-restic.toml")
+	writeBackupTestFile(t, customCfg, "# custom restic-ops config\n")
+
+	runner := newMockReconcileRunner(filepath.Join(tmp, "homes"))
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: state.NewStore(filepath.Join(tmp, "state")),
+		Out:        &bytes.Buffer{},
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:          "/usr/local/bin/podctl",
+		VarsPath:         filepath.Join(tmp, "vars.toml"),
+		SystemdDir:       filepath.Join(tmp, "systemd"),
+		ResticConfDir:    resticDir,
+		ResticConfigPath: customCfg,
+	}); err != nil {
+		t.Fatalf("Apply with custom ResticConfigPath failed: %v", err)
+	}
+
+	wantCall := "[root] restic-ops --config " + customCfg + " inspect --has-dropin podctl-app.toml"
+	found := false
+	for _, c := range runner.calls {
+		if c == wantCall {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected %q in calls, got:\n%s", wantCall, strings.Join(runner.calls, "\n"))
+	}
+}
+
+func TestValidateResticDropInWarnsWhenConfigMissing(t *testing.T) {
+	_, stacks := setupBackupTestStack(t, "")
+	tmp := t.TempDir()
+	resticDir := filepath.Join(tmp, "restic", "conf.d")
+	if err := os.MkdirAll(resticDir, 0o755); err != nil {
+		t.Fatalf("mkdir resticDir: %v", err)
+	}
+
+	var out bytes.Buffer
+	runner := newMockReconcileRunner(filepath.Join(tmp, "homes"))
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: state.NewStore(filepath.Join(tmp, "state")),
+		Out:        &out,
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+		BinPath:       "/usr/local/bin/podctl",
+		VarsPath:      filepath.Join(tmp, "vars.toml"),
+		SystemdDir:    filepath.Join(tmp, "systemd"),
+		ResticConfDir: resticDir,
+	}); err != nil {
+		t.Fatalf("Apply with missing restic config failed: %v", err)
+	}
+
+	if !strings.Contains(out.String(), "[WARN] Skipping restic-ops drop-in validation for app") {
+		t.Fatalf("expected [WARN] when restic config.toml is missing, got:\n%s", out.String())
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -24,6 +25,7 @@ const (
 	DefaultStateDir      = "/var/lib/podctl/state"
 	DefaultBinPath       = "/usr/local/bin/podctl"
 	DefaultResticConfDir = "/etc/restic/conf.d"
+	DefaultBackupBaseDir = "/var/local/podctl-backups"
 	// MaxMinAgeDays caps update.min_age_days at 100 years to prevent time.Duration overflow.
 	MaxMinAgeDays = 36500
 )
@@ -39,11 +41,12 @@ var (
 
 // HostConfig stores host-local paths outside the public repository.
 type HostConfig struct {
-	RepoPath      string `toml:"repo_path"`
-	StateDir      string `toml:"state_dir"`
-	VarsPath      string `toml:"vars_path"`
-	BinPath       string `toml:"bin_path"`
-	ResticConfDir string `toml:"restic_conf_dir"`
+	RepoPath         string `toml:"repo_path"`
+	StateDir         string `toml:"state_dir"`
+	VarsPath         string `toml:"vars_path"`
+	BinPath          string `toml:"bin_path"`
+	ResticConfDir    string `toml:"restic_conf_dir"`
+	ResticConfigPath string `toml:"restic_config_path"`
 }
 
 // HostVars stores non-secret host-specific template values outside the repository.
@@ -160,8 +163,10 @@ type BackupSQLiteSpec struct {
 
 // BackupHookSpec declares a custom pre-backup or post-backup command hook.
 type BackupHookSpec struct {
-	Name    string `toml:"name"`
-	Command string `toml:"command"`
+	Name    string   `toml:"name"`
+	Command string   `toml:"command"`
+	Args    []string `toml:"args"`
+	Timeout string   `toml:"timeout"`
 }
 
 // BackupSpec configures file-based restic-ops conf.d backup integration for a stack.
@@ -243,10 +248,16 @@ func validateHostConfig(cfg HostConfig) error {
 		{"vars_path", cfg.VarsPath},
 		{"bin_path", cfg.BinPath},
 		{"restic_conf_dir", cfg.ResticConfDir},
+		{"restic_config_path", cfg.ResticConfigPath},
 	}
 	for _, f := range fields {
 		if strings.ContainsAny(f.value, "\n\r\x00") {
 			return fmt.Errorf("host config %s contains a control character", f.name)
+		}
+	}
+	if cfg.ResticConfigPath != "" {
+		if err := validateAbsoluteCleanPath(cfg.ResticConfigPath); err != nil {
+			return fmt.Errorf("host config restic_config_path: %w", err)
 		}
 	}
 	return nil
@@ -287,6 +298,12 @@ func LoadHostConfig(path string) (HostConfig, error) {
 		cfg.ResticConfDir = DefaultResticConfDir
 	} else {
 		cfg.ResticConfDir = filepath.Clean(cfg.ResticConfDir)
+	}
+	if cfg.ResticConfigPath != "" {
+		if err := validateAbsoluteCleanPath(cfg.ResticConfigPath); err != nil {
+			return cfg, fmt.Errorf("host config restic_config_path: %w", err)
+		}
+		cfg.ResticConfigPath = filepath.Clean(cfg.ResticConfigPath)
 	}
 	if err := validateHostConfig(cfg); err != nil {
 		return cfg, err
@@ -906,6 +923,10 @@ func TopologicalOrder(stacks map[string]*Stack, filter []string) ([]*Stack, erro
 		}
 	}
 
+	if err := validateCrossStackBackups(stacks, allNames); err != nil {
+		return nil, err
+	}
+
 	const (
 		unvisited = 0
 		visiting  = 1
@@ -1066,6 +1087,9 @@ func (s *Stack) validateBackup() error {
 		if sq.RetentionDays != nil && *sq.RetentionDays < 0 {
 			return fmt.Errorf("backup.sqlite %q retention_days must be non-negative", sq.Name)
 		}
+		if strings.TrimSpace(sq.FilePrefix) == "" {
+			return fmt.Errorf("backup.sqlite %q requires a non-empty file_prefix", sq.Name)
+		}
 		if hasControlChars(sq.DBPath) || hasControlChars(sq.FilePrefix) || hasControlChars(sq.FileSuffix) || hasControlChars(sq.SQLiteBinary) {
 			return fmt.Errorf("backup.sqlite %q contains control characters", sq.Name)
 		}
@@ -1074,6 +1098,12 @@ func (s *Stack) validateBackup() error {
 		}
 		if strings.Contains(sq.FileSuffix, "/") || strings.Contains(sq.FileSuffix, "..") {
 			return fmt.Errorf("backup.sqlite %q file_suffix must not contain slashes or parent traversal", sq.Name)
+		}
+		if strings.ContainsAny(sq.FilePrefix, ":*?") {
+			return fmt.Errorf("backup.sqlite %q file_prefix must not contain ':', '*', or '?'", sq.Name)
+		}
+		if strings.ContainsAny(sq.FileSuffix, ":*?") {
+			return fmt.Errorf("backup.sqlite %q file_suffix must not contain ':', '*', or '?'", sq.Name)
 		}
 	}
 
@@ -1102,6 +1132,76 @@ func validateBackupHooks(field string, hooks []BackupHookSpec) error {
 		seen[h.Name] = struct{}{}
 		if strings.TrimSpace(h.Command) == "" || hasControlChars(h.Command) {
 			return fmt.Errorf("%s hook %q requires a valid command", field, h.Name)
+		}
+		for _, arg := range h.Args {
+			if hasControlChars(arg) {
+				return fmt.Errorf("%s hook %q args contain control characters", field, h.Name)
+			}
+		}
+		if h.Timeout != "" {
+			if hasControlChars(h.Timeout) {
+				return fmt.Errorf("%s hook %q timeout contains control characters", field, h.Name)
+			}
+			d, err := time.ParseDuration(h.Timeout)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("%s hook %q timeout must be a positive duration", field, h.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func validateCrossStackBackups(stacks map[string]*Stack, sortedNames []string) error {
+	type sqliteOutputKey struct {
+		backupDir  string
+		filePrefix string
+		fileSuffix string
+	}
+	seenSQLiteNames := make(map[string]string)
+	seenSQLiteOutputs := make(map[sqliteOutputKey]string)
+	seenPreNames := make(map[string]string)
+	seenPostNames := make(map[string]string)
+
+	for _, name := range sortedNames {
+		st := stacks[name]
+		if !st.Backup.Enabled {
+			continue
+		}
+		for _, sq := range st.Backup.SQLite {
+			if prev, dup := seenSQLiteNames[sq.Name]; dup {
+				return fmt.Errorf("backup.sqlite hook name collision for %q between stacks %s and %s", sq.Name, prev, st.Name)
+			}
+			seenSQLiteNames[sq.Name] = st.Name
+
+			backupDir := sq.BackupDir
+			if backupDir == "" {
+				backupDir = filepath.Join(DefaultBackupBaseDir, st.Name)
+			} else {
+				backupDir = filepath.Clean(backupDir)
+			}
+			outKey := sqliteOutputKey{
+				backupDir:  backupDir,
+				filePrefix: sq.FilePrefix,
+				fileSuffix: sq.FileSuffix,
+			}
+			owner := st.Name + "/" + sq.Name
+			if prev, dup := seenSQLiteOutputs[outKey]; dup {
+				return fmt.Errorf("backup.sqlite output pattern collision for (%s, %q, %q) between %s and %s",
+					outKey.backupDir, outKey.filePrefix, outKey.fileSuffix, prev, owner)
+			}
+			seenSQLiteOutputs[outKey] = owner
+		}
+		for _, h := range st.Backup.Pre {
+			if prev, dup := seenPreNames[h.Name]; dup {
+				return fmt.Errorf("backup.pre hook name collision for %q between stacks %s and %s", h.Name, prev, st.Name)
+			}
+			seenPreNames[h.Name] = st.Name
+		}
+		for _, h := range st.Backup.Post {
+			if prev, dup := seenPostNames[h.Name]; dup {
+				return fmt.Errorf("backup.post hook name collision for %q between stacks %s and %s", h.Name, prev, st.Name)
+			}
+			seenPostNames[h.Name] = st.Name
 		}
 	}
 	return nil

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
@@ -30,6 +31,7 @@ const (
 	unprivPortProcPath   = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 	globalUpdateService  = "podctl-update.service"
 	globalUpdateTimer    = "podctl-update.timer"
+	rollbackTimeout      = 30 * time.Second
 )
 
 var rootTargetUser = execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
@@ -98,6 +100,7 @@ type Options struct {
 	UnprivPortProcFs string
 	NftablesDir      string
 	ResticConfDir    string
+	ResticConfigPath string
 	BackupBaseDir    string
 }
 
@@ -379,7 +382,7 @@ func (e *Engine) applyStack(
 		systemUnitsChanged = true
 	}
 
-	if err := e.applyBackupDropIn(ctx, st, user, resticConfDir, opts.BackupBaseDir, opts.DryRun, &managed, report); err != nil {
+	if err := e.applyBackupDropIn(ctx, st, user, resticConfDir, opts.ResticConfigPath, opts.BackupBaseDir, opts.DryRun, &managed, report); err != nil {
 		return stackApplyResult{}, err
 	}
 
@@ -1056,13 +1059,15 @@ func (e *Engine) validateAndReloadReceivers(
 }
 
 func (e *Engine) revertDrops(ctx context.Context, tracker *dropTracker) {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
 	for i := len(tracker.mutations) - 1; i >= 0; i-- {
 		b := tracker.mutations[i].backup
 		if b.existed {
-			if _, rbErr := fsutil.WriteFileAsUser(ctx, e.Runner, b.owner, b.path, b.content, b.perm); rbErr != nil {
+			if _, rbErr := fsutil.WriteFileAsUser(rbCtx, e.Runner, b.owner, b.path, b.content, b.perm); rbErr != nil {
 				e.logf("[ERROR] Revert restore failed for %s: %v\n", b.path, rbErr)
 			}
-		} else if rbErr := fsutil.RemoveFileAsUser(ctx, e.Runner, b.owner, b.path); rbErr != nil {
+		} else if rbErr := fsutil.RemoveFileAsUser(rbCtx, e.Runner, b.owner, b.path); rbErr != nil {
 			e.logf("[ERROR] Revert removal failed for %s: %v\n", b.path, rbErr)
 		}
 	}
@@ -1202,8 +1207,18 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 
 func (e *Engine) ensureSecrets(ctx context.Context, st *config.Stack, user execx.TargetUser) error {
 	for _, sec := range st.Secrets {
-		if _, err := e.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "secret", "inspect", "--", sec.Name); err == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		res, inspectErr := e.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "secret", "inspect", "--", sec.Name)
+		if inspectErr == nil {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !isSecretNotFound(res) {
+			return fmt.Errorf("inspect secret %s for %s: %w", sec.Name, st.Name, inspectErr)
 		}
 		val, err := e.promptValidated(ctx, sec.Name, sec.Prompt, sec.Sensitive, sec.Pattern)
 		if err != nil {
@@ -1219,6 +1234,14 @@ func (e *Engine) ensureSecrets(ctx context.Context, st *config.Stack, user execx
 		e.logf("[INFO] Created secret %s for %s\n", sec.Name, st.Name)
 	}
 	return nil
+}
+
+func isSecretNotFound(res execx.Result) bool {
+	if res.ExitCode != 1 && res.ExitCode != 125 {
+		return false
+	}
+	msg := strings.ToLower(res.Stderr + " " + res.Stdout)
+	return strings.Contains(msg, "no such secret") || strings.Contains(msg, "not found")
 }
 
 func (e *Engine) promptValidated(ctx context.Context, name, label string, sensitive bool, pattern string) (string, error) {

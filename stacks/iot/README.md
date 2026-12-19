@@ -28,6 +28,10 @@ Store the host adapter path (for example `/dev/serial/by-id/usb-...`) when `podc
 | `mqtt.{$SITE_DOMAIN}` | No Caddy auth                     | Google auth (`google_auth_admin`) | Mosquitto username and password       |
 | `z2m.{$SITE_DOMAIN}`  | Google auth (`google_auth_admin`) | Google auth (`google_auth_admin`) | None (Caddy `google_auth_admin` only) |
 
+> [!IMPORTANT]
+> `iot-ts.container` advertises `tag:iot`.
+> Restrict `tag:iot:8085` strictly to `tag:gw` in your Tailscale ACL policy so tailnet peers cannot reach the unauthenticated Zigbee2MQTT web frontend directly.
+
 ## Deployment and Mosquitto Passwords
 
 Apply `gw` first. Next, stage `iot` before starting it so you can initialize the Mosquitto password file or import existing volume data:

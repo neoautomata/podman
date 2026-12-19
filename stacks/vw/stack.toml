@@ -28,11 +28,17 @@ prompt = "VaultWarden public URL (for example https://vw.home.example.com)"
 sensitive = false
 pattern = '^https?://[^[:space:]/]+(/[^[:space:]]*)?$'
 
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+pattern = '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+
 [[drops]]
 target_stack = "gw"
 slot = "services"
 filename = "vw.caddy"
-src = "drops/vw.caddy"
+src = "drops/vw.caddy.tmpl"
 
 [[drops]]
 target_stack = "gw"

@@ -113,7 +113,7 @@ _podctl_completions() {
       continue
     fi
     case "$cmd:$w" in
-      apply:--update-mode|diff:--update-mode|sync:--branch|logs:-n|logs:--since|update:--min-age-days)
+      apply:--update-mode|diff:--update-mode|sync:--branch|logs:-n|logs:--since|update:--min-age-days|update:--pull-timeout|update:--build-timeout)
         i=$((i + 2))
         continue
         ;;
@@ -183,10 +183,8 @@ _podctl_completions() {
         mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
         return 0
       fi
-      if [[ ${#pos[@]} -eq 0 ]]; then
-        stacks="$(_podctl_complete_dynamic stacks)"
-        mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
-      fi
+      stacks="$(_podctl_complete_dynamic stacks)"
+      mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
       ;;
     logs)
       if [[ "$prev" == "-n" || "$prev" == "--since" ]]; then
@@ -254,11 +252,11 @@ _podctl_completions() {
       fi
       ;;
     update)
-      if [[ "$prev" == "--min-age-days" ]]; then
+      if [[ "$prev" == "--min-age-days" || "$prev" == "--pull-timeout" || "$prev" == "--build-timeout" ]]; then
         return 0
       fi
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "--min-age-days --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "--min-age-days --pull-timeout --build-timeout --help" -- "$cur")
         return 0
       fi
       if [[ ${#pos[@]} -eq 0 ]]; then

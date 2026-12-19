@@ -375,7 +375,7 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg c
 	case "volume":
 		return a.runVolumeCmd(ctx, args, hostCfg, flt)
 	case "update":
-		return a.runUpdateCmd(ctx, args, hostCfg, prov, gopts.jsonOut)
+		return a.runUpdateCmd(ctx, args, hostCfg, prov, store, gopts.jsonOut)
 	case "doctor":
 		return a.runDoctorCmd(ctx, args, flt, gopts.jsonOut)
 	case "__complete":
@@ -399,13 +399,14 @@ func (a *App) runApplyCmd(ctx context.Context, cmd string, args []string, hostCf
 		return err
 	}
 	report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
-		DryRun:         *dryRun || cmd == "diff",
-		NoStart:        *noStart,
-		AllowRootful:   *allowRootful,
-		UpdateModeOver: *updateMode,
-		BinPath:        hostCfg.BinPath,
-		VarsPath:       hostCfg.VarsPath,
-		ResticConfDir:  hostCfg.ResticConfDir,
+		DryRun:           *dryRun || cmd == "diff",
+		NoStart:          *noStart,
+		AllowRootful:     *allowRootful,
+		UpdateModeOver:   *updateMode,
+		BinPath:          hostCfg.BinPath,
+		VarsPath:         hostCfg.VarsPath,
+		ResticConfDir:    hostCfg.ResticConfDir,
+		ResticConfigPath: hostCfg.ResticConfigPath,
 	})
 	if err != nil {
 		return err
@@ -478,10 +479,11 @@ func (a *App) runSyncCmd(ctx context.Context, args []string, hostCfg config.Host
 		return err
 	}
 	report, err := eng.Apply(ctx, stacks, fs.Args(), reconcile.Options{
-		AllowRootful:  *allowRootful,
-		BinPath:       hostCfg.BinPath,
-		VarsPath:      hostCfg.VarsPath,
-		ResticConfDir: hostCfg.ResticConfDir,
+		AllowRootful:     *allowRootful,
+		BinPath:          hostCfg.BinPath,
+		VarsPath:         hostCfg.VarsPath,
+		ResticConfDir:    hostCfg.ResticConfDir,
+		ResticConfigPath: hostCfg.ResticConfigPath,
 	})
 	if err != nil {
 		return err
@@ -765,7 +767,7 @@ func (a *App) runVolumeCmd(ctx context.Context, args []string, hostCfg config.Ho
 	return flt.VolumeImport(ctx, st, subFS.Arg(1), subFS.Arg(2))
 }
 
-func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, jsonOut bool) error {
+func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, store *state.Store, jsonOut bool) error {
 	topFS := a.newFlagSet("update", "podctl update <check|run> [--min-age-days N] [stack...]")
 	if err := topFS.Parse(args); err != nil {
 		return err
@@ -827,9 +829,20 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 	allResults := make([]updater.Result, 0)
 	var errs []error
 
+	explicitFilter := len(fs.Args()) > 0
 	for _, st := range ordered {
 		if !st.Update.HasUpdateTargets() {
 			continue
+		}
+		if !explicitFilter {
+			stState, stateErr := store.Load(st.Name)
+			if stateErr != nil {
+				errs = append(errs, stateErr)
+				continue
+			}
+			if stState == nil || stState.UpdateMode != "delayed" {
+				continue
+			}
 		}
 		var user execx.TargetUser
 		if st.Rootful {

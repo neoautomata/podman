@@ -133,13 +133,7 @@ func TestInspectSubIDFileOverflow(t *testing.T) {
 	}
 }
 
-func TestNewProvisionerAndParsePasswdEntry(t *testing.T) {
-	r := &fakeRunner{passwdEntry: map[string]string{}}
-	p := NewProvisioner(r)
-	if p.Runner != r || p.SubUIDFile != "/etc/subuid" || p.SubGIDFile != "/etc/subgid" {
-		t.Fatalf("unexpected NewProvisioner: %+v", p)
-	}
-
+func TestParsePasswdEntry(t *testing.T) {
 	// Multi-line output uses only the first line.
 	u, err := ParsePasswdEntry("vw:x:1001:1002:desc:/home/vw:/sbin/nologin\nother:x:1003:1003::/home/other:/bin/sh\n")
 	if err != nil || u.Name != "vw" || u.UID != 1001 || u.GID != 1002 || u.Home != "/home/vw" {

@@ -24,7 +24,7 @@ Key design choices:
 - **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `gw`'s `services` and `portal_links`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
 - **File-based `restic-ops` backups**: Stacks with `[backup]` generate `/etc/restic/conf.d/podctl-<stack>.toml` drop-ins that target volume `_data` directories directly. Each drop-in excludes ephemeral Podman storage and configures online SQLite snapshot hooks.
 - **Mixed-network topologies**: `podctl` supports both shared `.pod` stacks and multi-network stacks with `Internal=true` networks for internet-isolated containers.
-- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
+- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. When invoked without stack arguments, `podctl update run` updates only installed stacks whose persisted `update_mode` is `delayed`. Source builds without `base_image` pass `--pull=newer` to `podman build`. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
 
 ## Prerequisites
 
@@ -112,6 +112,7 @@ Stacks exposed through `gw` can protect routes with four authentication patterns
 ## Security Model
 
 - **Rootless isolation**: Stacks run under unprivileged user accounts by default. Installing a stack under `root` requires `rootful = true` in `stack.toml` and `--rootful` on the CLI.
+- **Isolated `runuser` environment**: `podctl` runs per-stack commands via `runuser` with `env -i` and an allowlisted user and XDG environment. Root environment variables and secrets do not leak to stack users.
 - **Symlink confinement**: `podctl` rejects symlink or non-directory ancestor paths before creating, updating, or removing files.
 - **Secret streaming**: Secrets stream over standard input to `podman secret create` and never appear in process arguments or unit files.
 - **Cross-stack trust boundary**: One stack user cannot read or write another stack user's home directory. `podctl` renders snippets from the trusted repository and writes them as the receiving user.

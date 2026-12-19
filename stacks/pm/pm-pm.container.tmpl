@@ -26,9 +26,10 @@ Environment=PHONEMON_INGEST_PREFIX=/ingest/v1
 Environment=PHONEMON_CERT_HEADER=X-Client-Cert-CN
 Environment=PHONEMON_REQUIRE_CERT_HEADER=true
 Environment=PHONEMON_REQUIRE_DEVICE_SIG=true
+Environment=PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,{{.HostVars.gw_tailscale_ip}}/32
 
 # Health
-HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8080/ || exit 1
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8080/healthz || exit 1
 HealthInterval=30s
 HealthTimeout=5s
 HealthRetries=3

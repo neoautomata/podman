@@ -9,7 +9,7 @@ units = [
   "pm-ts-state.volume",
   "pm-data.volume",
   "pm-ts.container",
-  "pm-pm.container",
+  "pm-pm.container.tmpl",
 ]
 
 [[secrets]]
@@ -23,11 +23,23 @@ prompt = "Absolute path to local phone_mon repository"
 sensitive = false
 pattern = '^/[^[:cntrl:]]+$'
 
+[[host_vars]]
+name = "gw_tailscale_ip"
+prompt = "Gateway Tailscale IPv4 address (for example 100.64.0.10)"
+sensitive = false
+pattern = '^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$'
+
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+pattern = '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+
 [[drops]]
 target_stack = "gw"
 slot = "services"
 filename = "pm.caddy"
-src = "drops/pm.caddy"
+src = "drops/pm.caddy.tmpl"
 
 [[drops]]
 target_stack = "gw"

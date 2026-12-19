@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,9 +23,61 @@ func TestCompletionBashCommand(t *testing.T) {
 		"_podctl_completions()",
 		"_podctl_complete_dynamic()",
 		"complete -F _podctl_completions podctl",
+		"update:--pull-timeout|update:--build-timeout",
+		"--min-age-days --pull-timeout --build-timeout --help",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("completion script missing %q", want)
+		}
+	}
+
+	// Execute the bash completion function to verify update flags and multi-stack control completion.
+	bashBin, lookErr := exec.LookPath("bash")
+	if lookErr == nil {
+		scriptPath := filepath.Join(t.TempDir(), "podctl.bash")
+		writeTestFile(t, scriptPath, script)
+		bashCases := []struct {
+			name   string
+			invoke string
+			want   string
+		}{
+			{
+				name:   "update flag completion includes pull and build timeouts",
+				invoke: `COMP_WORDS=(podctl update run --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--pull-timeout",
+			},
+			{
+				name:   "update after --pull-timeout value completes stack names",
+				invoke: `COMP_WORDS=(podctl update run --pull-timeout 5m ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw",
+			},
+			{
+				name:   "update value position after --build-timeout returns empty",
+				invoke: `COMP_WORDS=(podctl update run --build-timeout ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "restart completes second stack argument",
+				invoke: `COMP_WORDS=(podctl restart gw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw",
+			},
+		}
+		for _, tc := range bashCases {
+			t.Run(tc.name, func(t *testing.T) {
+				harness := `source "$1"; _podctl_complete_dynamic() { printf 'gw\nvw\n'; }; ` + tc.invoke
+				out, err := exec.Command(bashBin, "-c", harness, "_", scriptPath).CombinedOutput()
+				if err != nil {
+					t.Fatalf("bash completion harness failed: %v\n%s", err, out)
+				}
+				got := strings.TrimSpace(string(out))
+				if tc.want == "" {
+					if got != "" {
+						t.Fatalf("expected empty completion, got %q", got)
+					}
+				} else if !strings.Contains(got, tc.want) {
+					t.Fatalf("expected %q in completion output %q", tc.want, got)
+				}
+			})
 		}
 	}
 

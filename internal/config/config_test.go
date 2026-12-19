@@ -742,10 +742,18 @@ func TestValidateBackup(t *testing.T) {
 				IncludeConfig: true,
 				Excludes:      []string{"app-data:tmp/**", "app-data:db.sqlite3*"},
 				SQLite: []BackupSQLiteSpec{{
-					Name:      "appdb",
-					Volume:    "app-data",
-					DBPath:    "db.sqlite3",
-					BackupDir: "/var/local/podctl-backups/app",
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					BackupDir:  "/var/local/podctl-backups/app",
+					FilePrefix: "backup-",
+					FileSuffix: ".sqlite3",
+				}},
+				Pre: []BackupHookSpec{{
+					Name:    "pre1",
+					Command: "/usr/bin/true",
+					Args:    []string{"--flag", "val"},
+					Timeout: "30s",
 				}},
 			},
 		},
@@ -821,11 +829,64 @@ func TestValidateBackup(t *testing.T) {
 			backup: BackupSpec{
 				Enabled: true,
 				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "backup-",
+				}},
+			},
+		},
+		{
+			name: "sqlite missing file_prefix",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
 					Name:   "appdb",
 					Volume: "app-data",
 					DBPath: "db.sqlite3",
 				}},
 			},
+			wantErr: "requires a non-empty file_prefix",
+		},
+		{
+			name: "sqlite file_prefix with colon",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "backup:",
+				}},
+			},
+			wantErr: "file_prefix must not contain ':', '*', or '?'",
+		},
+		{
+			name: "sqlite file_prefix with glob star",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "backup-*",
+				}},
+			},
+			wantErr: "file_prefix must not contain ':', '*', or '?'",
+		},
+		{
+			name: "sqlite file_suffix with question mark",
+			backup: BackupSpec{
+				Enabled: true,
+				SQLite: []BackupSQLiteSpec{{
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db.sqlite3",
+					FilePrefix: "backup-",
+					FileSuffix: ".db?",
+				}},
+			},
+			wantErr: "file_suffix must not contain ':', '*', or '?'",
 		},
 		{
 			name: "sqlite undeclared volume",
@@ -861,9 +922,10 @@ func TestValidateBackup(t *testing.T) {
 			backup: BackupSpec{
 				Enabled: true,
 				SQLite: []BackupSQLiteSpec{{
-					Name:   "appdb",
-					Volume: "app-data",
-					DBPath: "db\x7f.sqlite3",
+					Name:       "appdb",
+					Volume:     "app-data",
+					DBPath:     "db\x7f.sqlite3",
+					FilePrefix: "backup-",
 				}},
 			},
 			wantErr: "control characters",
@@ -902,6 +964,7 @@ func TestValidateBackup(t *testing.T) {
 					Name:       "appdb",
 					Volume:     "app-data",
 					DBPath:     "db.sqlite3",
+					FilePrefix: "backup-",
 					FileSuffix: "/.sqlite3",
 				}},
 			},
@@ -915,6 +978,7 @@ func TestValidateBackup(t *testing.T) {
 					Name:       "appdb",
 					Volume:     "app-data",
 					DBPath:     "db.sqlite3",
+					FilePrefix: "backup-",
 					FileSuffix: "..sqlite3",
 				}},
 			},
@@ -928,6 +992,7 @@ func TestValidateBackup(t *testing.T) {
 					Name:         "appdb",
 					Volume:       "app-data",
 					DBPath:       "db.sqlite3",
+					FilePrefix:   "backup-",
 					SQLiteBinary: "/usr/bin/sqlite3\x1b",
 				}},
 			},
@@ -941,6 +1006,45 @@ func TestValidateBackup(t *testing.T) {
 				Post:    []BackupHookSpec{{Name: "post1", Command: "echo ok\x07"}},
 			},
 			wantErr: "requires a valid command",
+		},
+		{
+			name: "pre hook args with control char",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				Pre: []BackupHookSpec{{
+					Name:    "pre1",
+					Command: "/usr/bin/echo",
+					Args:    []string{"ok", "bad\x00arg"},
+				}},
+			},
+			wantErr: "args contain control characters",
+		},
+		{
+			name: "pre hook invalid timeout",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				Pre: []BackupHookSpec{{
+					Name:    "pre1",
+					Command: "/usr/bin/true",
+					Timeout: "not-a-duration",
+				}},
+			},
+			wantErr: "timeout must be a positive duration",
+		},
+		{
+			name: "post hook zero timeout",
+			backup: BackupSpec{
+				Enabled: true,
+				Volumes: []string{"app-data"},
+				Post: []BackupHookSpec{{
+					Name:    "post1",
+					Command: "/usr/bin/true",
+					Timeout: "0s",
+				}},
+			},
+			wantErr: "timeout must be a positive duration",
 		},
 	}
 
@@ -983,7 +1087,7 @@ func TestDeclaredVolumesDefaultPrefix(t *testing.T) {
 func TestLoadHostConfigCleansResticConfDir(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(cfgPath, []byte("restic_conf_dir = \"/etc/restic/conf.d/\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("restic_conf_dir = \"/etc/restic/conf.d/\"\nrestic_config_path = \"/etc/restic//custom.toml\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadHostConfig(cfgPath)
@@ -992,6 +1096,175 @@ func TestLoadHostConfigCleansResticConfDir(t *testing.T) {
 	}
 	if cfg.ResticConfDir != "/etc/restic/conf.d" {
 		t.Fatalf("ResticConfDir = %q, want /etc/restic/conf.d", cfg.ResticConfDir)
+	}
+	if cfg.ResticConfigPath != "/etc/restic/custom.toml" {
+		t.Fatalf("ResticConfigPath = %q, want /etc/restic/custom.toml", cfg.ResticConfigPath)
+	}
+}
+
+func TestLoadHostConfigRejectsInvalidResticConfigPath(t *testing.T) {
+	cases := []struct {
+		name    string
+		rawTOML string
+		wantErr string
+	}{
+		{"relative path", `restic_config_path = "etc/restic/config.toml"`, "path must be absolute"},
+		{"parent traversal", `restic_config_path = "/etc/restic/../config.toml"`, "parent traversal"},
+		{"control char", `restic_config_path = "/etc/restic/config\u0007.toml"`, "control characters"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "config.toml")
+			if err := os.WriteFile(cfgPath, []byte(tc.rawTOML+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadHostConfig(cfgPath)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadHostConfig error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTopologicalOrderCrossStackBackupCollisions(t *testing.T) {
+	cases := []struct {
+		name    string
+		stacks  map[string]*Stack
+		wantErr string
+	}{
+		{
+			name: "duplicate sqlite hook name",
+			stacks: map[string]*Stack{
+				"a": {
+					Name: "a",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite:  []BackupSQLiteSpec{{Name: "db", FilePrefix: "a-"}},
+					},
+				},
+				"b": {
+					Name: "b",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite:  []BackupSQLiteSpec{{Name: "db", FilePrefix: "b-"}},
+					},
+				},
+			},
+			wantErr: "backup.sqlite hook name collision",
+		},
+		{
+			name: "duplicate pre hook name",
+			stacks: map[string]*Stack{
+				"a": {
+					Name: "a",
+					Backup: BackupSpec{
+						Enabled: true,
+						Pre:     []BackupHookSpec{{Name: "flush", Command: "/bin/true"}},
+					},
+				},
+				"b": {
+					Name: "b",
+					Backup: BackupSpec{
+						Enabled: true,
+						Pre:     []BackupHookSpec{{Name: "flush", Command: "/bin/true"}},
+					},
+				},
+			},
+			wantErr: "backup.pre hook name collision",
+		},
+		{
+			name: "duplicate post hook name",
+			stacks: map[string]*Stack{
+				"a": {
+					Name: "a",
+					Backup: BackupSpec{
+						Enabled: true,
+						Post:    []BackupHookSpec{{Name: "notify", Command: "/bin/true"}},
+					},
+				},
+				"b": {
+					Name: "b",
+					Backup: BackupSpec{
+						Enabled: true,
+						Post:    []BackupHookSpec{{Name: "notify", Command: "/bin/true"}},
+					},
+				},
+			},
+			wantErr: "backup.post hook name collision",
+		},
+		{
+			name: "overlapping sqlite backup_dir prefix suffix across stacks",
+			stacks: map[string]*Stack{
+				"a": {
+					Name: "a",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite: []BackupSQLiteSpec{{
+							Name:       "db-a",
+							BackupDir:  "/var/local/podctl-backups/shared/",
+							FilePrefix: "backup-",
+							FileSuffix: ".sqlite3",
+						}},
+					},
+				},
+				"b": {
+					Name: "b",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite: []BackupSQLiteSpec{{
+							Name:       "db-b",
+							BackupDir:  "/var/local/podctl-backups/shared",
+							FilePrefix: "backup-",
+							FileSuffix: ".sqlite3",
+						}},
+					},
+				},
+			},
+			wantErr: "backup.sqlite output pattern collision",
+		},
+		{
+			name: "default backup_dir separates stacks with same prefix and suffix",
+			stacks: map[string]*Stack{
+				"a": {
+					Name: "a",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite: []BackupSQLiteSpec{{
+							Name:       "db-a",
+							FilePrefix: "backup-",
+							FileSuffix: ".sqlite3",
+						}},
+					},
+				},
+				"b": {
+					Name: "b",
+					Backup: BackupSpec{
+						Enabled: true,
+						SQLite: []BackupSQLiteSpec{{
+							Name:       "db-b",
+							FilePrefix: "backup-",
+							FileSuffix: ".sqlite3",
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := TopologicalOrder(tc.stacks, nil)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("TopologicalOrder unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("TopologicalOrder error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

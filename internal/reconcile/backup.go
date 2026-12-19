@@ -16,13 +16,11 @@ import (
 	"github.com/podctl/podctl/internal/state"
 )
 
-const defaultBackupBaseDir = "/var/local/podctl-backups"
-
 // RenderResticDropIn renders a restic-ops conf.d TOML drop-in for one stack
 // and returns the SQLite backup directories that must exist on the host.
 func RenderResticDropIn(st *config.Stack, user execx.TargetUser, backupBaseDir string) ([]byte, []string) {
 	if backupBaseDir == "" {
-		backupBaseDir = defaultBackupBaseDir
+		backupBaseDir = config.DefaultBackupBaseDir
 	}
 	storageRoot := podmanStorageRoot(user)
 	volumesRoot := filepath.Join(storageRoot, "volumes")
@@ -140,17 +138,25 @@ func RenderResticDropIn(st *config.Stack, user execx.TargetUser, backupBaseDir s
 	}
 
 	for _, hook := range st.Backup.Pre {
-		buf.WriteString("\n[[hooks.pre]]\n")
-		fmt.Fprintf(&buf, "name = %s\n", strconv.Quote(hook.Name))
-		fmt.Fprintf(&buf, "command = %s\n", strconv.Quote(hook.Command))
+		writeTOMLBackupHook(&buf, "hooks.pre", hook)
 	}
 	for _, hook := range st.Backup.Post {
-		buf.WriteString("\n[[hooks.post]]\n")
-		fmt.Fprintf(&buf, "name = %s\n", strconv.Quote(hook.Name))
-		fmt.Fprintf(&buf, "command = %s\n", strconv.Quote(hook.Command))
+		writeTOMLBackupHook(&buf, "hooks.post", hook)
 	}
 
 	return buf.Bytes(), backupDirs
+}
+
+func writeTOMLBackupHook(buf *bytes.Buffer, section string, hook config.BackupHookSpec) {
+	fmt.Fprintf(buf, "\n[[%s]]\n", section)
+	fmt.Fprintf(buf, "name = %s\n", strconv.Quote(hook.Name))
+	fmt.Fprintf(buf, "command = %s\n", strconv.Quote(hook.Command))
+	if len(hook.Args) > 0 {
+		writeTOMLStringList(buf, "args", hook.Args)
+	}
+	if hook.Timeout != "" {
+		fmt.Fprintf(buf, "timeout = %s\n", strconv.Quote(hook.Timeout))
+	}
 }
 
 func podmanStorageRoot(user execx.TargetUser) string {
@@ -189,7 +195,7 @@ func (e *Engine) applyBackupDropIn(
 	ctx context.Context,
 	st *config.Stack,
 	user execx.TargetUser,
-	resticConfDir, backupBaseDir string,
+	resticConfDir, resticConfigPath, backupBaseDir string,
 	dryRun bool,
 	managed *[]state.ManagedFile,
 	report *Report,
@@ -238,7 +244,7 @@ func (e *Engine) applyBackupDropIn(
 
 	changed := action == "add" || action == "update"
 	if !dryRun && changed {
-		if err := e.validateResticDropIn(ctx, resticConfDir, dropInName); err != nil {
+		if err := e.validateResticDropIn(ctx, st.Name, resticConfDir, resticConfigPath, dropInName); err != nil {
 			// Revert the drop-in when restic-ops rejects it.
 			if prev.existed {
 				if _, rbErr := fsutil.WriteFileAtomic(dropInPath, prev.content, prev.perm); rbErr != nil {
@@ -261,12 +267,16 @@ func (e *Engine) hasResticOps(resticConfDir string) bool {
 	return err == nil
 }
 
-func (e *Engine) validateResticDropIn(ctx context.Context, resticConfDir, dropInName string) error {
+func (e *Engine) validateResticDropIn(ctx context.Context, stackName, resticConfDir, resticConfigPath, dropInName string) error {
 	if _, err := e.Runner.LookPath("restic-ops"); err != nil {
 		return nil
 	}
-	cfgPath := filepath.Join(filepath.Dir(filepath.Clean(resticConfDir)), "config.toml")
+	cfgPath := resticConfigPath
+	if cfgPath == "" {
+		cfgPath = filepath.Join(filepath.Dir(filepath.Clean(resticConfDir)), "config.toml")
+	}
 	if _, err := os.Stat(cfgPath); err != nil {
+		e.logf("[WARN] Skipping restic-ops drop-in validation for %s because %s does not exist.\n", stackName, cfgPath)
 		return nil
 	}
 	_, err := e.Runner.Run(ctx, execx.RunOptions{}, "restic-ops", "--config", cfgPath, "inspect", "--has-dropin", dropInName)

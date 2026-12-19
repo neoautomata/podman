@@ -2,7 +2,7 @@
 handle @pm {
 	@pm_ingest path /ingest/v1 /ingest/v1/*
 	handle @pm_ingest {
-		@pm_has_cert vars_regexp pm_cert {http.request.tls.client.subject} ^.+$
+		@pm_has_cert vars_regexp pm_cert {http.request.tls.client.subject} (^|,)CN=pm\.{{replace .HostVars.site_domain "." "\\."}}(,|$)
 		handle @pm_has_cert {
 			reverse_proxy {
 				import ts_upstream pm 8080

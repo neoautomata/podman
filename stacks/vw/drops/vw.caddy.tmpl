@@ -3,7 +3,7 @@ handle @vw {
 	import named_matchers
 
 	route {
-		@has_cert vars_regexp {http.request.tls.client.subject} ^CN=vw\.{$SITE_DOMAIN}(,|$)
+		@has_cert vars_regexp {http.request.tls.client.subject} ^CN=vw\.{{replace .HostVars.site_domain "." "\\."}}(,|$)
 
 		handle @has_cert {
 			reverse_proxy {

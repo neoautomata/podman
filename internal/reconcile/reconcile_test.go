@@ -131,7 +131,7 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 					return execx.Result{}, nil
 				}
 			}
-			return execx.Result{ExitCode: 1}, errors.New("missing secret")
+			return execx.Result{ExitCode: 1, Stderr: "Error: no such secret\n"}, errors.New("no such secret")
 		}
 		if len(args) >= 4 && args[0] == "secret" && args[1] == "create" && args[2] == "--" {
 			if m.secrets[user.Name] == nil {
@@ -1539,4 +1539,200 @@ service = "%s.service"
 	if _, err := os.Stat(svcPath); !os.IsNotExist(err) {
 		t.Fatalf("expected global service removed, err=%v", err)
 	}
+}
+
+type ctxCheckingRunner struct {
+	base            execx.Runner
+	sawRollbackCall bool
+	rollbackHasDead bool
+}
+
+func (r *ctxCheckingRunner) LookPath(file string) (string, error) { return r.base.LookPath(file) }
+
+func (r *ctxCheckingRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return execx.Result{ExitCode: -1}, err
+	}
+	return r.base.Run(ctx, opts, name, args...)
+}
+
+func (r *ctxCheckingRunner) RunAsUser(ctx context.Context, user execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return execx.Result{ExitCode: -1}, err
+	}
+	if name == "bash" || name == "rm" {
+		r.sawRollbackCall = true
+		if _, ok := ctx.Deadline(); ok {
+			r.rollbackHasDead = true
+		}
+	}
+	return r.base.RunAsUser(ctx, user, opts, name, args...)
+}
+
+func TestRevertDropsSucceedsWhenParentContextCancelled(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "gw")
+	sitesDir := filepath.Join(homeDir, "sites")
+	if err := os.MkdirAll(sitesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	existingPath := filepath.Join(sitesDir, "existing.caddy")
+	if err := os.WriteFile(existingPath, []byte("broken-new-content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	addedPath := filepath.Join(sitesDir, "added.caddy")
+	if err := os.WriteFile(addedPath, []byte("new-drop-content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := execx.TargetUser{Name: "gw", UID: 1002, GID: 1002, Home: homeDir}
+	var tracker dropTracker
+	tracker.record(receiverSlotKey{stack: "gw", slot: "sites"}, backupEntry{
+		path:    existingPath,
+		existed: true,
+		content: []byte("original-content\n"),
+		perm:    0o644,
+		owner:   owner,
+	})
+	tracker.record(receiverSlotKey{stack: "gw", slot: "sites"}, backupEntry{
+		path:    addedPath,
+		existed: false,
+		perm:    0o644,
+		owner:   owner,
+	})
+
+	base := newMockReconcileRunner(tmp)
+	runner := &ctxCheckingRunner{base: base}
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner: runner,
+		Out:    &out,
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	eng.revertDrops(cancelledCtx, &tracker)
+
+	if !runner.sawRollbackCall || !runner.rollbackHasDead {
+		t.Fatalf("expected rollback calls with bounded deadline, saw=%v deadline=%v", runner.sawRollbackCall, runner.rollbackHasDead)
+	}
+	got, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatalf("read restored drop: %v", err)
+	}
+	if string(got) != "original-content\n" {
+		t.Fatalf("expected original-content, got %q", string(got))
+	}
+	if _, err := os.Stat(addedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected added drop removed on revert, err=%v", err)
+	}
+}
+
+type secretInspectRunner struct {
+	res      execx.Result
+	err      error
+	created  map[string]string
+	runCount int
+}
+
+func (r *secretInspectRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+func (r *secretInspectRunner) Run(_ context.Context, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+	return execx.Result{}, nil
+}
+
+func (r *secretInspectRunner) RunAsUser(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	r.runCount++
+	if name == "podman" && len(args) >= 4 && args[0] == "secret" && args[1] == "inspect" {
+		return r.res, r.err
+	}
+	if name == "podman" && len(args) >= 4 && args[0] == "secret" && args[1] == "create" {
+		if r.created == nil {
+			r.created = make(map[string]string)
+		}
+		data, err := io.ReadAll(opts.Stdin)
+		if err != nil {
+			return execx.Result{ExitCode: 1}, err
+		}
+		r.created[args[3]] = string(data)
+		return execx.Result{}, nil
+	}
+	return execx.Result{}, nil
+}
+
+type countingPrompter struct {
+	calls int
+	val   string
+}
+
+func (p *countingPrompter) Prompt(_ context.Context, _ string, _ bool) (string, error) {
+	p.calls++
+	return p.val, nil
+}
+
+func TestEnsureSecretsReturnsOperationalError(t *testing.T) {
+	st := &config.Stack{
+		Name: "vw",
+		Secrets: []config.SecretSpec{{
+			Name:      "vw_token",
+			Prompt:    "Token",
+			Sensitive: true,
+		}},
+	}
+	user := execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: "/home/vw"}
+
+	t.Run("operational error returns without prompting", func(t *testing.T) {
+		runner := &secretInspectRunner{
+			res: execx.Result{ExitCode: 125, Stderr: "Error: database locked\n"},
+			err: errors.New("exit status 125"),
+		}
+		prompter := &countingPrompter{val: "secret-val"}
+		eng := &Engine{Runner: runner, Prompter: prompter, Out: io.Discard}
+
+		err := eng.ensureSecrets(context.Background(), st, user)
+		if err == nil || !strings.Contains(err.Error(), "inspect secret vw_token") {
+			t.Fatalf("expected inspect secret error, got %v", err)
+		}
+		if prompter.calls != 0 {
+			t.Fatalf("expected 0 prompter calls on operational error, got %d", prompter.calls)
+		}
+	})
+
+	t.Run("cancelled context returns immediately", func(t *testing.T) {
+		runner := &secretInspectRunner{
+			res: execx.Result{ExitCode: 1, Stderr: "Error: no such secret\n"},
+			err: errors.New("exit status 1"),
+		}
+		prompter := &countingPrompter{val: "secret-val"}
+		eng := &Engine{Runner: runner, Prompter: prompter, Out: io.Discard}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := eng.ensureSecrets(ctx, st, user)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if runner.runCount != 0 || prompter.calls != 0 {
+			t.Fatalf("expected no runner or prompter calls on cancelled ctx, runs=%d prompts=%d", runner.runCount, prompter.calls)
+		}
+	})
+
+	t.Run("missing secret prompts and creates secret", func(t *testing.T) {
+		runner := &secretInspectRunner{
+			res: execx.Result{ExitCode: 125, Stderr: "Error: no such secret: vw_token\n"},
+			err: errors.New("exit status 125"),
+		}
+		prompter := &countingPrompter{val: "secret-val"}
+		eng := &Engine{Runner: runner, Prompter: prompter, Out: io.Discard}
+
+		if err := eng.ensureSecrets(context.Background(), st, user); err != nil {
+			t.Fatalf("ensureSecrets failed: %v", err)
+		}
+		if prompter.calls != 1 || runner.created["vw_token"] != "secret-val" {
+			t.Fatalf("expected 1 prompt and created secret, prompts=%d created=%v", prompter.calls, runner.created)
+		}
+	})
 }

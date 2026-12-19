@@ -108,3 +108,34 @@ func TestCheckProxyRedirectRejectsDowngrade(t *testing.T) {
 		t.Fatal("expected HTTPS-to-HTTP redirect rejection")
 	}
 }
+
+func TestNewClient(t *testing.T) {
+	c := NewClient()
+	if c.HTTPClient == nil || c.HTTPClient.Timeout != 30*time.Second || c.HTTPClient.CheckRedirect == nil {
+		t.Fatalf("unexpected HTTPClient configuration: %+v", c.HTTPClient)
+	}
+	if c.baseURL() != defaultProxyBaseURL {
+		t.Fatalf("expected default base URL %q, got %q", defaultProxyBaseURL, c.baseURL())
+	}
+
+	// Verify the client's CheckRedirect enforces redirect limit and scheme protection.
+	prevReq, err := http.NewRequest(http.MethodGet, "https://proxy.golang.org/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextReq, err := http.NewRequest(http.MethodGet, "http://proxy.golang.org/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HTTPClient.CheckRedirect(nextReq, []*http.Request{prevReq}); err == nil {
+		t.Fatal("expected NewClient CheckRedirect to reject HTTPS-to-HTTP downgrade")
+	}
+	five := []*http.Request{prevReq, prevReq, prevReq, prevReq, prevReq}
+	sameSchemeReq, err := http.NewRequest(http.MethodGet, "https://proxy.golang.org/b", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.HTTPClient.CheckRedirect(sameSchemeReq, five); err == nil {
+		t.Fatal("expected NewClient CheckRedirect to reject 5+ redirects")
+	}
+}

@@ -12,9 +12,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
+)
+
+const (
+	defaultUserPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	sigkillDelay    = 2500 * time.Millisecond
 )
 
 // TargetUser identifies a Linux account for unprivileged command execution.
@@ -66,20 +72,36 @@ func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args .
 	// OSRunner.Run is the argv-only subprocess boundary and does not invoke a shell.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, name, args...)
-	// Keep TTY-attached commands in the foreground process group so the kernel does not
-	// suspend them with SIGTTIN or SIGTTOU when reading or writing the controlling terminal.
+	// Keep TTY-attached commands in the foreground process group.
+	// This prevents SIGTTIN and SIGTTOU stops on the controlling terminal.
 	interactive := isTTY(opts.Stdin) || isTTY(opts.Stdout) || isTTY(opts.Stderr)
+	var waitDone chan struct{}
+	var killWG sync.WaitGroup
 	if !interactive {
+		waitDone = make(chan struct{})
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.WaitDelay = 3 * time.Second
 		cmd.Cancel = func() error {
 			if cmd.Process == nil {
 				return nil
 			}
-			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			pid := cmd.Process.Pid
+			err := syscall.Kill(-pid, syscall.SIGTERM)
 			if errors.Is(err, syscall.ESRCH) {
 				return os.ErrProcessDone
 			}
+			killWG.Add(1)
+			go func() {
+				defer killWG.Done()
+				timer := time.NewTimer(sigkillDelay)
+				defer timer.Stop()
+				select {
+				case <-waitDone:
+				case <-timer.C:
+					// Ignore ESRCH when the process group exited before the kill timer fired.
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+				}
+			}()
 			return err
 		}
 	}
@@ -102,6 +124,10 @@ func (r *OSRunner) Run(ctx context.Context, opts RunOptions, name string, args .
 	}
 
 	err := cmd.Run()
+	if waitDone != nil {
+		close(waitDone)
+		killWG.Wait()
+	}
 	res := Result{
 		Stdout: stdoutBuf.String(),
 		Stderr: stderrBuf.String(),
@@ -183,9 +209,12 @@ func buildRunUserArgs(user TargetUser, env []string, name string, args ...string
 		"-u", user.Name,
 		"--",
 		"env",
-		"-u", "TMPDIR",
-		// End env options before HOME= because GNU env stops option parsing at NAME=VALUE.
+		"-i",
+		// End env options before PATH= because GNU env stops option parsing at NAME=VALUE.
 		"--",
+		"PATH=" + defaultUserPath,
+		"USER=" + user.Name,
+		"LOGNAME=" + user.Name,
 		"HOME=" + user.Home,
 		"XDG_CONFIG_HOME=" + filepath.Join(user.Home, ".config"),
 		"XDG_DATA_HOME=" + filepath.Join(user.Home, ".local", "share"),
