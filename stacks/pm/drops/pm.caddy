@@ -1,7 +1,5 @@
 @pm host pm.{$SITE_DOMAIN}
 handle @pm {
-	import named_matchers
-
 	@pm_ingest path /ingest/v1 /ingest/v1/*
 	handle @pm_ingest {
 		@pm_has_cert vars_regexp pm_cert {http.request.tls.client.subject} ^.+$
@@ -16,18 +14,11 @@ handle @pm {
 		}
 	}
 
-	handle @external {
-		authorize with google_auth {
-			user with role authp/parent
-		}
+	handle {
+		authorize with google_auth_parent
 		reverse_proxy {
 			import ts_upstream pm 8080
 			header_up -X-Client-Cert-CN
 		}
-	}
-
-	reverse_proxy {
-		import ts_upstream pm 8080
-		header_up -X-Client-Cert-CN
 	}
 }

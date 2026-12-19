@@ -59,6 +59,22 @@
 			validate bearer header
 			inject headers with claims
 		}
+
+		authorization policy google_auth_parent {
+			set auth url https://auth.{$SITE_DOMAIN}/oauth2/google
+			crypto key verify {env.JWT_SHARED_KEY}
+			allow roles authp/admin authp/parent
+			validate bearer header
+			inject headers with claims
+		}
+
+		authorization policy google_auth_admin {
+			set auth url https://auth.{$SITE_DOMAIN}/oauth2/google
+			crypto key verify {env.JWT_SHARED_KEY}
+			allow roles authp/admin
+			validate bearer header
+			inject headers with claims
+		}
 	}
 
 	servers {

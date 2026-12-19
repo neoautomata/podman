@@ -20,7 +20,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `phon
 - `pm-data.volume` and `pm-ts-state.volume`: Persistent storage volumes for SQLite data and Tailscale state.
 - `drops/pm.caddy`: Caddy routes for `pm.{$SITE_DOMAIN}` dropped into `gw`.
   - `/ingest/v1` and `/ingest/v1/*`: Require a valid private-CA client certificate and forward `X-Client-Cert-CN`.
-  - `/` and `/api/v1/*`: Allow local LAN and Tailscale access directly. Require `google_auth` with role `authp/parent` from the internet.
+  - `/` and `/api/v1/*`: Always require `google_auth_parent` (`authp/parent` or `authp/admin`) on all networks.
 - `drops/pm-links.caddy`: Portal link for role `authp/parent`.
 
 ## Initial Deployment

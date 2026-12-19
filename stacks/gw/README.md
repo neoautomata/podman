@@ -32,6 +32,14 @@ Other stacks drop Caddy snippets into three validated slots under `/home/gw/conf
 - `http_services` (`config/http-services/*.caddy`): Top-level `http://` site blocks.
 - `portal_links` (`config/portal-links/*.caddy`): `transform user` portal UI link blocks.
 
+## Authorization Policies
+
+`templates/Caddyfile` defines three `caddy-security` policies for use in service routes:
+
+- `google_auth`: Allows `authp/admin`, `authp/user`, `authp/parent`, and `authp/kid`.
+- `google_auth_parent`: Allows `authp/admin` and `authp/parent`.
+- `google_auth_admin`: Allows `authp/admin` only.
+
 ## Deployment and Updates
 
 Stage users, host variables, secrets, and units first:
