@@ -1,0 +1,39 @@
+[Unit]
+Description=IoT Eclipse Mosquitto MQTT broker
+After=iot-ts.service
+Wants=iot-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=iot-mqtt
+Image=docker.io/library/eclipse-mosquitto:2
+Pull=missing
+Pod=iot.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+# Allow the Mosquitto entrypoint to own data files and drop privileges to uid 1883.
+AddCapability=CHOWN
+AddCapability=SETUID
+AddCapability=SETGID
+
+# Storage
+Volume={{.Home}}/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro,Z
+Volume=iot-mqtt-data.volume:/mosquitto/data:Z
+
+# Health
+HealthCmd=nc -z 127.0.0.1 1883 && nc -z 127.0.0.1 9001
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

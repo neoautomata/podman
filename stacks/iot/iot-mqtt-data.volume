@@ -1,0 +1,5 @@
+[Unit]
+Description=Mosquitto data and password volume for IoT
+
+[Volume]
+VolumeName=iot-mqtt-data

@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for IoT services
+
+[Pod]
+PodName=iot
+
+[Install]
+WantedBy=multi-user.target default.target

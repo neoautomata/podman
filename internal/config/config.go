@@ -182,6 +182,7 @@ type Stack struct {
 	Description         string                  `toml:"description"`
 	User                string                  `toml:"user"`
 	Rootful             bool                    `toml:"rootful"`
+	SupplementaryGroups []string                `toml:"supplementary_groups"`
 	MinUnprivilegedPort int                     `toml:"min_unprivileged_port"`
 	PortRedirects       []PortRedirectSpec      `toml:"port_redirects"`
 	PrimaryUnit         string                  `toml:"primary_unit"`
@@ -206,6 +207,17 @@ func ValidateUsername(username string) error {
 	}
 	if !validUsernameRe.MatchString(username) {
 		return fmt.Errorf("invalid Linux username: %q", username)
+	}
+	return nil
+}
+
+// ValidateGroupName validates that a Linux group name is valid and not root.
+func ValidateGroupName(group string) error {
+	if group == "" || group == "root" {
+		return fmt.Errorf("group name must be a non-root Linux group: %q", group)
+	}
+	if !validUsernameRe.MatchString(group) {
+		return fmt.Errorf("invalid Linux group name: %q", group)
 	}
 	return nil
 }
@@ -443,9 +455,22 @@ func (s *Stack) Validate() error {
 		if s.User != "root" {
 			return fmt.Errorf("rootful stack must use user root, got %q", s.User)
 		}
+		if len(s.SupplementaryGroups) > 0 {
+			return errors.New("rootful stack cannot declare supplementary_groups")
+		}
 	} else {
 		if err := ValidateUsername(s.User); err != nil {
 			return err
+		}
+		seenGroups := make(map[string]struct{}, len(s.SupplementaryGroups))
+		for _, g := range s.SupplementaryGroups {
+			if err := ValidateGroupName(g); err != nil {
+				return fmt.Errorf("supplementary_groups: %w", err)
+			}
+			if _, dup := seenGroups[g]; dup {
+				return fmt.Errorf("duplicate supplementary_groups entry: %q", g)
+			}
+			seenGroups[g] = struct{}{}
 		}
 	}
 	if s.MinUnprivilegedPort < 0 || s.MinUnprivilegedPort > 65535 {

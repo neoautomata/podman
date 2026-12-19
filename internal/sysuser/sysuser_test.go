@@ -14,6 +14,7 @@ import (
 type fakeRunner struct {
 	calls       []string
 	passwdEntry map[string]string
+	groupsByUsr map[string]string
 	lingerYes   bool
 	homeBase    string
 }
@@ -48,6 +49,14 @@ func (f *fakeRunner) Run(_ context.Context, _ execx.RunOptions, name string, arg
 			return execx.Result{Stdout: "no\n"}, nil
 		}
 		return execx.Result{}, nil
+	case "id":
+		if len(args) == 3 && args[0] == "-Gn" && args[1] == "--" {
+			u := args[2]
+			if g, ok := f.groupsByUsr[u]; ok {
+				return execx.Result{Stdout: g + "\n"}, nil
+			}
+			return execx.Result{Stdout: u + "\n"}, nil
+		}
 	case "passwd", "usermod", "systemctl", "install":
 		return execx.Result{}, nil
 	}
@@ -338,6 +347,124 @@ func TestEnsureExistingUserHomeHardening(t *testing.T) {
 		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
 		if _, err := p.Ensure(context.Background(), "vw", false); err == nil {
 			t.Fatal("expected error when os.Stat fails with ENOTDIR")
+		}
+	})
+}
+
+func TestEnsureSupplementaryGroups(t *testing.T) {
+	t.Run("fresh user gets supplementary groups before user manager start", func(t *testing.T) {
+		tmp := t.TempDir()
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("alice:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("alice:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{},
+			groupsByUsr: map[string]string{"iot": "iot"},
+			homeBase:    filepath.Join(tmp, "homes"),
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "iot", false, "dialout", "video"); err != nil {
+			t.Fatalf("Ensure failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "usermod -aG dialout,video -- iot") {
+			t.Fatalf("expected usermod -aG call, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "systemctl start user@1001.service") {
+			t.Fatalf("expected systemctl start for fresh user, got:\n%s", joined)
+		}
+		if strings.Index(joined, "usermod -aG dialout,video -- iot") > strings.Index(joined, "systemctl start user@1001.service") {
+			t.Fatalf("expected usermod -aG before systemctl start, got:\n%s", joined)
+		}
+	})
+
+	t.Run("existing user missing group restarts user manager", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "iot")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("iot:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("iot:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"iot": fmt.Sprintf("iot:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+			groupsByUsr: map[string]string{"iot": "iot"},
+			lingerYes:   true,
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "iot", false, "dialout"); err != nil {
+			t.Fatalf("Ensure failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "usermod -aG dialout -- iot") {
+			t.Fatalf("expected usermod -aG dialout call, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "systemctl restart user@1001.service") {
+			t.Fatalf("expected systemctl restart for existing user, got:\n%s", joined)
+		}
+	})
+
+	t.Run("existing user with group already present is idempotent", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "iot")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		subuid := filepath.Join(tmp, "subuid")
+		subgid := filepath.Join(tmp, "subgid")
+		if err := os.WriteFile(subuid, []byte("iot:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subgid, []byte("iot:100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"iot": fmt.Sprintf("iot:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+			groupsByUsr: map[string]string{"iot": "iot dialout"},
+			lingerYes:   true,
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: subuid, SubGIDFile: subgid}
+		if _, err := p.Ensure(context.Background(), "iot", false, "dialout"); err != nil {
+			t.Fatalf("Ensure failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if strings.Contains(joined, "usermod -aG") {
+			t.Fatalf("unexpected usermod -aG when group already present:\n%s", joined)
+		}
+		if !strings.Contains(joined, "systemctl start user@1001.service") {
+			t.Fatalf("expected systemctl start when no group changed, got:\n%s", joined)
+		}
+	})
+
+	t.Run("rejects invalid group name", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "iot")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := &fakeRunner{
+			passwdEntry: map[string]string{
+				"iot": fmt.Sprintf("iot:x:1001:1001:podctl:%s:/usr/sbin/nologin", home),
+			},
+		}
+		p := &Provisioner{Runner: r, SubUIDFile: filepath.Join(tmp, "subuid"), SubGIDFile: filepath.Join(tmp, "subgid")}
+		if _, err := p.Ensure(context.Background(), "iot", false, "root"); err == nil {
+			t.Fatal("expected error for root supplementary group")
 		}
 	})
 }

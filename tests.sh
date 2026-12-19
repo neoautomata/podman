@@ -571,11 +571,13 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
       fail "caddy validate failed on base gw Caddyfile"
     fi
 
-    # Validate with vw, pm route, portal-link, and sample http-service drops installed.
+    # Validate with vw, pm, iot route, portal-link, and sample http-service drops installed.
     cp "$REPO_DIR/stacks/vw/drops/vw.caddy" "$caddy_dir/services/vw.caddy"
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
     cp "$REPO_DIR/stacks/pm/drops/pm.caddy" "$caddy_dir/services/pm.caddy"
     cp "$REPO_DIR/stacks/pm/drops/pm-links.caddy" "$caddy_dir/portal-links/pm.caddy"
+    cp "$REPO_DIR/stacks/iot/drops/iot.caddy" "$caddy_dir/services/iot.caddy"
+    cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"
     printf 'import http_local_ts_proxy testapp testapp 8080\n' >"$caddy_dir/http-services/testapp.caddy"
     if ! ADMIN_EMAIL="admin@example.test" \
       BASE_DOMAIN="example.test" \

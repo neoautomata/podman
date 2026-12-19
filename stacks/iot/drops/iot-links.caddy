@@ -1,0 +1,4 @@
+transform user {
+	match role authp/admin
+	ui link "Zigbee2MQTT" "https://z2m.{$SITE_DOMAIN}" icon "las la-broadcast-tower"
+}

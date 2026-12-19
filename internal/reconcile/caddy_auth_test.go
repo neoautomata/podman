@@ -224,6 +224,8 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw-links.caddy"), filepath.Join(dir, "portal-links", "vw.caddy")},
 		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm.caddy"), filepath.Join(dir, "services", "pm.caddy")},
 		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy")},
+		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy")},
+		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy")},
 	} {
 		raw, err := os.ReadFile(cp.src)
 		if err != nil {
@@ -280,6 +282,7 @@ func TestCaddyAdaptRoutePolicyAST(t *testing.T) {
 		`"name":"google_auth"`,
 		`"name":"google_auth_parent"`,
 		`"name":"google_auth_admin"`,
+		`"gatekeeper_name":"google_auth_admin"`,
 		`"gatekeeper_name":"google_auth_parent"`,
 		`"gatekeeper_name":"google_auth"`,
 		`"delete":["X-Client-Cert-CN"]`,
@@ -603,6 +606,62 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			}
 			if echo["client_cert"] != "" {
 				t.Fatalf("%s: expected spoofed X-Client-Cert-CN stripped, got %q", tc.name, echo["client_cert"])
+			}
+		}
+	})
+
+	// --- mqtt.home.example.test ---
+	t.Run("mqtt_lan_and_tailnet_no_auth", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP} {
+			resp, _ := doReq(t, noCertClient, "mqtt."+testSiteDomain, "/", xff, "", "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("xff=%s: got %d, want 200", xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("mqtt_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "mqtt."+testSiteDomain, "/", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		}
+	})
+	t.Run("mqtt_external_rejects_parent_role", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "mqtt."+testSiteDomain, "/", testExternalIP, parentJWT, "")
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for authp/parent on mqtt external, got %d", resp.StatusCode)
+		}
+	})
+	t.Run("mqtt_external_allows_admin_role", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "mqtt."+testSiteDomain, "/", testExternalIP, adminJWT, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200 for authp/admin on mqtt external", resp.StatusCode)
+		}
+	})
+
+	// --- z2m.home.example.test ---
+	t.Run("z2m_requires_google_auth_admin_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "z2m."+testSiteDomain, "/", xff, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("xff=%s: got %d Location=%q, want 302 to auth", xff, resp.StatusCode, loc)
+			}
+		}
+	})
+	t.Run("z2m_rejects_parent_role_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "z2m."+testSiteDomain, "/", xff, parentJWT, "")
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("xff=%s: expected 403 for authp/parent on z2m, got %d", xff, resp.StatusCode)
+			}
+		}
+	})
+	t.Run("z2m_allows_admin_role_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "z2m."+testSiteDomain, "/", xff, adminJWT, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("xff=%s: got %d, want 200 for authp/admin on z2m", xff, resp.StatusCode)
 			}
 		}
 	})

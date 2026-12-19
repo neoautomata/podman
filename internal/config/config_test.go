@@ -39,8 +39,8 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 3 || ordered[0].Name != "gw" || ordered[1].Name != "pm" || ordered[2].Name != "vw" {
-		t.Fatalf("expected gw before pm and vw, got %v", ordered)
+	if len(ordered) < 4 || ordered[0].Name != "gw" || ordered[1].Name != "iot" || ordered[2].Name != "pm" || ordered[3].Name != "vw" {
+		t.Fatalf("expected gw before iot, pm, and vw, got %v", ordered)
 	}
 }
 
@@ -992,5 +992,107 @@ func TestLoadHostConfigCleansResticConfDir(t *testing.T) {
 	}
 	if cfg.ResticConfDir != "/etc/restic/conf.d" {
 		t.Fatalf("ResticConfDir = %q, want /etc/restic/conf.d", cfg.ResticConfDir)
+	}
+}
+
+func TestSupplementaryGroupsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name: "valid single group",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["dialout"]
+`,
+		},
+		{
+			name: "valid multiple groups",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["dialout", "video"]
+`,
+		},
+		{
+			name: "duplicate group rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["dialout", "dialout"]
+`,
+			wantErr: "duplicate supplementary_groups entry",
+		},
+		{
+			name: "root group rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["root"]
+`,
+			wantErr: "non-root Linux group",
+		},
+		{
+			name: "invalid group name rejected",
+			toml: `
+name = "iot"
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["-bad"]
+`,
+			wantErr: "invalid Linux group name",
+		},
+		{
+			name: "rootful stack rejects supplementary_groups",
+			toml: `
+name = "iot"
+rootful = true
+primary_unit = "app.service"
+units = ["app.container"]
+supplementary_groups = ["dialout"]
+`,
+			wantErr: "rootful stack cannot declare supplementary_groups",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=app:1\n")
+			writeFile(t, filepath.Join(dir, "stack.toml"), tc.toml)
+			_, err := LoadStack(dir)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("LoadStack unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadStack error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadRepoStacks(t *testing.T) {
+	stacks, err := DiscoverStacks(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("DiscoverStacks repo failed: %v", err)
+	}
+	for _, want := range []string{"gw", "iot", "pm", "vw"} {
+		if _, ok := stacks[want]; !ok {
+			t.Fatalf("expected repo stack %q in DiscoverStacks", want)
+		}
+	}
+	iot := stacks["iot"]
+	if len(iot.SupplementaryGroups) != 1 || iot.SupplementaryGroups[0] != "dialout" {
+		t.Fatalf("expected iot supplementary_groups=[dialout], got %v", iot.SupplementaryGroups)
 	}
 }

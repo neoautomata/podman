@@ -83,9 +83,9 @@ func ParsePasswdEntry(line string) (execx.TargetUser, error) {
 	}, nil
 }
 
-// Ensure idempotently creates, hardens, allocates subids for, lingers, and starts
-// user@<uid>.service for a dedicated rootless account.
-func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool) (execx.TargetUser, error) {
+// Ensure idempotently creates, hardens, adds supplementary groups for, allocates subids for,
+// lingers, and starts user@<uid>.service for a dedicated rootless account.
+func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool, supplementaryGroups ...string) (execx.TargetUser, error) {
 	if rootful {
 		return execx.TargetUser{
 			Name: "root",
@@ -163,17 +163,66 @@ func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool)
 		}
 	}
 
+	groupsAdded, err := p.ensureSupplementaryGroups(ctx, user.Name, supplementaryGroups)
+	if err != nil {
+		return execx.TargetUser{}, err
+	}
 	if err := p.ensureSubIDs(ctx, user); err != nil {
 		return execx.TargetUser{}, err
 	}
 	if err := p.ensureLinger(ctx, user.Name); err != nil {
 		return execx.TargetUser{}, err
 	}
-	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "systemctl", "start", fmt.Sprintf("user@%d.service", user.UID)); err != nil {
-		return execx.TargetUser{}, fmt.Errorf("start user systemd manager for %s: %w", user.Name, err)
+	systemdAction := "start"
+	if groupsAdded && !created {
+		// Restart the user manager so new supplementary groups take effect immediately.
+		systemdAction = "restart"
+	}
+	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "systemctl", systemdAction, fmt.Sprintf("user@%d.service", user.UID)); err != nil {
+		return execx.TargetUser{}, fmt.Errorf("%s user systemd manager for %s: %w", systemdAction, user.Name, err)
 	}
 
 	return user, nil
+}
+
+func (p *Provisioner) ensureSupplementaryGroups(ctx context.Context, username string, groups []string) (bool, error) {
+	if len(groups) == 0 {
+		return false, nil
+	}
+	for _, g := range groups {
+		if err := config.ValidateGroupName(g); err != nil {
+			return false, err
+		}
+	}
+
+	res, err := p.Runner.Run(ctx, execx.RunOptions{}, "id", "-Gn", "--", username)
+	if err != nil {
+		return false, fmt.Errorf("read supplementary groups for %s: %w", username, err)
+	}
+	current := make(map[string]struct{})
+	for _, field := range strings.Fields(res.Stdout) {
+		current[field] = struct{}{}
+	}
+
+	var missing []string
+	seen := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		if _, ok := current[g]; !ok {
+			missing = append(missing, g)
+		}
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "usermod", "-aG", strings.Join(missing, ","), "--", username); err != nil {
+		return false, fmt.Errorf("add supplementary groups %s for %s: %w", strings.Join(missing, ","), username, err)
+	}
+	return true, nil
 }
 
 func (p *Provisioner) ensureSubIDs(ctx context.Context, user execx.TargetUser) error {

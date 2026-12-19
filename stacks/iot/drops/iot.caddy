@@ -1,0 +1,25 @@
+@mqtt host mqtt.{$SITE_DOMAIN}
+handle @mqtt {
+	import named_matchers
+
+	handle @external {
+		authorize with google_auth_admin
+		reverse_proxy {
+			import ts_upstream iot 9001
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream iot 9001
+		}
+	}
+}
+
+@z2m host z2m.{$SITE_DOMAIN}
+handle @z2m {
+	authorize with google_auth_admin
+	reverse_proxy {
+		import ts_upstream iot 8085
+	}
+}

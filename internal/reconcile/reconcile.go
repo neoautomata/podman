@@ -229,7 +229,7 @@ func (e *Engine) resolveUsers(
 			resolved[st.Name] = user
 			continue
 		}
-		user, provErr := e.Provisioner.Ensure(ctx, st.User, st.Rootful)
+		user, provErr := e.Provisioner.Ensure(ctx, st.User, st.Rootful, st.SupplementaryGroups...)
 		if provErr != nil {
 			return nil, fmt.Errorf("provision user for stack %s: %w", st.Name, provErr)
 		}

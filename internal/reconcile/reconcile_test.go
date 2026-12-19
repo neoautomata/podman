@@ -95,6 +95,10 @@ func (m *mockReconcileRunner) execCmd(ctx context.Context, user execx.TargetUser
 		}
 		return execx.Result{}, nil
 
+	case "id":
+		uname := args[len(args)-1]
+		return execx.Result{Stdout: uname + "\n"}, nil
+
 	case "useradd":
 		uname := args[len(args)-1]
 		home := filepath.Join(m.homesDir, uname)
@@ -690,6 +694,9 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"vw_domain":               "https://vw.home.example.test",
 			"pm_ts_authkey":           "tskey-pm",
 			"phone_mon_repo":          "/opt/src/phone_mon",
+			"iot_ts_authkey":          "tskey-iot",
+			"iot_z2m_mqtt_password":   "mqtt-secret",
+			"zigbee_device":           "/dev/serial/by-id/usb-test-zigbee",
 		}},
 		Out: &out,
 	}
@@ -709,7 +716,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-gw.toml", "podctl-pm.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-gw.toml", "podctl-iot.toml", "podctl-pm.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
@@ -741,6 +748,9 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	joinedCalls := strings.Join(runner.calls, "\n")
 	if !strings.Contains(joinedCalls, "[root] systemctl enable --now podctl-nft-gw.service") {
 		t.Fatalf("expected podctl-nft-gw.service enabled in:\n%s", joinedCalls)
+	}
+	if !strings.Contains(joinedCalls, "[root] usermod -aG dialout -- iot") {
+		t.Fatalf("expected iot added to dialout group in:\n%s", joinedCalls)
 	}
 
 	// Verify rendered Quadlet .build and .container units (without .tmpl suffix).

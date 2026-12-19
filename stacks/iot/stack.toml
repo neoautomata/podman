@@ -1,0 +1,80 @@
+name = "iot"
+description = "Mosquitto MQTT broker and Zigbee2MQTT with Tailscale sidecar in a shared Podman pod"
+user = "iot"
+rootful = false
+supplementary_groups = ["dialout"]
+primary_unit = "iot-pod.service"
+
+units = [
+  "iot.pod",
+  "iot-ts-state.volume",
+  "iot-mqtt-data.volume",
+  "iot-z2m-data.volume",
+  "iot-ts.container",
+  "iot-mqtt.container.tmpl",
+  "iot-z2m.container.tmpl",
+]
+
+[[secrets]]
+name = "iot_ts_authkey"
+prompt = "Tailscale auth key for iot"
+sensitive = true
+
+[[secrets]]
+name = "iot_z2m_mqtt_password"
+prompt = "MQTT password for Zigbee2MQTT"
+sensitive = true
+
+[[host_vars]]
+name = "zigbee_device"
+prompt = "Absolute path to Zigbee USB serial device (for example /dev/serial/by-id/usb-...)"
+sensitive = false
+pattern = '^/dev/[A-Za-z0-9._/-]+$'
+
+[[templates]]
+src = "templates/mosquitto.conf"
+dest = "config/mosquitto.conf"
+mode = "0644"
+on_change = "restart"
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "iot.caddy"
+src = "drops/iot.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "iot.caddy"
+src = "drops/iot-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "iot-ts.service"
+
+[[update.images]]
+repo = "docker.io/library/eclipse-mosquitto"
+local_image = "docker.io/library/eclipse-mosquitto:2"
+tag_pattern = '^2\.[0-9]+\.[0-9]+$'
+service = "iot-mqtt.service"
+
+[[update.images]]
+repo = "ghcr.io/koenkk/zigbee2mqtt"
+local_image = "ghcr.io/koenkk/zigbee2mqtt:latest"
+tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
+service = "iot-z2m.service"
+
+[backup]
+enabled = true
+volumes = ["iot-mqtt-data", "iot-z2m-data", "iot-ts-state"]
+include_config = true
+excludes = [
+  "iot-z2m-data:log/**",
+]

@@ -1,0 +1,5 @@
+[Unit]
+Description=Zigbee2MQTT data volume for IoT
+
+[Volume]
+VolumeName=iot-z2m-data
