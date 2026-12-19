@@ -1,0 +1,62 @@
+@grafana host grafana.{$SITE_DOMAIN}
+handle @grafana {
+	authorize with google_auth
+	reverse_proxy {
+		import ts_upstream vmetrics 3000
+		header_up X-WEBAUTH-USER {header.X-Token-User-Email}
+	}
+}
+
+@vlogs host vlogs.{$SITE_DOMAIN}
+handle @vlogs {
+	import named_matchers
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream vmetrics 9428
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream vmetrics 9428
+		}
+	}
+}
+
+@vmalert host vmalert.{$SITE_DOMAIN}
+handle @vmalert {
+	import named_matchers
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream vmetrics 8880
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream vmetrics 8880
+		}
+	}
+}
+
+@vmetrics host vmetrics.{$SITE_DOMAIN}
+handle @vmetrics {
+	import named_matchers
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream vmetrics 8428
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream vmetrics 8428
+		}
+	}
+}

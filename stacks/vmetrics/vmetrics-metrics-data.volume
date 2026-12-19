@@ -1,0 +1,5 @@
+[Unit]
+Description=VictoriaMetrics time-series data volume
+
+[Volume]
+VolumeName=vmetrics-metrics-data

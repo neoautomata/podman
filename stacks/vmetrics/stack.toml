@@ -1,0 +1,92 @@
+name = "vmetrics"
+description = "VictoriaMetrics, VictoriaLogs, vmalert, and Grafana with Tailscale sidecar in a shared Podman pod"
+user = "vmetrics"
+rootful = false
+primary_unit = "vmetrics-pod.service"
+
+units = [
+  "vmetrics.pod",
+  "vmetrics-ts-state.volume",
+  "vmetrics-metrics-data.volume",
+  "vmetrics-logs-data.volume",
+  "vmetrics-rules-data.volume",
+  "vmetrics-grafana-data.volume",
+  "vmetrics-ts.container",
+  "vmetrics-db.container.tmpl",
+  "vmetrics-logs.container",
+  "vmetrics-alert.container",
+  "vmetrics-grafana.container",
+]
+
+[[secrets]]
+name = "vmetrics_ts_authkey"
+prompt = "Tailscale auth key for vmetrics"
+sensitive = true
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "vmetrics.caddy"
+src = "drops/vmetrics.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "vmetrics.caddy"
+src = "drops/vmetrics-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-ts.service"
+
+[[update.images]]
+repo = "docker.io/victoriametrics/victoria-metrics"
+local_image = "docker.io/victoriametrics/victoria-metrics:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-db.service"
+
+[[update.images]]
+repo = "docker.io/victoriametrics/victoria-logs"
+local_image = "docker.io/victoriametrics/victoria-logs:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-logs.service"
+
+[[update.images]]
+repo = "docker.io/victoriametrics/vmalert"
+local_image = "docker.io/victoriametrics/vmalert:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-alert.service"
+
+[[update.images]]
+repo = "docker.io/grafana/grafana"
+local_image = "docker.io/grafana/grafana:latest"
+tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-grafana.service"
+
+[backup]
+enabled = true
+volumes = [
+  "vmetrics-metrics-data",
+  "vmetrics-logs-data",
+  "vmetrics-rules-data",
+  "vmetrics-grafana-data",
+  "vmetrics-ts-state",
+]
+include_config = true
+excludes = [
+  "vmetrics-grafana-data:grafana.db*",
+]
+
+[[backup.sqlite]]
+name = "grafana"
+volume = "vmetrics-grafana-data"
+db_path = "grafana.db"
+file_prefix = "backup-"
+file_suffix = ".sqlite3"
+retention_days = 10

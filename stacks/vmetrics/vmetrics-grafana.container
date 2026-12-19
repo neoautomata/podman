@@ -1,0 +1,43 @@
+[Unit]
+Description=Grafana Dashboard Service
+After=vmetrics-ts.service vmetrics-db.service vmetrics-logs.service vmetrics-alert.service
+Wants=vmetrics-ts.service
+Requires=vmetrics-db.service vmetrics-logs.service vmetrics-alert.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-grafana
+Image=docker.io/grafana/grafana:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=vmetrics-grafana-data.volume:/var/lib/grafana:Z
+
+# Environment
+Environment=GF_SERVER_HTTP_ADDR=::
+Environment=GF_SERVER_HTTP_PORT=3000
+Environment=GF_AUTH_PROXY_ENABLED=true
+Environment=GF_AUTH_PROXY_HEADER_NAME=X-WEBAUTH-USER
+Environment=GF_AUTH_PROXY_HEADER_PROPERTY=email
+Environment=GF_AUTH_PROXY_AUTO_SIGN_UP=false
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

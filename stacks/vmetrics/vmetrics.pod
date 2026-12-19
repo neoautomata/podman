@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for VictoriaMetrics stack
+
+[Pod]
+PodName=vmetrics
+
+[Install]
+WantedBy=multi-user.target default.target

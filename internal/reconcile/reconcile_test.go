@@ -697,6 +697,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"iot_ts_authkey":          "tskey-iot",
 			"iot_z2m_mqtt_password":   "mqtt-secret",
 			"zigbee_device":           "/dev/serial/by-id/usb-test-zigbee",
+			"vmetrics_ts_authkey":     "tskey-vmetrics",
 		}},
 		Out: &out,
 	}
@@ -718,7 +719,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-gw.toml", "podctl-iot.toml", "podctl-pm.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-gw.toml", "podctl-iot.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
@@ -790,6 +791,18 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	vwLinksDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "portal-links", "vw.caddy"))
 	if err != nil || !strings.Contains(string(vwLinksDrop), `ui link "VaultWarden"`) {
 		t.Fatalf("unexpected vw portal-links drop:\n%s\nerr=%v", string(vwLinksDrop), err)
+	}
+	vmDBUnit, err := os.ReadFile(filepath.Join(homes, "vmetrics", ".config", "containers", "systemd", "vmetrics-db.container"))
+	if err != nil || !strings.Contains(string(vmDBUnit), "Volume="+filepath.Join(homes, "vmetrics", "config", "scrape-config.yaml")+":/scrape.yaml:ro,Z") {
+		t.Fatalf("unexpected vmetrics-db.container:\n%s\nerr=%v", string(vmDBUnit), err)
+	}
+	vmDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "vmetrics.caddy"))
+	if err != nil || !strings.Contains(string(vmDrop), "@grafana host grafana.{$SITE_DOMAIN}") {
+		t.Fatalf("unexpected vmetrics.caddy drop:\n%s\nerr=%v", string(vmDrop), err)
+	}
+	vmLinksDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "portal-links", "vmetrics.caddy"))
+	if err != nil || !strings.Contains(string(vmLinksDrop), `ui link "Grafana"`) {
+		t.Fatalf("unexpected vmetrics portal-links drop:\n%s\nerr=%v", string(vmLinksDrop), err)
 	}
 	if !strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy validate --config /etc/caddy/Caddyfile") ||
 		!strings.Contains(joinedCalls, "[gw] podman exec gw-caddy caddy reload --config /etc/caddy/Caddyfile") {

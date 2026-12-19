@@ -1,0 +1,42 @@
+[Unit]
+Description=VictoriaMetrics Alerting Engine
+After=vmetrics-ts.service vmetrics-db.service
+Wants=vmetrics-ts.service vmetrics-db.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-alert
+Image=docker.io/victoriametrics/vmalert:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=vmetrics-rules-data.volume:/etc/alerts:Z
+
+# Arguments
+Exec=\
+  -rule=/etc/alerts/*.yml \
+  -datasource.url=http://127.0.0.1:8428 \
+  -remoteWrite.url=http://127.0.0.1:8428 \
+  -remoteRead.url=http://127.0.0.1:8428 \
+  -httpListenAddr=[::]:8880
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:8880/-/healthy || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

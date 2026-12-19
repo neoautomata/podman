@@ -1,0 +1,49 @@
+[Unit]
+Description=Tailscale for VictoriaMetrics
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-ts
+Image=ghcr.io/tailscale/tailscale:stable
+Pull=missing
+Pod=vmetrics.pod
+
+# Security, devices, and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+# Grant TUN access and network capabilities for WireGuard.
+AddDevice=/dev/net/tun:/dev/net/tun
+AddCapability=NET_ADMIN
+AddCapability=NET_RAW
+
+# Storage
+Volume=vmetrics-ts-state.volume:/var/lib/tailscale:Z
+
+# Secrets
+Secret=vmetrics_ts_authkey
+
+# Environment
+Environment=TS_AUTHKEY=file:/run/secrets/vmetrics_ts_authkey
+Environment=TS_USERSPACE=false
+Environment=TS_AUTH_ONCE=true
+Environment=TS_STATE_DIR=/var/lib/tailscale
+Environment=TS_HOSTNAME=vmetrics
+Environment=TS_EXTRA_ARGS=--advertise-tags=tag:vmetrics
+Environment=TS_ENABLE_HEALTH_CHECK=true
+Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:8080
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

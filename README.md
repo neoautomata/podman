@@ -44,7 +44,7 @@ sudo ./install.sh
 `install.sh` runs `go test -race ./...`, compiles `./cmd/podctl`, installs `/usr/local/bin/podctl`, and writes `/etc/podctl/config.toml` pointing to this repository.
 Re-running `install.sh` rebuilds the binary and preserves an existing `/etc/podctl/config.toml`.
 
-Check host prerequisites. Next, apply the `gw`, `iot`, `pm`, and `vw` stacks:
+Check host prerequisites. Next, apply the `gw`, `iot`, `pm`, `vmetrics`, and `vw` stacks:
 
 ```bash
 sudo podctl doctor
@@ -98,7 +98,7 @@ Run the full unit and integration test suite:
 
 - [User Guide](docs/USER_GUIDE.md): Full CLI reference, `stack.toml` schema, templates, cross-stack drops, mixed networks, secrets, and troubleshooting.
 - [Agent Guide](AGENTS.md): Repository map, package boundaries, testing commands, and engineering rules for AI coding agents.
-- Stack Guides: [Gateway (`gw`)](stacks/gw/README.md), [IoT (`iot`)](stacks/iot/README.md), [PhoneMon (`pm`)](stacks/pm/README.md), and [VaultWarden (`vw`)](stacks/vw/README.md).
+- Stack Guides: [Gateway (`gw`)](stacks/gw/README.md), [IoT (`iot`)](stacks/iot/README.md), [PhoneMon (`pm`)](stacks/pm/README.md), [VictoriaMetrics (`vmetrics`)](stacks/vmetrics/README.md), and [VaultWarden (`vw`)](stacks/vw/README.md).
 
 ## Gateway Authentication Options
 

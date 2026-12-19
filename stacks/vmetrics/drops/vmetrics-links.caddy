@@ -1,0 +1,11 @@
+transform user {
+	match role authp/user
+	ui link "Grafana" "https://grafana.{$SITE_DOMAIN}" icon "las la-chart-area"
+}
+
+transform user {
+	match role authp/admin
+	ui link "Victoria Logs" "https://vlogs.{$SITE_DOMAIN}/select/vmui" icon "las la-file-alt"
+	ui link "Victoria Metrics (DB)" "https://vmetrics.{$SITE_DOMAIN}/vmui" icon "las la-ruler"
+	ui link "VM Alert" "https://vmalert.{$SITE_DOMAIN}/vmalert/alerts" icon "las la-exclamation-triangle"
+}

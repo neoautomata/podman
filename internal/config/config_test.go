@@ -39,8 +39,8 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 4 || ordered[0].Name != "gw" || ordered[1].Name != "iot" || ordered[2].Name != "pm" || ordered[3].Name != "vw" {
-		t.Fatalf("expected gw before iot, pm, and vw, got %v", ordered)
+	if len(ordered) < 5 || ordered[0].Name != "gw" || ordered[1].Name != "iot" || ordered[2].Name != "pm" || ordered[3].Name != "vmetrics" || ordered[4].Name != "vw" {
+		t.Fatalf("expected gw before iot, pm, vmetrics, and vw, got %v", ordered)
 	}
 }
 

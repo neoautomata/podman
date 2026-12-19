@@ -243,6 +243,8 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics.caddy"), filepath.Join(dir, "services", "vmetrics.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics-links.caddy"), filepath.Join(dir, "portal-links", "vmetrics.caddy"), false},
 	} {
 		raw, err := os.ReadFile(cp.src)
 		if err != nil {
@@ -346,9 +348,10 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		// Ignore write error in mock upstream handler because client disconnects are expected in abort tests.
 		_ = json.NewEncoder(w).Encode(map[string]string{
-			"host":        r.Host,
-			"path":        r.URL.Path,
-			"client_cert": r.Header.Get("X-Client-Cert-CN"),
+			"host":         r.Host,
+			"path":         r.URL.Path,
+			"client_cert":  r.Header.Get("X-Client-Cert-CN"),
+			"webauth_user": r.Header.Get("X-WEBAUTH-USER"),
 		})
 	}))
 	t.Cleanup(upstream.Close)
@@ -730,6 +733,57 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			}
 		}
 	})
+
+	// --- grafana.home.example.test ---
+	t.Run("grafana_requires_google_auth_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "grafana."+testSiteDomain, "/", xff, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("xff=%s: got %d Location=%q, want 302 to auth", xff, resp.StatusCode, loc)
+			}
+		}
+	})
+	t.Run("grafana_allows_google_auth_and_sets_webauth_user", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testExternalIP} {
+			resp, body := doReq(t, noCertClient, "grafana."+testSiteDomain, "/", xff, kidJWT, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("xff=%s: got %d, want 200", xff, resp.StatusCode)
+			}
+			var echo map[string]string
+			if err := json.Unmarshal([]byte(body), &echo); err != nil {
+				t.Fatalf("xff=%s: unmarshal echo: %v", xff, err)
+			}
+			if echo["webauth_user"] != "test@example.test" {
+				t.Fatalf("xff=%s: expected X-WEBAUTH-USER=test@example.test, got %q", xff, echo["webauth_user"])
+			}
+		}
+	})
+
+	// --- vlogs, vmalert, vmetrics ---
+	for _, sub := range []string{"vlogs", "vmalert", "vmetrics"} {
+		t.Run(sub+"_lan_and_tailnet_no_auth", func(t *testing.T) {
+			for _, xff := range []string{testLANIP, testTailnetIP} {
+				resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", xff, "", "")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s xff=%s: got %d, want 200", sub, xff, resp.StatusCode)
+				}
+			}
+		})
+		t.Run(sub+"_external_unauth_redirects", func(t *testing.T) {
+			resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", testExternalIP, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("%s: got %d Location=%q, want 302 to auth", sub, resp.StatusCode, loc)
+			}
+		})
+		t.Run(sub+"_external_valid_jwt_allowed", func(t *testing.T) {
+			resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: got %d, want 200", sub, resp.StatusCode)
+			}
+		})
+	}
 
 	// --- Untrusted CA client cert fails TLS handshake ---
 	t.Run("untrusted_client_cert_rejected_at_tls", func(t *testing.T) {

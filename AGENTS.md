@@ -21,6 +21,7 @@ This document describes the architecture, conventions, and verification steps fo
 - `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`).
 - `stacks/iot/`: Mosquitto MQTT, Zigbee2MQTT, and Tailscale Quadlet stack (`stack.toml`, 7 Quadlet unit files, `templates/mosquitto.conf`, `drops/iot.caddy`, and `drops/iot-links.caddy`).
 - `stacks/pm/`: PhoneMon server and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files including `pm-pm.container.tmpl`, `pm-server.containerfile`, `drops/pm.caddy.tmpl`, and `drops/pm-links.caddy`).
+- `stacks/vmetrics/`: VictoriaMetrics, VictoriaLogs, `vmalert`, Grafana, and Tailscale Quadlet stack (`stack.toml`, 11 Quadlet unit files including `vmetrics-db.container.tmpl`, `drops/vmetrics.caddy`, and `drops/vmetrics-links.caddy`).
 - `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy.tmpl`, and `drops/vw-links.caddy`).
 - `install.sh`: Bootstrap script that tests, builds, and installs `podctl` and `/etc/podctl/config.toml`.
 - `tests.sh`: Full unit (`go test -race -cover ./...`) and end-to-end integration test runner.

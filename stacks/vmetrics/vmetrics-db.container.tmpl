@@ -1,0 +1,44 @@
+[Unit]
+Description=VictoriaMetrics Server
+After=vmetrics-ts.service
+Wants=vmetrics-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-db
+Image=docker.io/victoriametrics/victoria-metrics:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=vmetrics-metrics-data.volume:/storage:Z
+# Host-only scrape configuration outside this public repository.
+Volume={{.Home}}/config/scrape-config.yaml:/scrape.yaml:ro,Z
+
+# Arguments
+Exec=\
+  -promscrape.config=/scrape.yaml \
+  -storageDataPath=/storage \
+  -httpListenAddr=[::]:8428 \
+  -selfScrapeInterval=1m \
+  -retentionPeriod=10y
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:8428/-/healthy || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

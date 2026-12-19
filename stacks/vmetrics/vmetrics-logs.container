@@ -1,0 +1,34 @@
+[Unit]
+Description=VictoriaLogs Server
+After=vmetrics-ts.service
+Wants=vmetrics-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-logs
+Image=docker.io/victoriametrics/victoria-logs:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=vmetrics-logs-data.volume:/storage:Z
+
+# Arguments
+Exec=\
+  -storageDataPath=/storage \
+  -httpListenAddr=[::]:9428 \
+  -retentionPeriod=31d
+
+# The upstream VictoriaLogs image has no shell or wget for an in-container health probe.
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target
