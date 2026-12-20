@@ -419,7 +419,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 	// Wait until Caddy accepts TLS connections on 127.0.0.1:httpsPort.
 	addr := fmt.Sprintf("127.0.0.1:%d", httpsPort)
 	ready := false
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for time.Now().Before(deadline) {

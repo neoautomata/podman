@@ -10,10 +10,12 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
+	"time"
 	"unsafe"
 
 	"github.com/podctl/podctl/internal/config"
@@ -331,8 +333,32 @@ func (a *App) runVersionCmd(args []string) error {
 	if fs.NArg() != 0 {
 		return errors.New("usage: podctl version")
 	}
-	_, err := fmt.Fprintf(a.Stdout, "podctl %s\n", Version)
+	_, err := fmt.Fprintf(a.Stdout, "podctl %s\n", resolveVersion(Version, debug.ReadBuildInfo))
 	return err
+}
+
+func resolveVersion(configured string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	trimmed := strings.TrimSpace(configured)
+	if trimmed != "" && trimmed != "dev" {
+		return trimmed
+	}
+	if readBuildInfo != nil {
+		if info, ok := readBuildInfo(); ok && info != nil {
+			var vcsTime, vcsRev string
+			for _, s := range info.Settings {
+				switch s.Key {
+				case "vcs.time":
+					vcsTime = s.Value
+				case "vcs.revision":
+					vcsRev = s.Value
+				}
+			}
+			if parsed, err := time.Parse(time.RFC3339Nano, vcsTime); err == nil {
+				return vcs.FormatVersion(parsed, vcsRev)
+			}
+		}
+	}
+	return "dev"
 }
 
 func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg config.HostConfig, gopts globalOpts) error {

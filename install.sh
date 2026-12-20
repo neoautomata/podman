@@ -110,6 +110,7 @@ parse_args() {
 }
 
 check_prerequisites() {
+  require_command date
   require_command go
   require_command install
   require_command mktemp
@@ -117,6 +118,24 @@ check_prerequisites() {
   require_command cmp
   require_command dirname
   require_command basename
+}
+
+compute_build_version() {
+  local repo_dir="$1"
+  local ts=""
+  local rev=""
+  ts="$(date -u '+%Y.%m.%d_%H%M')"
+  if [[ -d "$repo_dir/.jj" ]] && command -v jj >/dev/null 2>&1; then
+    rev="$( (cd "$repo_dir" && jj log -r '@-' --no-graph -T 'commit_id ++ "\n"') 2>/dev/null | head -n 1 | tr -d '[:space:]' )" || rev=""
+  elif [[ -e "$repo_dir/.git" ]] && command -v git >/dev/null 2>&1; then
+    rev="$( (cd "$repo_dir" && git rev-parse HEAD) 2>/dev/null | tr -d '[:space:]' )" || rev=""
+  fi
+  if [[ "$rev" =~ ^[0-9a-fA-F]{4,64}$ ]]; then
+    rev="${rev,,}"
+    printf '%s-%s\n' "$ts" "${rev:0:12}"
+  else
+    printf '%s\n' "$ts"
+  fi
 }
 
 validate_no_symlink_ancestors() {
@@ -248,11 +267,13 @@ main() {
     (cd "$repo_dir" && go test -race ./...)
   fi
 
+  local build_version=""
+  build_version="$(compute_build_version "$repo_dir")"
   local build_tmp=""
   build_tmp="$(mktemp "${TMPDIR:-/tmp}/podctl-build.XXXXXX")"
   TMP_FILES+=("$build_tmp")
-  log_info "Building podctl from $repo_dir."
-  (cd "$repo_dir" && go build -o "$build_tmp" ./cmd/podctl)
+  log_info "Building podctl (${build_version}) from $repo_dir."
+  (cd "$repo_dir" && go build -o "$build_tmp" -ldflags "-X github.com/podctl/podctl/internal/cli.Version=${build_version}" ./cmd/podctl)
 
   install_atomic "$build_tmp" "$BIN_PATH" "0755"
   rm -f -- "$build_tmp"

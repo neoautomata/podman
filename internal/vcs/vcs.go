@@ -8,12 +8,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/fsutil"
 )
 
-var validBranchRe = regexp.MustCompile(`^[A-Za-z0-9._/@-]+$`)
+const versionLDFlagVar = "github.com/podctl/podctl/internal/cli.Version"
+
+var (
+	validBranchRe     = regexp.MustCompile(`^[A-Za-z0-9._/@-]+$`)
+	validCommitHashRe = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
+)
 
 // Kind identifies the detected version-control system.
 type Kind string
@@ -189,6 +195,31 @@ func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, all
 	return res, nil
 }
 
+// FormatVersion builds a version string as YYYY.MM.DD_HHMM-<commit> in UTC,
+// or YYYY.MM.DD_HHMM when no valid hexadecimal commit hash is provided.
+func FormatVersion(t time.Time, commit string) string {
+	ts := t.UTC().Format("2006.01.02_1504")
+	trimmed := strings.TrimSpace(commit)
+	if !validCommitHashRe.MatchString(trimmed) {
+		return ts
+	}
+	if len(trimmed) > 12 {
+		trimmed = trimmed[:12]
+	}
+	return ts + "-" + strings.ToLower(trimmed)
+}
+
+// BuildVersion resolves the current repository commit hash when available and
+// returns the formatted build version string for now.
+func BuildVersion(ctx context.Context, runner execx.Runner, repoPath string, now time.Time) string {
+	rev, err := HeadRev(ctx, runner, repoPath)
+	if err != nil {
+		// Ignore VCS lookup errors so builds without .git/.jj still embed the build timestamp.
+		rev = ""
+	}
+	return FormatVersion(now, rev)
+}
+
 // SelfBuild runs go test -race, builds ./cmd/podctl, and atomically installs it to binPath.
 func SelfBuild(ctx context.Context, runner execx.Runner, repoPath, binPath string, skipTests bool) error {
 	opts := execx.RunOptions{Dir: repoPath}
@@ -208,7 +239,9 @@ func SelfBuild(ctx context.Context, runner execx.Runner, repoPath, binPath strin
 	}()
 
 	builtPath := filepath.Join(tmpDir, "podctl")
-	if _, err := runner.Run(ctx, opts, "go", "build", "-o", builtPath, "./cmd/podctl"); err != nil {
+	ver := BuildVersion(ctx, runner, repoPath, time.Now())
+	ldflags := fmt.Sprintf("-X %s=%s", versionLDFlagVar, ver)
+	if _, err := runner.Run(ctx, opts, "go", "build", "-o", builtPath, "-ldflags", ldflags, "./cmd/podctl"); err != nil {
 		return fmt.Errorf("go build ./cmd/podctl failed: %w", err)
 	}
 

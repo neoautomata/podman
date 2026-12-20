@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/podctl/podctl/internal/execx"
 )
@@ -287,11 +289,12 @@ func TestSelfBuild(t *testing.T) {
 
 	sawTest := false
 	sawBuild := false
+	versionFlagRe := regexp.MustCompile(`-ldflags -X github\.com/podctl/podctl/internal/cli\.Version=[0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4} \./cmd/podctl$`)
 	for _, c := range r.calls {
 		if c == "go test -race ./..." {
 			sawTest = true
 		}
-		if strings.HasPrefix(c, "go build -o ") && strings.HasSuffix(c, " ./cmd/podctl") {
+		if strings.HasPrefix(c, "go build -o ") && versionFlagRe.MatchString(c) {
 			sawBuild = true
 		}
 	}
@@ -299,7 +302,7 @@ func TestSelfBuild(t *testing.T) {
 		t.Fatalf("expected go test -race ./..., got calls: %v", r.calls)
 	}
 	if !sawBuild {
-		t.Fatalf("expected go build ./cmd/podctl, got calls: %v", r.calls)
+		t.Fatalf("expected go build with version ldflags, got calls: %v", r.calls)
 	}
 
 	gotBytes, err := os.ReadFile(binPath)
@@ -391,5 +394,50 @@ func TestHeadRev(t *testing.T) {
 	}
 	if _, err := HeadRev(context.Background(), &mockVCSRunner{jjParent: "   "}, jjDir); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("HeadRev jj empty expected error, got %v", err)
+	}
+}
+
+func TestFormatAndBuildVersion(t *testing.T) {
+	loc := time.FixedZone("UTC+2", 2*3600)
+	ts := time.Date(2026, 12, 20, 15, 34, 56, 0, loc) // 13:34 UTC
+
+	tests := []struct {
+		name   string
+		commit string
+		want   string
+	}{
+		{"full_hex_truncated_and_lowered", "ABCDEF1234567890abcdef1234567890abcdef12", "2026.12.20_1334-abcdef123456"},
+		{"short_hex", "deadbeef", "2026.12.20_1334-deadbeef"},
+		{"empty_commit", "", "2026.12.20_1334"},
+		{"invalid_non_hex", "not-a-hash", "2026.12.20_1334"},
+		{"too_short_hex", "abc", "2026.12.20_1334"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatVersion(ts, tc.commit); got != tc.want {
+				t.Fatalf("FormatVersion(%q) = %q, want %q", tc.commit, got, tc.want)
+			}
+		})
+	}
+
+	noRepo := t.TempDir()
+	if got := BuildVersion(context.Background(), &mockVCSRunner{}, noRepo, ts); got != "2026.12.20_1334" {
+		t.Fatalf("BuildVersion no repo = %q, want 2026.12.20_1334", got)
+	}
+
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := BuildVersion(context.Background(), &mockVCSRunner{}, gitDir, ts); got != "2026.12.20_1334-aaa111" {
+		t.Fatalf("BuildVersion git repo = %q, want 2026.12.20_1334-aaa111", got)
+	}
+
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := BuildVersion(context.Background(), &mockVCSRunner{jjParent: "0123456789abcdef9999"}, jjDir, ts); got != "2026.12.20_1334-0123456789ab" {
+		t.Fatalf("BuildVersion jj repo = %q, want 2026.12.20_1334-0123456789ab", got)
 	}
 }

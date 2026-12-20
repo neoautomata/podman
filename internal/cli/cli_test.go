@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"testing"
@@ -218,6 +219,55 @@ func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
 	stderr.Reset()
 	if code := app.Run(context.Background(), []string{"version", "--help"}); code != 0 || strings.Contains(stderr.String(), "[ERROR]") {
 		t.Fatalf("version --help failed: code=%d stderr=%q", code, stderr.String())
+	}
+
+	for _, tc := range []struct {
+		name       string
+		configured string
+		info       *debug.BuildInfo
+		want       string
+	}{
+		{
+			name:       "explicit_ldflags_wins",
+			configured: "2026.12.20_1334-deadbeef",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
+				{Key: "vcs.revision", Value: "000011112222"},
+			}},
+			want: "2026.12.20_1334-deadbeef",
+		},
+		{
+			name:       "buildinfo_with_time_and_revision",
+			configured: "dev",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.time", Value: "2026-12-20T13:34:00Z"},
+				{Key: "vcs.revision", Value: "ABCDEF1234567890"},
+			}},
+			want: "2026.12.20_1334-abcdef123456",
+		},
+		{
+			name:       "buildinfo_with_time_only",
+			configured: "dev",
+			info: &debug.BuildInfo{Settings: []debug.BuildSetting{
+				{Key: "vcs.time", Value: "2026-12-20T13:34:00Z"},
+			}},
+			want: "2026.12.20_1334",
+		},
+		{
+			name:       "no_buildinfo_falls_back_to_dev",
+			configured: "dev",
+			info:       nil,
+			want:       "dev",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := func() (*debug.BuildInfo, bool) {
+				return tc.info, tc.info != nil
+			}
+			if got := resolveVersion(tc.configured, reader); got != tc.want {
+				t.Fatalf("resolveVersion(%q) = %q, want %q", tc.configured, got, tc.want)
+			}
+		})
 	}
 
 	for _, helpArg := range []string{"--help", "-h", "help"} {

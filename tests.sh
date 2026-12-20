@@ -56,6 +56,11 @@ main() {
   if [[ ! -x "$bin_path" ]]; then
     fail "install.sh did not create executable podctl binary at $bin_path"
   fi
+  local ver_out=""
+  ver_out="$("$bin_path" version)"
+  if [[ ! "$ver_out" =~ ^podctl\ [0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4}(-[0-9a-f]{4,12})?$ ]]; then
+    fail "install.sh did not embed expected version format in podctl: $ver_out"
+  fi
   if [[ ! -f "$cfg_path" ]]; then
     fail "install.sh did not create host config at $cfg_path"
   fi
