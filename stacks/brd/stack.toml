@@ -1,0 +1,60 @@
+name = "brd"
+description = "E-paper wall display server with embedded Tailscale tsnet"
+user = "brd"
+rootful = false
+primary_unit = "brd.service"
+
+units = [
+  "brd-data.volume",
+  "brd.container.tmpl",
+]
+
+[[secrets]]
+name = "brd_ts_authkey"
+prompt = "Tailscale auth key for brd"
+sensitive = true
+
+[[host_vars]]
+name = "brd_repo"
+prompt = "Absolute path to local brd repository"
+sensitive = false
+pattern = '^/[^[:cntrl:]]+$'
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "brd.caddy"
+src = "drops/brd.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "http_services"
+filename = "brd.caddy"
+src = "drops/brd-http.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "brd.caddy"
+src = "drops/brd-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.builds]]
+containerfile = "brd.containerfile"
+local_image = "localhost/brd:latest"
+service = "brd.service"
+source_repo_var = "brd_repo"
+source_branch = "main"
+source_pull = true
+
+[backup]
+enabled = true
+volumes = ["brd-data"]
+include_config = true
+excludes = [
+  "brd-data:screenshots/**",
+  "brd-data:imgs/**",
+]

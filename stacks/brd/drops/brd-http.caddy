@@ -1,0 +1,14 @@
+http://brd.{$SITE_DOMAIN} {
+	import named_matchers
+
+	handle @localnet {
+		reverse_proxy {
+			import ts_upstream brd 80
+			header_up -X-WEBAUTH-USER
+		}
+	}
+
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}

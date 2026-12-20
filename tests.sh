@@ -626,6 +626,9 @@ with open(dst, "w", encoding="utf-8") as fh:
     done
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
     cp "$REPO_DIR/stacks/pm/drops/pm-links.caddy" "$caddy_dir/portal-links/pm.caddy"
+    cp "$REPO_DIR/stacks/brd/drops/brd.caddy" "$caddy_dir/services/brd.caddy"
+    cp "$REPO_DIR/stacks/brd/drops/brd-http.caddy" "$caddy_dir/http-services/brd.caddy"
+    cp "$REPO_DIR/stacks/brd/drops/brd-links.caddy" "$caddy_dir/portal-links/brd.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot.caddy" "$caddy_dir/services/iot.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics.caddy" "$caddy_dir/services/vmetrics.caddy"

@@ -1,0 +1,40 @@
+[Unit]
+Description=E-paper Wall Display Server (brd)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=brd
+Image=localhost/brd:latest
+AutoUpdate=local
+Pull=never
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage (place host-local config.json with mode 0600 outside the repo).
+Volume={{.Home}}/config/config.json:/config/config.json:ro,Z
+Volume=brd-data.volume:/data:Z
+ShmSize=256m
+
+# Secrets
+Secret=brd_ts_authkey,type=env,target=TS_AUTHKEY
+
+# Environment
+Environment=BRD_CONFIG=/config/config.json
+
+# Health
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:1234/ckengine5.css || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target default.target

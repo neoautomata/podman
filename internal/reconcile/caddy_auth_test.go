@@ -245,6 +245,9 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics.caddy"), filepath.Join(dir, "services", "vmetrics.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics-links.caddy"), filepath.Join(dir, "portal-links", "vmetrics.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd.caddy"), filepath.Join(dir, "services", "brd.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd-http.caddy"), filepath.Join(dir, "http-services", "brd.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd-links.caddy"), filepath.Join(dir, "portal-links", "brd.caddy"), false},
 	} {
 		raw, err := os.ReadFile(cp.src)
 		if err != nil {
@@ -317,6 +320,11 @@ func TestCaddyAdaptRoutePolicyAST(t *testing.T) {
 		`"delete":["X-Client-Cert-CN"]`,
 		`"/ingest/v1"`,
 		`"/ingest/v1/*"`,
+		`"/edit*"`,
+		`"/update*"`,
+		`"/newtoken*"`,
+		`"/savetoken*"`,
+		`"delete":["X-WEBAUTH-USER"]`,
 		`(^|,)CN=pm\\.home\\.example\\.test(,|$)`,
 		`^CN=vw\\.home\\.example\\.test(,|$)`,
 	} {
@@ -357,22 +365,43 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
 
-	// Reserve a free loopback port for Caddy HTTPS.
+	// Reserve free loopback ports for Caddy HTTPS and HTTP.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("reserve loopback port: %v", err)
+		t.Fatalf("reserve loopback HTTPS port: %v", err)
 	}
 	httpsPort := ln.Addr().(*net.TCPAddr).Port
 	if err := ln.Close(); err != nil {
-		t.Fatalf("close probe listener: %v", err)
+		t.Fatalf("close HTTPS probe listener: %v", err)
+	}
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback HTTP port: %v", err)
+	}
+	httpPort := httpLn.Addr().(*net.TCPAddr).Port
+	if err := httpLn.Close(); err != nil {
+		t.Fatalf("close HTTP probe listener: %v", err)
 	}
 
 	pki := buildTestPKI(t, t.TempDir())
-	_, caddyfilePath := stageTestCaddyDir(t, pki)
+	stagedDir, caddyfilePath := stageTestCaddyDir(t, pki)
 	raw, err := os.ReadFile(caddyfilePath)
 	if err != nil {
 		t.Fatalf("read staged Caddyfile: %v", err)
 	}
+
+	// Bind staged HTTP drop to the reserved loopback port.
+	brdHTTPPath := filepath.Join(stagedDir, "http-services", "brd.caddy")
+	rawBrdHTTP, err := os.ReadFile(brdHTTPPath)
+	if err != nil {
+		t.Fatalf("read staged brd-http.caddy: %v", err)
+	}
+	oldBrdHTTPHeader := "http://brd.{$SITE_DOMAIN} {"
+	newBrdHTTPHeader := fmt.Sprintf("http://brd.{$SITE_DOMAIN}:%d {\n\tbind 127.0.0.1", httpPort)
+	if !strings.Contains(string(rawBrdHTTP), oldBrdHTTPHeader) {
+		t.Fatalf("could not locate brd HTTP site header in brd-http.caddy")
+	}
+	writeBackupTestFile(t, brdHTTPPath, strings.Replace(string(rawBrdHTTP), oldBrdHTTPHeader, newBrdHTTPHeader, 1))
 
 	// Replace only Cloudflare ACME TLS, Tailscale dynamic DNS, and listen address for loopback testing.
 	text := string(raw)
@@ -784,6 +813,153 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	// --- brd.home.example.test (HTTPS) ---
+	t.Run("brd_readonly_lan_and_tailnet_no_auth_and_no_spoofed_webauth_user", func(t *testing.T) {
+		for _, path := range []string{"/", "/img", "/img.sha"} {
+			for _, xff := range []string{testLANIP, testTailnetIP} {
+				url := fmt.Sprintf("https://brd.%s:%d%s", testSiteDomain, httpsPort, path)
+				req, err := http.NewRequest(http.MethodGet, url, nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				req.Header.Set("X-Forwarded-For", xff)
+				req.Header.Set("X-WEBAUTH-USER", "spoofed@example.test")
+				req.Header.Set("X-Token-User-Email", "spoofed-token@example.test")
+				resp, err := noCertClient.Do(req)
+				if err != nil {
+					t.Fatalf("path=%s xff=%s: request failed: %v", path, xff, err)
+				}
+				bodyBytes, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					t.Fatalf("read body: %v", readErr)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("path=%s xff=%s: got %d, want 200", path, xff, resp.StatusCode)
+				}
+				var echo map[string]string
+				if err := json.Unmarshal(bodyBytes, &echo); err != nil {
+					t.Fatalf("path=%s xff=%s: unmarshal echo: %v", path, xff, err)
+				}
+				if echo["webauth_user"] != "" {
+					t.Fatalf("path=%s xff=%s: expected empty X-WEBAUTH-USER on unauthenticated route, got %q", path, xff, echo["webauth_user"])
+				}
+			}
+		}
+	})
+	t.Run("brd_readonly_external_requires_google_auth", func(t *testing.T) {
+		for _, path := range []string{"/", "/img", "/img.sha"} {
+			resp, _ := doReq(t, noCertClient, "brd."+testSiteDomain, path, testExternalIP, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("path=%s: got %d Location=%q, want 302 to auth", path, resp.StatusCode, loc)
+			}
+		}
+	})
+	t.Run("brd_readonly_external_allows_kid_jwt_and_sets_webauth_user", func(t *testing.T) {
+		resp, body := doReq(t, noCertClient, "brd."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+		var echo map[string]string
+		if err := json.Unmarshal([]byte(body), &echo); err != nil {
+			t.Fatalf("unmarshal echo: %v", err)
+		}
+		if echo["webauth_user"] != "test@example.test" {
+			t.Fatalf("expected X-WEBAUTH-USER=test@example.test, got %q", echo["webauth_user"])
+		}
+	})
+	t.Run("brd_restricted_paths_require_google_auth_parent_on_all_networks", func(t *testing.T) {
+		for _, path := range []string{"/edit", "/update", "/newtoken", "/savetoken"} {
+			for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+				resp, _ := doReq(t, noCertClient, "brd."+testSiteDomain, path, xff, "", "")
+				loc := resp.Header.Get("Location")
+				if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+					t.Fatalf("path=%s xff=%s: unauth got %d Location=%q, want 302 to auth", path, xff, resp.StatusCode, loc)
+				}
+
+				respKid, _ := doReq(t, noCertClient, "brd."+testSiteDomain, path, xff, kidJWT, "")
+				if respKid.StatusCode != http.StatusForbidden {
+					t.Fatalf("path=%s xff=%s: kid JWT got %d, want 403", path, xff, respKid.StatusCode)
+				}
+
+				for _, jwt := range []string{parentJWT, adminJWT} {
+					respOK, body := doReq(t, noCertClient, "brd."+testSiteDomain, path, xff, jwt, "")
+					if respOK.StatusCode != http.StatusOK {
+						t.Fatalf("path=%s xff=%s: parent/admin JWT got %d, want 200", path, xff, respOK.StatusCode)
+					}
+					var echo map[string]string
+					if err := json.Unmarshal([]byte(body), &echo); err != nil {
+						t.Fatalf("path=%s xff=%s: unmarshal echo: %v", path, xff, err)
+					}
+					if echo["webauth_user"] != "test@example.test" {
+						t.Fatalf("path=%s xff=%s: expected X-WEBAUTH-USER=test@example.test, got %q", path, xff, echo["webauth_user"])
+					}
+				}
+			}
+		}
+	})
+
+	// --- brd.home.example.test (HTTP LAN-only drop) ---
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, fmt.Sprintf("127.0.0.1:%d", httpPort))
+			},
+		},
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	t.Run("brd_http_lan_allows_and_strips_webauth_user", func(t *testing.T) {
+		url := fmt.Sprintf("http://brd.%s:%d/img.sha", testSiteDomain, httpPort)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("X-Forwarded-For", testLANIP)
+		req.Header.Set("X-WEBAUTH-USER", "spoofed@example.test")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("http request failed: %v", err)
+		}
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read body: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+		var echo map[string]string
+		if err := json.Unmarshal(bodyBytes, &echo); err != nil {
+			t.Fatalf("unmarshal echo: %v", err)
+		}
+		if echo["webauth_user"] != "" {
+			t.Fatalf("expected X-WEBAUTH-USER stripped on HTTP route, got %q", echo["webauth_user"])
+		}
+	})
+	t.Run("brd_http_non_lan_redirects_to_https", func(t *testing.T) {
+		for _, xff := range []string{testTailnetIP, testExternalIP} {
+			url := fmt.Sprintf("http://brd.%s:%d/img.sha", testSiteDomain, httpPort)
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("X-Forwarded-For", xff)
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("xff=%s: http request failed: %v", xff, err)
+			}
+			_ = resp.Body.Close()
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://brd."+testSiteDomain) {
+				t.Fatalf("xff=%s: got %d Location=%q, want 301 to https://brd.%s", xff, resp.StatusCode, loc, testSiteDomain)
+			}
+		}
+	})
 
 	// --- Untrusted CA client cert fails TLS handshake ---
 	t.Run("untrusted_client_cert_rejected_at_tls", func(t *testing.T) {

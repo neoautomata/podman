@@ -1,0 +1,30 @@
+@brd host brd.{$SITE_DOMAIN}
+handle @brd {
+	import named_matchers
+
+	@brd_restricted_paths {
+		path /edit* /update* /newtoken* /savetoken*
+	}
+	handle @brd_restricted_paths {
+		authorize with google_auth_parent
+		reverse_proxy {
+			import ts_upstream brd 80
+			header_up X-WEBAUTH-USER {header.X-Token-User-Email}
+		}
+	}
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream brd 80
+			header_up X-WEBAUTH-USER {header.X-Token-User-Email}
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream brd 80
+			header_up -X-WEBAUTH-USER
+		}
+	}
+}

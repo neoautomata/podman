@@ -1,0 +1,4 @@
+transform user {
+	match role authp/user
+	ui link "Board" "https://brd.{$SITE_DOMAIN}" icon "las la-calendar"
+}

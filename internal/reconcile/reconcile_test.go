@@ -694,6 +694,8 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"vw_domain":               "https://vw.home.example.test",
 			"pm_ts_authkey":           "tskey-pm",
 			"phone_mon_repo":          "/opt/src/phone_mon",
+			"brd_ts_authkey":          "tskey-brd",
+			"brd_repo":                "/opt/src/brd",
 			"iot_ts_authkey":          "tskey-iot",
 			"iot_z2m_mqtt_password":   "mqtt-secret",
 			"zigbee_device":           "/dev/serial/by-id/usb-test-zigbee",
@@ -719,7 +721,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-gw.toml", "podctl-iot.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-brd.toml", "podctl-gw.toml", "podctl-iot.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
