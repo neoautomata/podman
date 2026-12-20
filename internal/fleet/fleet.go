@@ -273,9 +273,17 @@ func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, 
 	return err
 }
 
+// ExecOptions configures optional settings for running a command in a container.
+type ExecOptions struct {
+	User string
+}
+
 // Exec runs a command inside a container under the stack's user.
-func (m *Manager) Exec(ctx context.Context, st *config.Stack, container string, cmdArgs []string, stdin io.Reader, stdout, stderr io.Writer) error {
+func (m *Manager) Exec(ctx context.Context, st *config.Stack, container string, cmdArgs []string, opts ExecOptions, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := validateContainerName(container); err != nil {
+		return err
+	}
+	if err := validateExecUser(opts.User); err != nil {
 		return err
 	}
 	if len(cmdArgs) == 0 {
@@ -288,6 +296,9 @@ func (m *Manager) Exec(ctx context.Context, st *config.Stack, container string, 
 	args := []string{"exec"}
 	if stdin != nil {
 		args = append(args, "-i")
+	}
+	if opts.User != "" {
+		args = append(args, "--user", opts.User)
 	}
 	args = append(args, "--", container)
 	args = append(args, cmdArgs...)
@@ -334,6 +345,31 @@ func (m *Manager) SecretList(ctx context.Context, st *config.Stack) ([]SecretSta
 		})
 	}
 	return out, nil
+}
+
+// SecretInspect writes Podman metadata for one stack secret to stdout.
+// When showSecret is true, Podman includes the secret value in the JSON output.
+func (m *Manager) SecretInspect(ctx context.Context, st *config.Stack, secretName string, showSecret bool, stdout, stderr io.Writer) error {
+	if err := config.ValidateSecretName(secretName); err != nil {
+		return err
+	}
+	user, err := m.lookupStackUser(ctx, st)
+	if err != nil {
+		return err
+	}
+	args := []string{"secret", "inspect"}
+	if showSecret {
+		args = append(args, "--showsecret")
+	}
+	args = append(args, "--", secretName)
+	_, err = m.Runner.RunAsUser(ctx, user, execx.RunOptions{
+		Stdout: stdout,
+		Stderr: stderr,
+	}, "podman", args...)
+	if err != nil {
+		return fmt.Errorf("inspect secret %s for %s: %w", secretName, st.Name, err)
+	}
+	return nil
 }
 
 // SecretSet creates or replaces a Podman secret by streaming value over stdin.
@@ -566,6 +602,25 @@ func (m *Manager) lookupStackUser(ctx context.Context, st *config.Stack) (execx.
 func validateContainerName(container string) error {
 	if container == "" || strings.HasPrefix(container, "-") || strings.Contains(container, "/") || strings.ContainsAny(container, " \t\r\n") {
 		return fmt.Errorf("invalid container name: %q", container)
+	}
+	return nil
+}
+
+func validateExecUser(execUser string) error {
+	if execUser == "" {
+		return nil
+	}
+	if strings.HasPrefix(execUser, "-") || strings.Contains(execUser, "/") || strings.ContainsAny(execUser, " \t\r\n") {
+		return fmt.Errorf("invalid container user: %q", execUser)
+	}
+	parts := strings.Split(execUser, ":")
+	if len(parts) > 2 {
+		return fmt.Errorf("invalid container user: %q", execUser)
+	}
+	for _, p := range parts {
+		if p == "" {
+			return fmt.Errorf("invalid container user: %q", execUser)
+		}
 	}
 	return nil
 }

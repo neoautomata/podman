@@ -113,7 +113,7 @@ _podctl_completions() {
       continue
     fi
     case "$cmd:$w" in
-      apply:--update-mode|diff:--update-mode|sync:--branch|logs:-n|logs:--since|update:--min-age-days|update:--pull-timeout|update:--build-timeout)
+      apply:--update-mode|diff:--update-mode|sync:--branch|logs:-n|logs:--since|exec:-u|exec:--user|update:--min-age-days|update:--pull-timeout|update:--build-timeout)
         i=$((i + 2))
         continue
         ;;
@@ -204,8 +204,11 @@ _podctl_completions() {
       fi
       ;;
     exec)
+      if [[ "$prev" == "-u" || "$prev" == "--user" ]]; then
+        return 0
+      fi
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "-u --user --help" -- "$cur")
         return 0
       fi
       if [[ ${#pos[@]} -eq 0 ]]; then
@@ -219,15 +222,19 @@ _podctl_completions() {
       ;;
     secret)
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
+        if [[ "${pos[0]:-}" == "inspect" ]]; then
+          mapfile -t COMPREPLY < <(compgen -W "--showsecret --help" -- "$cur")
+        else
+          mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
+        fi
         return 0
       fi
       if [[ ${#pos[@]} -eq 0 ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "list set" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "list inspect set" -- "$cur")
       elif [[ ${#pos[@]} -eq 1 ]]; then
         stacks="$(_podctl_complete_dynamic stacks)"
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
-      elif [[ ${#pos[@]} -eq 2 && "${pos[0]}" == "set" ]]; then
+      elif [[ ${#pos[@]} -eq 2 && ( "${pos[0]}" == "set" || "${pos[0]}" == "inspect" ) ]]; then
         local secrets=""
         secrets="$(_podctl_complete_dynamic secrets "${pos[1]}")"
         mapfile -t COMPREPLY < <(compgen -W "$secrets" -- "$cur")

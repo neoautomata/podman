@@ -557,7 +557,7 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     COMP_WORDS=("$bin" "--config" "$cfg" "secret" "")
     COMP_CWORD=4
     _podctl_completions
-    [[ "${COMPREPLY[*]}" == "list set" ]]
+    [[ "${COMPREPLY[*]}" == "list inspect set" ]]
   ' _ "$comp_path" "$bin_path" "$host_cfg"
   pass "e2e_bash_completion"
 

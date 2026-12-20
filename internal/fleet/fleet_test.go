@@ -368,7 +368,7 @@ func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
 	st := &config.Stack{Name: "vw", User: "vw"}
 
 	var out, errBuf bytes.Buffer
-	if err := m.Exec(context.Background(), st, "vw-vw", []string{"sh", "-c", "cat"}, strings.NewReader("hi"), &out, &errBuf); err != nil {
+	if err := m.Exec(context.Background(), st, "vw-vw", []string{"sh", "-c", "cat"}, ExecOptions{}, strings.NewReader("hi"), &out, &errBuf); err != nil {
 		t.Fatalf("Exec with stdin failed: %v", err)
 	}
 	wantWithStdin := "[vw] podman exec -i -- vw-vw sh -c cat"
@@ -376,7 +376,7 @@ func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
 		t.Fatalf("expected -i and -- with stdin:\ngot:  %s\nwant: %s", got, wantWithStdin)
 	}
 
-	if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, nil, &out, &errBuf); err != nil {
+	if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, ExecOptions{}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("Exec without stdin failed: %v", err)
 	}
 	wantNoStdin := "[vw] podman exec -- vw-vw id"
@@ -384,13 +384,27 @@ func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
 		t.Fatalf("expected -- without -i when stdin is nil:\ngot:  %s\nwant: %s", got, wantNoStdin)
 	}
 
-	if err := m.Exec(context.Background(), st, "vw-vw", nil, nil, &out, &errBuf); err == nil {
+	if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, ExecOptions{User: "1883:1883"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("Exec with user failed: %v", err)
+	}
+	wantWithUser := "[vw] podman exec --user 1883:1883 -- vw-vw id"
+	if got := r.calls[len(r.calls)-1]; got != wantWithUser {
+		t.Fatalf("expected --user with ExecOptions.User:\ngot:  %s\nwant: %s", got, wantWithUser)
+	}
+
+	if err := m.Exec(context.Background(), st, "vw-vw", nil, ExecOptions{}, nil, &out, &errBuf); err == nil {
 		t.Fatal("expected error for empty exec command")
 	}
 
 	for _, badContainer := range []string{"", "-u", "--privileged", "a/b", "foo bar"} {
-		if err := m.Exec(context.Background(), st, badContainer, []string{"id"}, nil, &out, &errBuf); err == nil {
+		if err := m.Exec(context.Background(), st, badContainer, []string{"id"}, ExecOptions{}, nil, &out, &errBuf); err == nil {
 			t.Fatalf("expected error for invalid container name %q", badContainer)
+		}
+	}
+
+	for _, badUser := range []string{"-u", "--privileged", "root/wheel", "bad user", ":", "1883:", ":1883", "a:b:c"} {
+		if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, ExecOptions{User: badUser}, nil, &out, &errBuf); err == nil {
+			t.Fatalf("expected error for invalid container user %q", badUser)
 		}
 	}
 }
@@ -424,8 +438,9 @@ func TestSecretListAndSet(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects invalid secret names in SecretList and SecretSet", func(t *testing.T) {
+	t.Run("rejects invalid secret names in SecretList, SecretInspect, and SecretSet", func(t *testing.T) {
 		m := newTestManager(t, &mockFleetRunner{})
+		var out, errBuf bytes.Buffer
 		for _, badName := range []string{"", "-f", "--driver=file", "a/b"} {
 			badStack := &config.Stack{
 				Name:    "vw",
@@ -435,9 +450,42 @@ func TestSecretListAndSet(t *testing.T) {
 			if _, err := m.SecretList(context.Background(), badStack); err == nil {
 				t.Fatalf("expected SecretList error for %q", badName)
 			}
+			if err := m.SecretInspect(context.Background(), st, badName, false, &out, &errBuf); err == nil {
+				t.Fatalf("expected SecretInspect error for %q", badName)
+			}
 			if err := m.SecretSet(context.Background(), st, badName, "val"); err == nil {
 				t.Fatalf("expected SecretSet error for %q", badName)
 			}
+		}
+	})
+
+	t.Run("SecretInspect passes showsecret flag and streams stdout", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					_, _ = fmt.Fprintf(opts.Stdout, "[{\"Args\":%q}]\n", strings.Join(args, " "))
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		var out, errBuf bytes.Buffer
+		if err := m.SecretInspect(context.Background(), st, "present", false, &out, &errBuf); err != nil {
+			t.Fatalf("SecretInspect failed: %v", err)
+		}
+		if got := r.calls[len(r.calls)-1]; got != "[vw] podman secret inspect -- present" {
+			t.Fatalf("unexpected SecretInspect call: %s", got)
+		}
+		if !strings.Contains(out.String(), "secret inspect -- present") {
+			t.Fatalf("expected stdout from SecretInspect, got %q", out.String())
+		}
+
+		out.Reset()
+		if err := m.SecretInspect(context.Background(), st, "present", true, &out, &errBuf); err != nil {
+			t.Fatalf("SecretInspect --showsecret failed: %v", err)
+		}
+		if got := r.calls[len(r.calls)-1]; got != "[vw] podman secret inspect --showsecret -- present" {
+			t.Fatalf("unexpected SecretInspect --showsecret call: %s", got)
 		}
 	})
 

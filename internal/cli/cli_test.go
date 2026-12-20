@@ -300,6 +300,7 @@ func TestCLIVersionHelpAndSubcommandHelp(t *testing.T) {
 		{"exec", "--help"},
 		{"secret", "--help"},
 		{"secret", "list", "--help"},
+		{"secret", "inspect", "--help"},
 		{"secret", "set", "-h"},
 		{"volume", "--help"},
 		{"volume", "export", "--help"},
@@ -400,9 +401,18 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 		t.Fatal("expected logs -n 0 to fail")
 	}
 
-	// exec
+	// exec (default user, -u, --user, and invalid user rejection)
 	if code, _, errOut = runCLI("exec", "vw", "vw-vw", "--", "id"); code != 0 {
 		t.Fatalf("exec failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut = runCLI("exec", "-u", "1883", "vw", "vw-vw", "--", "id"); code != 0 {
+		t.Fatalf("exec -u failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut = runCLI("exec", "--user", "mosquitto:mosquitto", "vw", "vw-vw", "--", "id"); code != 0 {
+		t.Fatalf("exec --user failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, _ = runCLI("exec", "-u", "-bad", "vw", "vw-vw", "--", "id"); code == 0 {
+		t.Fatal("expected exec with invalid user to fail")
 	}
 
 	// secret list (and trailing arg rejection)
@@ -411,6 +421,17 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 	}
 	if code, _, _ = runCLI("secret", "list", "vw", "extra"); code == 0 {
 		t.Fatal("expected secret list with trailing arg to fail")
+	}
+
+	// secret inspect (with and without --showsecret, plus missing arg rejection)
+	if code, _, errOut = runCLI("secret", "inspect", "vw", "vw_domain"); code != 0 {
+		t.Fatalf("secret inspect failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, errOut = runCLI("secret", "inspect", "--showsecret", "vw", "vw_domain"); code != 0 {
+		t.Fatalf("secret inspect --showsecret failed: code=%d stderr=%q", code, errOut)
+	}
+	if code, _, _ = runCLI("secret", "inspect", "vw"); code == 0 {
+		t.Fatal("expected secret inspect without secret name to fail")
 	}
 
 	// secret set honors Sensitive=false and Pattern validation

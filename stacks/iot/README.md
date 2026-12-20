@@ -49,11 +49,11 @@ Start the stack:
 sudo podctl apply iot
 ```
 
-Create or update MQTT users inside `iot-mqtt-data.volume` and restart `iot-mqtt`:
+Create or update MQTT users inside `iot-mqtt-data.volume` as container user `mosquitto` (`1883`) and restart `iot`:
 
 ```bash
-sudo podctl exec iot iot-mqtt -- mosquitto_passwd -c /mosquitto/data/passwd zigbee2mqtt
-sudo podctl exec iot iot-mqtt -- mosquitto_passwd /mosquitto/data/passwd <other-user>
+sudo podctl exec -u 1883 iot iot-mqtt -- mosquitto_passwd -c /mosquitto/data/passwd zigbee2mqtt
+sudo podctl exec -u 1883 iot iot-mqtt -- mosquitto_passwd /mosquitto/data/passwd <other-user>
 sudo podctl restart iot
 ```
 

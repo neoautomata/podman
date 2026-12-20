@@ -619,20 +619,23 @@ func (a *App) runLogsCmd(ctx context.Context, args []string, hostCfg config.Host
 }
 
 func (a *App) runExecCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
-	fs := a.newFlagSet("exec", "podctl exec <stack> <container> -- <command...>")
+	fs := a.newFlagSet("exec", "podctl exec [-u user] <stack> <container> -- <command...>")
+	var execUser string
+	fs.StringVar(&execUser, "u", "", "Run command as container user or UID[:GID]")
+	fs.StringVar(&execUser, "user", "", "Run command as container user or UID[:GID]")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 3 {
-		return errors.New("usage: podctl exec <stack> <container> -- <command...>")
+		return errors.New("usage: podctl exec [-u user] <stack> <container> -- <command...>")
 	}
 	cmdArgs := pos[2:]
 	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
 		cmdArgs = cmdArgs[1:]
 	}
 	if len(cmdArgs) == 0 {
-		return errors.New("usage: podctl exec <stack> <container> -- <command...>")
+		return errors.New("usage: podctl exec [-u user] <stack> <container> -- <command...>")
 	}
 	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
 	if err != nil {
@@ -642,7 +645,7 @@ func (a *App) runExecCmd(ctx context.Context, args []string, hostCfg config.Host
 	if !ok {
 		return fmt.Errorf("unknown stack: %s", pos[0])
 	}
-	return flt.Exec(ctx, st, pos[1], cmdArgs, a.Stdin, a.Stdout, a.Stderr)
+	return flt.Exec(ctx, st, pos[1], cmdArgs, fleet.ExecOptions{User: execUser}, a.Stdin, a.Stdout, a.Stderr)
 }
 
 func (a *App) runDoctorCmd(ctx context.Context, args []string, flt *fleet.Manager, jsonOut bool) error {
@@ -666,13 +669,13 @@ func (a *App) runDoctorCmd(ctx context.Context, args []string, flt *fleet.Manage
 }
 
 func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
-	fs := a.newFlagSet("secret", "podctl secret <list|set> <stack> [name]")
+	fs := a.newFlagSet("secret", "podctl secret <list|inspect|set> <stack> [name]")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 1 {
-		return errors.New("usage: podctl secret <list|set> <stack> [name]")
+		return errors.New("usage: podctl secret <list|inspect|set> <stack> [name]")
 	}
 	sub := pos[0]
 	subArgs := pos[1:]
@@ -711,6 +714,24 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 			return ew.err
 		}
 		return tw.Flush()
+	case "inspect":
+		subFS := a.newFlagSet("secret inspect", "podctl secret inspect [--showsecret] <stack> <name>")
+		showSecret := subFS.Bool("showsecret", false, "Include secret value in output")
+		if err := subFS.Parse(subArgs); err != nil {
+			return err
+		}
+		if subFS.NArg() != 2 {
+			return errors.New("usage: podctl secret inspect [--showsecret] <stack> <name>")
+		}
+		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		if err != nil {
+			return err
+		}
+		st, ok := stacks[subFS.Arg(0)]
+		if !ok {
+			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
+		}
+		return flt.SecretInspect(ctx, st, subFS.Arg(1), *showSecret, a.Stdout, a.Stderr)
 	case "set":
 		subFS := a.newFlagSet("secret set", "podctl secret set <stack> <name>")
 		if err := subFS.Parse(subArgs); err != nil {
@@ -1047,8 +1068,8 @@ Commands:
   status [stack...]       Show systemd unit and timer status across stacks
   logs <stack> [ctr]      Show journalctl logs for a stack or container
   start|stop|restart <s>  Control stack systemd units
-  exec <stack> <ctr> --   Run a command inside a container
-  secret <list|set>       Inspect or set Podman secrets for a stack
+  exec [-u user] <stack> <ctr> --  Run a command inside a container
+  secret <list|inspect|set>        List, inspect, or set Podman secrets for a stack
   volume <export|import>  Export or import a stack volume archive
   update <check|run>      Check or apply delayed SemVer image updates
   doctor                  Check host prerequisites

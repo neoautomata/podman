@@ -61,6 +61,26 @@ func TestCompletionBashCommand(t *testing.T) {
 				invoke: `COMP_WORDS=(podctl restart gw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
 				want:   "vw",
 			},
+			{
+				name:   "exec flag completion includes -u and --user",
+				invoke: `COMP_WORDS=(podctl exec -); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--user",
+			},
+			{
+				name:   "exec after -u value completes stack names",
+				invoke: `COMP_WORDS=(podctl exec -u 1883 ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw",
+			},
+			{
+				name:   "secret completes inspect subcommand",
+				invoke: `COMP_WORDS=(podctl secret ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "inspect",
+			},
+			{
+				name:   "secret inspect flag completion includes --showsecret",
+				invoke: `COMP_WORDS=(podctl secret inspect --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--showsecret",
+			},
 		}
 		for _, tc := range bashCases {
 			t.Run(tc.name, func(t *testing.T) {
