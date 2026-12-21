@@ -452,3 +452,109 @@ func TestHeadRevJJ(t *testing.T) {
 		t.Fatalf("expected multi-parent error, got %v", err)
 	}
 }
+
+type secretStageMockRunner struct {
+	secrets map[string]string
+	files   map[string][]byte
+	removed []string
+}
+
+func (m *secretStageMockRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+func (m *secretStageMockRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	return m.RunAsUser(ctx, execx.TargetUser{}, opts, name, args...)
+}
+
+func (m *secretStageMockRunner) RunAsUser(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	if name == "podman" && len(args) >= 6 && args[0] == "secret" && args[1] == "inspect" {
+		secName := args[len(args)-1]
+		val, ok := m.secrets[secName]
+		if !ok {
+			return execx.Result{ExitCode: 125}, errors.New("no such secret")
+		}
+		return execx.Result{Stdout: val + "\n"}, nil
+	}
+	if name == "rm" && len(args) > 0 {
+		dst := args[len(args)-1]
+		m.removed = append(m.removed, dst)
+		delete(m.files, dst)
+		_ = os.Remove(dst)
+		return execx.Result{}, nil
+	}
+	if (name == "bash" || name == "sh") && len(args) >= 3 && args[0] == "-c" {
+		if opts.Stdin != nil && len(args) >= 4 {
+			data, err := io.ReadAll(opts.Stdin)
+			if err != nil {
+				return execx.Result{ExitCode: 1}, err
+			}
+			dst := args[3]
+			m.files[dst] = data
+			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+				return execx.Result{ExitCode: 1}, err
+			}
+			if err := os.WriteFile(dst, data, 0o600); err != nil {
+				return execx.Result{ExitCode: 1}, err
+			}
+			return execx.Result{}, nil
+		}
+	}
+	return execx.Result{}, nil
+}
+
+func TestStageBuildSecrets(t *testing.T) {
+	tmp := t.TempDir()
+	ksPath := filepath.Join(tmp, "release.keystore")
+	if err := os.WriteFile(ksPath, []byte("keystore-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &secretStageMockRunner{
+		secrets: map[string]string{"pm_android_keystore_pass": "super-secret"},
+		files:   make(map[string][]byte),
+	}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: tmp}
+	stateDir := filepath.Join(tmp, "state")
+
+	build := config.UpdateBuildSpec{
+		BuildSecrets: []config.UpdateBuildSecretSpec{
+			{ID: "android_keystore_pass", Secret: "pm_android_keystore_pass"},
+		},
+		BuildSecretFiles: []config.UpdateBuildSecretFileSpec{
+			{ID: "android_keystore", HostVar: "android_keystore_path"},
+		},
+	}
+
+	args, cleanup, err := stageBuildSecrets(context.Background(), runner, user, stateDir, build, map[string]string{
+		"android_keystore_path": ksPath,
+	})
+	if err != nil {
+		t.Fatalf("stageBuildSecrets failed: %v", err)
+	}
+	if len(args) != 4 {
+		t.Fatalf("expected 4 --secret args, got %v", args)
+	}
+	passDst := filepath.Join(stateDir, "build-secrets", "android_keystore_pass")
+	ksDst := filepath.Join(stateDir, "build-secrets", "android_keystore")
+	if string(runner.files[passDst]) != "super-secret" {
+		t.Fatalf("unexpected staged secret content: %q", string(runner.files[passDst]))
+	}
+	if string(runner.files[ksDst]) != "keystore-bytes" {
+		t.Fatalf("unexpected staged keystore content: %q", string(runner.files[ksDst]))
+	}
+
+	cleanup()
+	if len(runner.files) != 0 || len(runner.removed) != 2 {
+		t.Fatalf("expected cleanup to remove both staged files, remaining=%v removed=%v", runner.files, runner.removed)
+	}
+
+	// Symlink keystore file must be rejected.
+	linkPath := filepath.Join(tmp, "link.keystore")
+	if err := os.Symlink(ksPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stageBuildSecrets(context.Background(), runner, user, stateDir, build, map[string]string{
+		"android_keystore_path": linkPath,
+	}); err == nil {
+		t.Fatal("expected symlink build secret file to be rejected")
+	}
+}

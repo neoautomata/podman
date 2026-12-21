@@ -265,7 +265,7 @@ func stageBuildSecrets(
 			return nil, noop, fmt.Errorf("host var %q must be an absolute path", bsf.HostVar)
 		}
 		cleanSrc := filepath.Clean(srcPath)
-		if err := fsutil.ValidateNoSymlinkAncestors(cleanSrc); err != nil {
+		if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(cleanSrc)); err != nil {
 			cleanup()
 			return nil, noop, fmt.Errorf("validate build secret file %s: %w", cleanSrc, err)
 		}
