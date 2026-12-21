@@ -23,6 +23,12 @@ name = "vmetrics_ts_authkey"
 prompt = "Tailscale auth key for vmetrics"
 sensitive = true
 
+[[templates]]
+src = "templates/.keep"
+dest = ".local/share/containers/storage/volumes/vmetrics-rules-data/_data/.keep"
+mode = "0644"
+on_change = "none"
+
 [[drops]]
 target_stack = "gw"
 slot = "services"

@@ -1,0 +1,1 @@
+# Keep vmetrics-rules-data non-empty for restic-ops when no *.yml alert rules exist.
