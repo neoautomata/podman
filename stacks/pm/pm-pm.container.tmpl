@@ -27,6 +27,7 @@ Environment=PHONEMON_CERT_HEADER=X-Client-Cert-CN
 Environment=PHONEMON_REQUIRE_CERT_HEADER=true
 Environment=PHONEMON_REQUIRE_DEVICE_SIG=true
 Environment=PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,{{.HostVars.gw_tailscale_ip}}/32
+Environment=PHONEMON_UPDATES_DIR=/opt/phonemon/updates
 
 # Health
 HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8080/healthz || exit 1

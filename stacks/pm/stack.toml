@@ -17,9 +17,30 @@ name = "pm_ts_authkey"
 prompt = "Tailscale auth key for pm"
 sensitive = true
 
+[[secrets]]
+name = "pm_android_keystore_pass"
+prompt = "Android release keystore password for pm"
+sensitive = true
+
+[[secrets]]
+name = "pm_android_key_alias"
+prompt = "Android release signing key alias for pm"
+sensitive = false
+
+[[secrets]]
+name = "pm_android_key_pass"
+prompt = "Android release signing key password for pm"
+sensitive = true
+
 [[host_vars]]
 name = "phone_mon_repo"
 prompt = "Absolute path to local phone_mon repository"
+sensitive = false
+pattern = '^/[^[:cntrl:]]+$'
+
+[[host_vars]]
+name = "android_keystore_path"
+prompt = "Absolute path to Android release keystore file (.jks/.keystore)"
 sensitive = false
 pattern = '^/[^[:cntrl:]]+$'
 
@@ -62,9 +83,24 @@ containerfile = "pm-server.containerfile"
 local_image = "localhost/phonemon-server:latest"
 service = "pm-pm.service"
 source_repo_var = "phone_mon_repo"
-source_subdir = "server"
 source_branch = "main"
 source_pull = true
+
+[[update.builds.build_secret_files]]
+id = "android_keystore"
+host_var = "android_keystore_path"
+
+[[update.builds.build_secrets]]
+id = "android_keystore_pass"
+secret = "pm_android_keystore_pass"
+
+[[update.builds.build_secrets]]
+id = "android_key_alias"
+secret = "pm_android_key_alias"
+
+[[update.builds.build_secrets]]
+id = "android_key_pass"
+secret = "pm_android_key_pass"
 
 [backup]
 enabled = true

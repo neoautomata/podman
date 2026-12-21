@@ -117,17 +117,31 @@ type UpdateGoModuleSpec struct {
 	BuildArg string `toml:"build_arg"`
 }
 
+// UpdateBuildSecretSpec mounts a stack Podman secret into podman build via --secret.
+type UpdateBuildSecretSpec struct {
+	ID     string `toml:"id"`
+	Secret string `toml:"secret"`
+}
+
+// UpdateBuildSecretFileSpec mounts a host file from host_vars into podman build via --secret.
+type UpdateBuildSecretFileSpec struct {
+	ID      string `toml:"id"`
+	HostVar string `toml:"host_var"`
+}
+
 // UpdateBuildSpec defines one custom Containerfile build tracked by the updater.
 type UpdateBuildSpec struct {
-	Containerfile string               `toml:"containerfile"`
-	LocalImage    string               `toml:"local_image"`
-	Service       string               `toml:"service"`
-	BaseImage     *UpdateBuildBaseSpec `toml:"base_image"`
-	GoModules     []UpdateGoModuleSpec `toml:"go_modules"`
-	SourceRepoVar string               `toml:"source_repo_var"`
-	SourceSubdir  string               `toml:"source_subdir"`
-	SourceBranch  string               `toml:"source_branch"`
-	SourcePull    bool                 `toml:"source_pull"`
+	Containerfile    string                      `toml:"containerfile"`
+	LocalImage       string                      `toml:"local_image"`
+	Service          string                      `toml:"service"`
+	BaseImage        *UpdateBuildBaseSpec        `toml:"base_image"`
+	GoModules        []UpdateGoModuleSpec        `toml:"go_modules"`
+	SourceRepoVar    string                      `toml:"source_repo_var"`
+	SourceSubdir     string                      `toml:"source_subdir"`
+	SourceBranch     string                      `toml:"source_branch"`
+	SourcePull       bool                        `toml:"source_pull"`
+	BuildSecrets     []UpdateBuildSecretSpec     `toml:"build_secrets"`
+	BuildSecretFiles []UpdateBuildSecretFileSpec `toml:"build_secret_files"`
 }
 
 // UpdateSpec configures automatic image updates for a stack.
@@ -701,6 +715,10 @@ func (s *Stack) validateUpdateBuilds() error {
 	for _, hv := range s.HostVars {
 		hostVarNames[hv.Name] = struct{}{}
 	}
+	secretNames := make(map[string]struct{}, len(s.Secrets))
+	for _, sec := range s.Secrets {
+		secretNames[sec.Name] = struct{}{}
+	}
 	for _, b := range s.Update.Builds {
 		if b.Containerfile == "" || b.LocalImage == "" || b.Service == "" {
 			return errors.New("update.builds entries require containerfile, local_image, and service")
@@ -729,6 +747,31 @@ func (s *Stack) validateUpdateBuilds() error {
 		if b.SourceBranch != "" {
 			if strings.HasPrefix(b.SourceBranch, "-") || hasControlChars(b.SourceBranch) {
 				return fmt.Errorf("update.builds %s invalid source_branch %q", b.LocalImage, b.SourceBranch)
+			}
+		}
+		seenSecretIDs := make(map[string]struct{}, len(b.BuildSecrets)+len(b.BuildSecretFiles))
+		for _, bs := range b.BuildSecrets {
+			if err := ValidateSecretName(bs.ID); err != nil {
+				return fmt.Errorf("update.builds %s build_secrets id %q: %w", b.LocalImage, bs.ID, err)
+			}
+			if _, dup := seenSecretIDs[bs.ID]; dup {
+				return fmt.Errorf("update.builds %s duplicate build secret id %q", b.LocalImage, bs.ID)
+			}
+			seenSecretIDs[bs.ID] = struct{}{}
+			if _, ok := secretNames[bs.Secret]; !ok {
+				return fmt.Errorf("update.builds %s build_secrets secret %q is not declared in secrets", b.LocalImage, bs.Secret)
+			}
+		}
+		for _, bsf := range b.BuildSecretFiles {
+			if err := ValidateSecretName(bsf.ID); err != nil {
+				return fmt.Errorf("update.builds %s build_secret_files id %q: %w", b.LocalImage, bsf.ID, err)
+			}
+			if _, dup := seenSecretIDs[bsf.ID]; dup {
+				return fmt.Errorf("update.builds %s duplicate build secret id %q", b.LocalImage, bsf.ID)
+			}
+			seenSecretIDs[bsf.ID] = struct{}{}
+			if _, ok := hostVarNames[bsf.HostVar]; !ok {
+				return fmt.Errorf("update.builds %s build_secret_files host_var %q is not declared in host_vars", b.LocalImage, bsf.HostVar)
 			}
 		}
 		seenArgs := make(map[string]struct{})

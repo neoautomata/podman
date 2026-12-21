@@ -23,11 +23,19 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `phon
 
 ## Host Variables
 
-`podctl apply pm` prompts for three variables in `/etc/podctl/vars.toml`:
+`podctl apply pm` prompts for four variables in `/etc/podctl/vars.toml`:
 
 - `phone_mon_repo`: Absolute path to the local `phone_mon` repository checkout.
+- `android_keystore_path`: Absolute path to the Android release keystore file (`.jks` or `.keystore`) mounted via `podman build --secret` during builds.
 - `gw_tailscale_ip`: Tailscale IPv4 address of the `gw` host (used in `PHONEMON_TRUSTED_PROXIES`).
 - `site_domain`: Primary site domain (used to render the expected client-certificate CN in `drops/pm.caddy.tmpl`).
+
+It also prompts for four Podman secrets:
+
+- `pm_ts_authkey`: Tailscale auth key for `pm`.
+- `pm_android_keystore_pass`: Password for the Android release keystore.
+- `pm_android_key_alias`: Key alias inside the Android release keystore.
+- `pm_android_key_pass`: Password for the Android release signing key.
 
 ## Authentication and Network Isolation
 
@@ -77,7 +85,7 @@ Pull and rebuild immediately when new commits exist in `phone_mon`:
 podctl update run pm
 ```
 
-`podctl` pulls the `main` branch, streams `server/` and `pm-server.containerfile` to `podman build`, and restarts `pm-pm.service`.
+`podctl` pulls the `main` branch, streams the `phone_mon` repository and `pm-server.containerfile` to `podman build` (passing `BUILD_VERSION`, `SOURCE_COMMIT`, and build secrets), builds the server, Linux/Windows desktop binaries, and signed Android APK into `/opt/phonemon/updates`, and restarts `pm-pm.service`.
 If restart fails, `podctl` restores the previous image tag.
 
 ## Backups

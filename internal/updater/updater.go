@@ -319,6 +319,13 @@ func (u *Updater) updateOneBuild(
 		}
 		sourceContextDir = ctxDir
 		containerfileBytes = cfData
+		short7 := shortCommitN(rev, 7)
+		buildVer := now.UTC().Format("2006.01.02_1504")
+		if short7 != "" {
+			buildVer += "-" + short7
+			buildArgs = append(buildArgs, "--build-arg", "SOURCE_COMMIT="+short7)
+		}
+		buildArgs = append(buildArgs, "--build-arg", "BUILD_VERSION="+buildVer)
 		versionParts = append(versionParts, "src="+shortCommit(rev))
 		digestParts = append(digestParts, fmt.Sprintf("src:%s+cf:%s", rev, fsutil.SHA256Hex(cfData)[:12]))
 	}
@@ -356,6 +363,14 @@ func (u *Updater) updateOneBuild(
 		pullPolicy = "--pull=newer"
 	}
 
+	secretArgs, cleanupSecrets, err := stageBuildSecrets(ctx, u.Runner, user, stateDir, build, hostVars)
+	if err != nil {
+		res.Action = "error"
+		res.ErrorDetail = err.Error()
+		return res, fmt.Errorf("stage build secrets for %s: %w", build.LocalImage, err)
+	}
+	defer cleanupSecrets()
+
 	if sourceContextDir != "" {
 		podmanArgs = []string{
 			"build",
@@ -364,6 +379,7 @@ func (u *Updater) updateOneBuild(
 			"--tag", build.LocalImage,
 		}
 		podmanArgs = append(podmanArgs, buildArgs...)
+		podmanArgs = append(podmanArgs, secretArgs...)
 		podmanArgs = append(podmanArgs, "-")
 	} else {
 		quadletDir := "/etc/containers/systemd"
@@ -378,6 +394,7 @@ func (u *Updater) updateOneBuild(
 			"--tag", build.LocalImage,
 		}
 		podmanArgs = append(podmanArgs, buildArgs...)
+		podmanArgs = append(podmanArgs, secretArgs...)
 		podmanArgs = append(podmanArgs, quadletDir)
 	}
 

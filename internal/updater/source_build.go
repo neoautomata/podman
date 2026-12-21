@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
 	"github.com/podctl/podctl/internal/fsutil"
 	"github.com/podctl/podctl/internal/vcs"
@@ -19,6 +20,7 @@ import (
 const (
 	tarContainerfileName = ".podctl.Containerfile"
 	maxContainerfileSize = 256 * 1024
+	maxBuildSecretBytes  = 1 << 20
 )
 
 func resolveSourceRepoContext(
@@ -200,8 +202,90 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 }
 
 func shortCommit(rev string) string {
-	if len(rev) > 12 {
-		return rev[:12]
+	return shortCommitN(rev, 12)
+}
+
+func shortCommitN(rev string, maxLen int) string {
+	trimmed := strings.TrimSpace(rev)
+	if len(trimmed) > maxLen {
+		return trimmed[:maxLen]
 	}
-	return rev
+	return trimmed
+}
+
+func stageBuildSecrets(
+	ctx context.Context,
+	runner execx.Runner,
+	user execx.TargetUser,
+	stateDir string,
+	build config.UpdateBuildSpec,
+	hostVars map[string]string,
+) ([]string, func(), error) {
+	noop := func() {}
+	if len(build.BuildSecrets) == 0 && len(build.BuildSecretFiles) == 0 {
+		return nil, noop, nil
+	}
+
+	var stagedPaths []string
+	cleanup := func() {
+		cleanCtx := context.Background()
+		for _, p := range stagedPaths {
+			_ = fsutil.RemoveFileAsUser(cleanCtx, runner, user, p)
+		}
+	}
+
+	secretDir := filepath.Join(stateDir, "build-secrets")
+	var args []string
+
+	for _, bs := range build.BuildSecrets {
+		res, err := runner.RunAsUser(ctx, user, execx.RunOptions{},
+			"podman", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", "--", bs.Secret)
+		if err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("read podman secret %s: %w", bs.Secret, err)
+		}
+		val := strings.TrimRight(res.Stdout, "\r\n")
+		dst := filepath.Join(secretDir, bs.ID)
+		if _, err := fsutil.WriteFileAsUser(ctx, runner, user, dst, []byte(val), 0o600); err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("stage podman secret %s: %w", bs.ID, err)
+		}
+		stagedPaths = append(stagedPaths, dst)
+		args = append(args, "--secret", fmt.Sprintf("id=%s,src=%s", bs.ID, dst))
+	}
+
+	for _, bsf := range build.BuildSecretFiles {
+		srcPath := strings.TrimSpace(hostVars[bsf.HostVar])
+		if srcPath == "" {
+			cleanup()
+			return nil, noop, fmt.Errorf("missing host var %q for build secret %s", bsf.HostVar, bsf.ID)
+		}
+		if !filepath.IsAbs(srcPath) {
+			cleanup()
+			return nil, noop, fmt.Errorf("host var %q must be an absolute path", bsf.HostVar)
+		}
+		cleanSrc := filepath.Clean(srcPath)
+		if err := fsutil.ValidateNoSymlinkAncestors(cleanSrc); err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("validate build secret file %s: %w", cleanSrc, err)
+		}
+		data, _, exists, err := fsutil.ReadFileNoFollowLimited(cleanSrc, maxBuildSecretBytes)
+		if err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("read build secret file %s: %w", cleanSrc, err)
+		}
+		if !exists {
+			cleanup()
+			return nil, noop, fmt.Errorf("build secret file not found: %s", cleanSrc)
+		}
+		dst := filepath.Join(secretDir, bsf.ID)
+		if _, err := fsutil.WriteFileAsUser(ctx, runner, user, dst, data, 0o600); err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("stage build secret file %s: %w", bsf.ID, err)
+		}
+		stagedPaths = append(stagedPaths, dst)
+		args = append(args, "--secret", fmt.Sprintf("id=%s,src=%s", bsf.ID, dst))
+	}
+
+	return args, cleanup, nil
 }
