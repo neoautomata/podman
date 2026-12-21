@@ -225,6 +225,15 @@ If that file exists, `podctl` checks the drop-in with `restic-ops --config <path
 If that file is missing, `podctl` logs `[WARN] Skipping restic-ops drop-in validation for <stack> because <path> does not exist.` and keeps the drop-in.
 `podctl remove <stack>` prunes the managed drop-in automatically.
 
+#### Podman Secrets and Host Variables
+
+`podctl` does not add Podman secret stores (`~/.local/share/containers/storage/secrets`) to generated `restic-ops` drop-ins.
+Generated drop-ins also omit `/etc/podctl/vars.toml` from `[backup].targets`.
+However, generated `extra_excludes` do not exclude `storage/secrets`.
+If your host `restic-ops` config includes `/home`, restic includes each stack user's Podman secrets in that backup.
+If your host `restic-ops` config omits `/home`, restic skips Podman secrets unless you add them to `extra_targets`.
+To save `/etc/podctl/vars.toml`, include `/etc` in your host backup or add the file to `extra_targets`.
+
 #### Backup Hook Rules and Cross-Stack Uniqueness
 
 `podctl` checks these backup fields before reconciling any stack:
