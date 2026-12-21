@@ -16,7 +16,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 ## Components
 
 - `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It mounts `~brd/config/config.json` read-only at `/config/config.json`, mounts `brd-data.volume` at `/data`, sets `ShmSize=256m` for headless Chromium, and injects `TS_AUTHKEY` from the `brd_ts_authkey` Podman secret.
-- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.21` with `chromium`, `ca-certificates`, `tzdata`, `font-dejavu`, and `font-noto`.
+- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.21` with `chromium`, `ca-certificates`, `tzdata`, `font-dejavu`, `font-noto`, and `font-noto-emoji`.
 - `brd-data.volume`: Persistent storage volume for notes (`contents/`), Google OAuth2 files (`client_secret.json`, `token.json`), Tailscale `tsnet` state (`tailscale/`), and rendered display files (`screenshots/`, `imgs/`).
 - `drops/brd.caddy`: HTTPS Caddy route for `brd.{$SITE_DOMAIN}`, dropped into `gw`'s `services` slot.
 - `drops/brd-http.caddy`: LAN-only HTTP Caddy route for `http://brd.{$SITE_DOMAIN}`, dropped into `gw`'s `http_services` slot for the ESP32 display.
