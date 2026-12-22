@@ -399,7 +399,7 @@ case "${1:-}" in
     ;;
   system)
     if [[ "${2:-}" == "df" ]]; then
-      printf '{"ImagesSize":1048576,"Images":[{"Size":1048576,"Containers":1}],"Containers":[{"Size":4096}],"Volumes":[{"Size":8192,"ReclaimableSize":0}]}\n'
+      printf '[{"Type":"Images","Total":2,"Active":1,"Size":"256.5MB","Reclaimable":"128.5MB (50%%)"},{"Type":"Containers","Total":1,"Active":1,"Size":"12.5kB","Reclaimable":"0B (0%%)"},{"Type":"Local Volumes","Total":1,"Active":1,"Size":"45.1MB","Reclaimable":"0B (0%%)"}]\n'
     elif [[ "${2:-}" == "info" ]]; then
       printf '{"version":{"Version":"5.3.0"},"store":{"graphDriverName":"overlay"},"host":{"cgroupVersion":"v2","security":{"rootless":true}}}\n'
     fi

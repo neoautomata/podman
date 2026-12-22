@@ -37,11 +37,11 @@ func TestSystemDF(t *testing.T) {
 						"Volumes": [{"Size": 5000, "ReclaimableSize": 1200}]
 					}`}, nil
 				}
-				// Podman summary array format.
+				// Podman 5 summary array format with human-readable byte strings.
 				return execx.Result{Stdout: `[
-					{"Type": "Images", "Total": 3, "Size": 9000, "Reclaimable": 2000},
-					{"Type": "Containers", "Total": 2, "Size": 500, "Reclaimable": 0},
-					{"Type": "Local Volumes", "Total": 1, "Size": 4000, "Reclaimable": 1000}
+					{"Type": "Images", "Total": 3, "Size": "256.5MB", "Reclaimable": "128.5MB (50%)"},
+					{"Type": "Containers", "Total": 2, "Size": "12.5kB", "Reclaimable": "0B (0%)"},
+					{"Type": "Local Volumes", "Total": 1, "Size": "1.5GiB", "Reclaimable": "512MiB (33%)"}
 				]`}, nil
 			}
 			return execx.Result{}, nil
@@ -59,8 +59,23 @@ func TestSystemDF(t *testing.T) {
 	if rows[0].Stack != "caddy" || rows[0].ImagesCount != 2 || rows[0].ImagesSize != 3000 || rows[0].ContainersCount != 1 || rows[0].VolumesSize != 5000 || rows[0].Reclaimable != 2000 {
 		t.Fatalf("unexpected caddy df row: %+v", rows[0])
 	}
-	if rows[1].Stack != "vw" || rows[1].ImagesCount != 3 || rows[1].ImagesSize != 9000 || rows[1].ContainersCount != 2 || rows[1].VolumesCount != 1 || rows[1].Reclaimable != 3000 {
+	wantImages := int64(256500000)
+	wantContainers := int64(12500)
+	wantVolumes := int64(1610612736)
+	wantReclaimable := int64(128500000) + int64(536870912)
+	if rows[1].Stack != "vw" || rows[1].ImagesCount != 3 || rows[1].ImagesSize != wantImages || rows[1].ContainersCount != 2 || rows[1].ContainersSize != wantContainers || rows[1].VolumesCount != 1 || rows[1].VolumesSize != wantVolumes || rows[1].Reclaimable != wantReclaimable {
 		t.Fatalf("unexpected vw df row: %+v", rows[1])
+	}
+
+	// Numeric summary array format must also remain supported.
+	numRow, err := parseSystemDF("num", "num", `[{"Type":"Images","Total":1,"Size":9000,"Reclaimable":1000}]`)
+	if err != nil || numRow.ImagesSize != 9000 || numRow.Reclaimable != 1000 {
+		t.Fatalf("unexpected numeric df row: %+v err=%v", numRow, err)
+	}
+
+	// Invalid unit string must return an error.
+	if _, err := parseSystemDF("bad", "bad", `[{"Type":"Images","Total":1,"Size":"10ZB","Reclaimable":"0B"}]`); err == nil {
+		t.Fatal("expected error for unknown byte unit")
 	}
 
 	// Malformed JSON must return an error.

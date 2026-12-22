@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/podctl/podctl/internal/config"
@@ -75,11 +77,90 @@ type podmanDFReport struct {
 	} `json:"Volumes"`
 }
 
+type flexByteSize int64
+
+func (f *flexByteSize) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = 0
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, `"`) {
+		var n int64
+		if err := json.Unmarshal(data, &n); err != nil {
+			return err
+		}
+		*f = flexByteSize(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	n, err := parseHumanBytes(s)
+	if err != nil {
+		return err
+	}
+	*f = flexByteSize(n)
+	return nil
+}
+
+func parseHumanBytes(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	// Podman formats reclaimable values like "128.2MB (50%)".
+	if fields := strings.Fields(s); len(fields) > 0 {
+		s = fields[0]
+	}
+	idx := 0
+	for idx < len(s) && ((s[idx] >= '0' && s[idx] <= '9') || s[idx] == '.') {
+		idx++
+	}
+	if idx == 0 {
+		return 0, fmt.Errorf("invalid byte size: %q", s)
+	}
+	val, err := strconv.ParseFloat(s[:idx], 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse byte size %q: %w", s, err)
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[idx:]))
+	var mult float64
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "kb", "k":
+		mult = 1e3
+	case "kib":
+		mult = 1024
+	case "mb", "m":
+		mult = 1e6
+	case "mib":
+		mult = 1024 * 1024
+	case "gb", "g":
+		mult = 1e9
+	case "gib":
+		mult = 1024 * 1024 * 1024
+	case "tb", "t":
+		mult = 1e12
+	case "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	case "pb", "p":
+		mult = 1e15
+	case "pib":
+		mult = 1024 * 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, fmt.Errorf("unknown byte size unit %q in %q", unit, s)
+	}
+	return int64(math.Round(val * mult)), nil
+}
+
 type podmanDFSummaryItem struct {
-	Type        string `json:"Type"`
-	Total       int    `json:"Total"`
-	Size        int64  `json:"Size"`
-	Reclaimable int64  `json:"Reclaimable"`
+	Type        string       `json:"Type"`
+	Total       int          `json:"Total"`
+	Size        flexByteSize `json:"Size"`
+	Reclaimable flexByteSize `json:"Reclaimable"`
 }
 
 type podmanInfoSummary struct {
@@ -140,15 +221,15 @@ func parseSystemDF(stackName, userName, stdout string) (SystemDFRow, error) {
 			switch strings.ToLower(it.Type) {
 			case "images":
 				row.ImagesCount = it.Total
-				row.ImagesSize = it.Size
+				row.ImagesSize = int64(it.Size)
 			case "containers":
 				row.ContainersCount = it.Total
-				row.ContainersSize = it.Size
+				row.ContainersSize = int64(it.Size)
 			case "local volumes", "volumes":
 				row.VolumesCount = it.Total
-				row.VolumesSize = it.Size
+				row.VolumesSize = int64(it.Size)
 			}
-			row.Reclaimable += it.Reclaimable
+			row.Reclaimable += int64(it.Reclaimable)
 		}
 		return row, nil
 	}
