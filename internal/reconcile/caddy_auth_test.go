@@ -806,7 +806,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 
 	// --- vmetrics.home.example.test ---
 	t.Run("vmetrics_ingest_lan_and_tailnet_no_auth", func(t *testing.T) {
-		for _, path := range []string{"/api/v1/write", "/api/v1/import", "/snapshot/create", "/snapshot/delete"} {
+		for _, path := range []string{"/api/v1/write", "/api/v1/import", "/api/v1/query", "/api/v1/query_range", "/snapshot/create", "/snapshot/delete"} {
 			for _, xff := range []string{testLANIP, testTailnetIP} {
 				resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, "", "")
 				if resp.StatusCode != http.StatusOK {
@@ -816,14 +816,16 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		}
 	})
 	t.Run("vmetrics_ingest_external_unauth_redirects", func(t *testing.T) {
-		resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, "/api/v1/write", testExternalIP, "", "")
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
-			t.Fatalf("vmetrics external /api/v1/write: got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		for _, path := range []string{"/api/v1/write", "/api/v1/query", "/api/v1/query_range"} {
+			resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, testExternalIP, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("vmetrics external %s: got %d Location=%q, want 302 to auth", path, resp.StatusCode, loc)
+			}
 		}
 	})
 	t.Run("vmetrics_ui_and_admin_require_google_auth_admin_on_all_networks", func(t *testing.T) {
-		for _, path := range []string{"/vmui", "/api/v1/query", "/api/v1/admin/tsdb/delete_series"} {
+		for _, path := range []string{"/vmui", "/api/v1/admin/tsdb/delete_series"} {
 			for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
 				resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, "", "")
 				loc := resp.Header.Get("Location")

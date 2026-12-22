@@ -51,7 +51,7 @@ handle @vmetrics {
 	import named_matchers
 
 	@vmetrics_ingest {
-		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
+		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write /api/v1/query /api/v1/query_range /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
 	}
 
 	handle @external {
