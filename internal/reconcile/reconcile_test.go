@@ -706,6 +706,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"iot_z2m_mqtt_password":    "mqtt-secret",
 			"zigbee_device":            "/dev/serial/by-id/usb-test-zigbee",
 			"vmetrics_ts_authkey":      "tskey-vmetrics",
+			"fj_ts_authkey":            "tskey-fj",
 		}},
 		Out: &out,
 	}
@@ -727,7 +728,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-brd.toml", "podctl-gw.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-brd.toml", "podctl-fj.toml", "podctl-gw.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
@@ -787,8 +788,30 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 		t.Fatalf("read Corefile: %v", err)
 	}
 	coreText := string(corefile)
-	if !strings.Contains(coreText, `match "^.+\.home\.example\.test\.$"`) || !strings.Contains(coreText, `answer "{{ .Name }} 60 IN A 100.64.0.10"`) {
+	if !strings.Contains(coreText, `match "^.+\.home\.example\.test\.$"`) || !strings.Contains(coreText, `answer "{{ .Name }} 60 IN A 100.64.0.10"`) || !strings.Contains(coreText, "tail0000.ts.net {") {
 		t.Fatalf("unexpected Corefile:\n%s", coreText)
+	}
+	caddyResolv, err := os.ReadFile(filepath.Join(homes, "gw", "config", "caddy-resolv.conf"))
+	if err != nil || !strings.Contains(string(caddyResolv), "nameserver 127.0.0.1") {
+		t.Fatalf("unexpected caddy-resolv.conf:\n%s\nerr=%v", string(caddyResolv), err)
+	}
+
+	// Verify fj rendered container and dropped HTTP, L4, portal link, and gw.pod.d snippets.
+	fjCtr, err := os.ReadFile(filepath.Join(homes, "fj", ".config", "containers", "systemd", "fj-fj.container"))
+	if err != nil || !strings.Contains(string(fjCtr), `Environment="FORGEJO__server__ROOT_URL=https://fj.home.example.test/"`) {
+		t.Fatalf("unexpected fj-fj.container:\n%s\nerr=%v", string(fjCtr), err)
+	}
+	fjDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "fj.caddy"))
+	if err != nil || !strings.Contains(string(fjDrop), "@fj host fj.{$SITE_DOMAIN}") {
+		t.Fatalf("unexpected fj.caddy drop:\n%s\nerr=%v", string(fjDrop), err)
+	}
+	fjL4Drop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "l4-services", "fj.caddy"))
+	if err != nil || !strings.Contains(string(fjL4Drop), "proxy fj.{$TAILNET_DOMAIN}:3522") {
+		t.Fatalf("unexpected fj l4-services drop:\n%s\nerr=%v", string(fjL4Drop), err)
+	}
+	fjPodDrop, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "gw.pod.d", "fj.conf"))
+	if err != nil || !strings.Contains(string(fjPodDrop), "PublishPort=3522:3522") {
+		t.Fatalf("unexpected fj gw.pod.d drop:\n%s\nerr=%v", string(fjPodDrop), err)
 	}
 
 	// Verify vw dropped into gw/config/services/vw.caddy and gw/config/portal-links/vw.caddy.

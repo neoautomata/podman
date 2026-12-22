@@ -16,3 +16,21 @@
 
     log
 }
+
+# Loopback-only Tailscale MagicDNS forwarding for gw-caddy Layer 4 upstreams.
+{{.HostVars.tailnet_domain}} {
+    acl {
+        allow net 127.0.0.0/8 ::1/128
+        block net *
+    }
+    forward . 100.100.100.100
+}
+
+# Loopback-only upstream DNS forwarding for gw-caddy public queries.
+. {
+    acl {
+        allow net 127.0.0.0/8 ::1/128
+        block net *
+    }
+    forward . /etc/resolv.conf
+}

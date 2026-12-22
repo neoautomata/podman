@@ -7,7 +7,7 @@ This stack runs the central Caddy reverse proxy, CoreDNS, Tailscale, and WireGua
 - `gw.pod`: Shared pod publishing ports `8080:80` and `8443:443`.
 - `caddy-custom.build.tmpl` and `caddy-custom.containerfile`: Builds `localhost/caddy-cloudflare:latest` with Cloudflare DNS, `caddy-security`, and `caddy-l4`.
 - `gw-caddy.container.tmpl`: Reverse proxy serving a single wildcard certificate for `*.{$SITE_DOMAIN}` with Google OAuth2 and optional mTLS client authentication.
-- `gw-dns.container.tmpl`: CoreDNS server resolving `*.{$SITE_DOMAIN}` to the gateway Tailscale IP.
+- `gw-dns.container.tmpl`: CoreDNS server resolving `*.{$SITE_DOMAIN}` to the gateway Tailscale IP, plus loopback-only forwarding for `gw-caddy` (`*.{$TAILNET_DOMAIN}` to `100.100.100.100` and public queries to `/etc/resolv.conf`).
 - `gw-ts.container`: Tailscale sidecar (`TS_HOSTNAME=gw`).
 - `gw-wg.container.tmpl`: WireGuard client connecting to the public VPS tunnel.
 - `gw-caddy-data.volume`, `gw-caddy-config.volume`, and `gw-ts-state.volume`: Persistent storage volumes.
@@ -26,11 +26,13 @@ Place two private files outside this repository before starting `gw`:
 
 ## Drop Slots
 
-Other stacks drop Caddy snippets into three validated slots under `/home/gw/config/`:
+Other stacks drop snippets into five slots under `/home/gw/`:
 
 - `services` (`config/services/*.caddy`): Host-matcher route blocks imported inside `*.{$SITE_DOMAIN}`.
 - `http_services` (`config/http-services/*.caddy`): Top-level `http://` site blocks.
 - `portal_links` (`config/portal-links/*.caddy`): `transform user` portal UI link blocks.
+- `l4_services` (`config/l4-services/*.caddy`): Layer 4 TCP/UDP listener blocks imported inside global `layer4`.
+- `pod_dropins` (`.config/containers/systemd/gw.pod.d/*.conf`): Quadlet drop-ins that publish extra pod ports on demand and restart `gw-pod.service` and `gw-caddy.service`.
 
 ## Authentication and Authorization Policies
 

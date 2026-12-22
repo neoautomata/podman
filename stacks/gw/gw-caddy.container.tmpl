@@ -1,7 +1,7 @@
 [Unit]
 Description=Caddy Reverse Proxy
-Wants=caddy-custom-build.service gw-ts.service gw-wg.service
-After=caddy-custom-build.service gw-ts.service gw-wg.service
+Wants=caddy-custom-build.service gw-ts.service gw-wg.service gw-dns.service
+After=caddy-custom-build.service gw-ts.service gw-wg.service gw-dns.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -23,6 +23,8 @@ Volume={{.Home}}/config/Caddyfile:/etc/caddy/Caddyfile:ro,Z
 Volume={{.Home}}/config/services:/etc/caddy/services:ro,Z
 Volume={{.Home}}/config/http-services:/etc/caddy/http-services:ro,Z
 Volume={{.Home}}/config/portal-links:/etc/caddy/portal-links:ro,Z
+Volume={{.Home}}/config/l4-services:/etc/caddy/l4-services:ro,Z
+Volume={{.Home}}/config/caddy-resolv.conf:/etc/resolv.conf:ro,Z
 
 # Secrets
 Secret=gw_cloudflare_api_token,type=env,target=CLOUDFLARE_API_TOKEN

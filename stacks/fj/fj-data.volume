@@ -1,0 +1,5 @@
+[Unit]
+Description=Forgejo data and repository volume
+
+[Volume]
+VolumeName=fj-data

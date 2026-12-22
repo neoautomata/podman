@@ -1,0 +1,49 @@
+[Unit]
+Description=Forgejo Git Server
+After=fj-ts.service
+Wants=fj-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=fj-fj
+Image=codeberg.org/forgejo/forgejo:17-rootless
+Pull=missing
+Pod=fj.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=fj-data.volume:/var/lib/gitea:Z
+Volume=fj-config.volume:/etc/gitea:Z
+
+# Environment
+Environment=FORGEJO__database__DB_TYPE=sqlite3
+Environment=FORGEJO__database__PATH=/var/lib/gitea/data/forgejo.db
+Environment="FORGEJO__server__DOMAIN=fj.{{systemdEnv .HostVars.site_domain}}"
+Environment="FORGEJO__server__ROOT_URL=https://fj.{{systemdEnv .HostVars.site_domain}}/"
+Environment=FORGEJO__server__HTTP_PORT=3000
+Environment="FORGEJO__server__SSH_DOMAIN=fj.{{systemdEnv .HostVars.site_domain}}"
+Environment=FORGEJO__server__SSH_PORT=3522
+Environment=FORGEJO__server__START_SSH_SERVER=true
+Environment=FORGEJO__server__SSH_LISTEN_HOST=0.0.0.0
+Environment=FORGEJO__server__SSH_LISTEN_PORT=3522
+Environment=FORGEJO__service__DISABLE_REGISTRATION=true
+Environment=FORGEJO__security__INSTALL_LOCK=true
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

@@ -1,0 +1,17 @@
+@fj host fj.{$SITE_DOMAIN}
+handle @fj {
+	import named_matchers
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream fj 3000
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream fj 3000
+		}
+	}
+}

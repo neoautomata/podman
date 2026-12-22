@@ -58,6 +58,26 @@ func TestLoadRealMTStack(t *testing.T) {
 	}
 }
 
+func TestLoadRealFJStack(t *testing.T) {
+	fjDir := filepath.Join("..", "..", "stacks", "fj")
+	st, err := LoadStack(fjDir)
+	if err != nil {
+		t.Fatalf("LoadStack(stacks/fj) failed: %v", err)
+	}
+	if st.Name != "fj" || st.User != "fj" || st.Rootful || st.PrimaryUnit != "fj-pod.service" {
+		t.Fatalf("unexpected fj stack metadata: %+v", st)
+	}
+	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 2 {
+		t.Fatalf("unexpected fj update config: %+v", st.Update)
+	}
+	if len(st.Drops) != 4 {
+		t.Fatalf("expected 4 fj drops, got %d", len(st.Drops))
+	}
+	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "forgejo" {
+		t.Fatalf("unexpected fj backup config: %+v", st.Backup)
+	}
+}
+
 func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	stacks, err := DiscoverStacks(filepath.Join("..", ".."))
 	if err != nil {
@@ -68,6 +88,9 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	}
 	if _, ok := stacks["brd"]; !ok {
 		t.Fatal("expected brd stack in repo")
+	}
+	if _, ok := stacks["fj"]; !ok {
+		t.Fatal("expected fj stack in repo")
 	}
 	if _, ok := stacks["mt"]; !ok {
 		t.Fatal("expected mt stack in repo")
@@ -82,8 +105,8 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 7 || ordered[0].Name != "gw" || ordered[1].Name != "brd" || ordered[2].Name != "iot" || ordered[3].Name != "mt" || ordered[4].Name != "pm" || ordered[5].Name != "vmetrics" || ordered[6].Name != "vw" {
-		t.Fatalf("expected gw before brd, iot, mt, pm, vmetrics, and vw, got %v", ordered)
+	if len(ordered) < 8 || ordered[0].Name != "gw" || ordered[1].Name != "brd" || ordered[2].Name != "fj" || ordered[3].Name != "iot" || ordered[4].Name != "mt" || ordered[5].Name != "pm" || ordered[6].Name != "vmetrics" || ordered[7].Name != "vw" {
+		t.Fatalf("expected gw before brd, fj, iot, mt, pm, vmetrics, and vw, got %v", ordered)
 	}
 }
 

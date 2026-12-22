@@ -653,7 +653,7 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     printf '==> Validating gw Caddyfile and vw and pm drops with caddy validate\n'
     local caddy_dir="$TEST_ROOT/caddy_validate"
     local caddy_log="$TEST_ROOT/caddy_validate.log"
-    mkdir -p "$caddy_dir/services" "$caddy_dir/http-services" "$caddy_dir/portal-links" "$caddy_dir/certs"
+    mkdir -p "$caddy_dir/services" "$caddy_dir/http-services" "$caddy_dir/portal-links" "$caddy_dir/l4-services" "$caddy_dir/certs"
     openssl req -x509 -newkey rsa:2048 \
       -keyout "$caddy_dir/certs/ca.key" \
       -out "$caddy_dir/certs/private-ca.crt" \
@@ -671,6 +671,7 @@ with open(dst, "w", encoding="utf-8") as fh:
       -e "s|/etc/caddy/services/\\*.caddy|$caddy_dir/services/*.caddy|g" \
       -e "s|/etc/caddy/http-services/\\*.caddy|$caddy_dir/http-services/*.caddy|g" \
       -e "s|/etc/caddy/portal-links/\\*.caddy|$caddy_dir/portal-links/*.caddy|g" \
+      -e "s|/etc/caddy/l4-services/\\*.caddy|$caddy_dir/l4-services/*.caddy|g" \
       -e "s|/data/certs/private-ca.crt|$caddy_dir/certs/private-ca.crt|g" \
       "$caddy_dir/Caddyfile.rendered" >"$caddy_dir/Caddyfile"
 
@@ -717,6 +718,9 @@ with open(dst, "w", encoding="utf-8") as fh:
     cp "$REPO_DIR/stacks/brd/drops/brd.caddy" "$caddy_dir/services/brd.caddy"
     cp "$REPO_DIR/stacks/brd/drops/brd-http.caddy" "$caddy_dir/http-services/brd.caddy"
     cp "$REPO_DIR/stacks/brd/drops/brd-links.caddy" "$caddy_dir/portal-links/brd.caddy"
+    cp "$REPO_DIR/stacks/fj/drops/fj.caddy" "$caddy_dir/services/fj.caddy"
+    cp "$REPO_DIR/stacks/fj/drops/fj-l4.caddy" "$caddy_dir/l4-services/fj.caddy"
+    cp "$REPO_DIR/stacks/fj/drops/fj-links.caddy" "$caddy_dir/portal-links/fj.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot.caddy" "$caddy_dir/services/iot.caddy"
     cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"
     cp "$REPO_DIR/stacks/mt/drops/mt.caddy" "$caddy_dir/services/mt.caddy"

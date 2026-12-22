@@ -80,6 +80,10 @@
 	servers {
 		trusted_proxies static {$TRUSTED_PROXIES}
 	}
+
+	layer4 {
+		import /etc/caddy/l4-services/*.caddy
+	}
 }
 
 # --- Shared Snippets ---

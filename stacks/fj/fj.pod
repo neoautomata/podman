@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for Forgejo
+
+[Pod]
+PodName=fj
+
+[Install]
+WantedBy=multi-user.target default.target

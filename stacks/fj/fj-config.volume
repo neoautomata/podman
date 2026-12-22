@@ -1,0 +1,5 @@
+[Unit]
+Description=Forgejo configuration volume
+
+[Volume]
+VolumeName=fj-config

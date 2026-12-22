@@ -1,0 +1,6 @@
+:3522 {
+	@ssh ssh
+	route @ssh {
+		proxy fj.{$TAILNET_DOMAIN}:3522
+	}
+}

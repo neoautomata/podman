@@ -19,7 +19,8 @@ This document describes the architecture, conventions, and verification steps fo
 - `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `container` (`inspect`, `stats`, `top`, `port`, `cp`, `diff`, `healthcheck`, single-container control), `secret`, `volume`, `image`, `network`, `pod`, `system`, and `doctor`.
 - `internal/cli/`: Flag parsing, subcommand routing, TTY-safe secret prompting, and table/JSON output.
 - `stacks/brd/`: E-paper wall display server stack (`stack.toml`, `brd.container.tmpl`, `brd-data.volume`, `brd.containerfile`, `drops/brd.caddy`, `drops/brd-http.caddy`, and `drops/brd-links.caddy`) using embedded Tailscale `tsnet`.
-- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`).
+- `stacks/fj/`: Forgejo Git server and Tailscale Quadlet stack (`stack.toml`, 6 Quadlet unit files including `fj-fj.container.tmpl`, `drops/fj.caddy`, `drops/fj-l4.caddy`, `drops/fj-pod.conf`, and `drops/fj-links.caddy`).
+- `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`/`templates/caddy-resolv.conf`).
 - `stacks/iot/`: Mosquitto MQTT, Zigbee2MQTT, and Tailscale Quadlet stack (`stack.toml`, 7 Quadlet unit files, `templates/mosquitto.conf`, `drops/iot.caddy`, and `drops/iot-links.caddy`).
 - `stacks/mt/`: Money Tracker server stack (`stack.toml`, `mt.container`, `mt-data.volume`, `mt.containerfile`, `drops/mt.caddy`, and `drops/mt-links.caddy`) using embedded Tailscale `tsnet`.
 - `stacks/pm/`: PhoneMon server and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files including `pm-pm.container.tmpl`, `pm-server.containerfile`, `drops/pm.caddy.tmpl`, and `drops/pm-links.caddy`).

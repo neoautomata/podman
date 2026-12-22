@@ -453,3 +453,54 @@ func TestReadBodyLimitedAndContextCancel(t *testing.T) {
 		t.Fatal("expected error for cancelled context")
 	}
 }
+
+func TestClientSelectEligibleVariantSuffix(t *testing.T) {
+	const (
+		digest17 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		digest16 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		cfg17    = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		cfg16    = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/forgejo/forgejo/tags/list":
+			writeResponse(t, w, `{"tags":["16.0.9-rootless","17.0.4-rootless","17.0.5-rc1-rootless","17.0.4","17-rootless"]}`)
+		case "/v2/forgejo/forgejo/manifests/17.0.4-rootless":
+			w.Header().Set("Docker-Content-Digest", digest17)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg17)
+		case "/v2/forgejo/forgejo/manifests/16.0.9-rootless":
+			w.Header().Set("Docker-Content-Digest", digest16)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg16)
+		case "/v2/forgejo/forgejo/blobs/" + cfg17:
+			writeResponse(t, w, `{"created":"2026-12-01T00:00:00Z"}`)
+		case "/v2/forgejo/forgejo/blobs/" + cfg16:
+			writeResponse(t, w, `{"created":"2026-11-01T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	client := &Client{
+		HTTPClient: srv.Client(),
+		Scheme:     "http",
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+	}
+
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	cand, err := client.SelectEligible(context.Background(), host+"/forgejo/forgejo", `^[0-9]+\.[0-9]+\.[0-9]+-rootless$`, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("SelectEligible rootless failed: %v", err)
+	}
+	if cand.Tag != "17.0.4-rootless" || cand.Digest != digest17 {
+		t.Fatalf("unexpected rootless candidate: %+v", cand)
+	}
+
+	// Anchored pattern without suffix must still reject -rootless tags.
+	if _, err := client.SelectEligible(context.Background(), host+"/forgejo/forgejo", `^16\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now); err == nil {
+		t.Fatal("expected error when anchored tag_pattern excludes -rootless tags")
+	}
+}

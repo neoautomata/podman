@@ -238,9 +238,10 @@ func parseSemver(tag string) (semverTag, bool) {
 	if len(parts) != 3 {
 		return semverTag{}, false
 	}
+	patchPart, _, _ := strings.Cut(parts[2], "-")
 	maj, err1 := strconv.Atoi(parts[0])
 	min, err2 := strconv.Atoi(parts[1])
-	pat, err3 := strconv.Atoi(parts[2])
+	pat, err3 := strconv.Atoi(patchPart)
 	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
 		return semverTag{}, false
 	}

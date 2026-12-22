@@ -124,6 +124,12 @@ dest = "config/Corefile"
 mode = "0644"
 on_change = "restart"
 
+[[templates]]
+src = "templates/caddy-resolv.conf"
+dest = "config/caddy-resolv.conf"
+mode = "0644"
+on_change = "restart"
+
 [drop_slots.services]
 dir = "config/services"
 file_mode = "0644"
@@ -141,6 +147,17 @@ dir = "config/portal-links"
 file_mode = "0644"
 validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
 reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
+
+[drop_slots.l4_services]
+dir = "config/l4-services"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
+reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
+
+[drop_slots.pod_dropins]
+dir = ".config/containers/systemd/gw.pod.d"
+file_mode = "0644"
+reload_cmd = ["sh", "-c", "systemctl --user daemon-reload && systemctl --user restart gw-pod.service gw-caddy.service"]
 
 [update]
 mode = "delayed"
