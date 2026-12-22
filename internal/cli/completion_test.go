@@ -81,6 +81,21 @@ func TestCompletionBashCommand(t *testing.T) {
 				invoke: `COMP_WORDS=(podctl secret inspect --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
 				want:   "--showsecret",
 			},
+			{
+				name:   "image completes prune subcommand",
+				invoke: `COMP_WORDS=(podctl image ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "prune",
+			},
+			{
+				name:   "image prune flag completion includes --all and --force",
+				invoke: `COMP_WORDS=(podctl image prune --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--all",
+			},
+			{
+				name:   "image prune after flags completes stack names",
+				invoke: `COMP_WORDS=(podctl image prune -a -f ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw",
+			},
 		}
 		for _, tc := range bashCases {
 			t.Run(tc.name, func(t *testing.T) {

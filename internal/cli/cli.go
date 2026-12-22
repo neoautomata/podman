@@ -400,6 +400,8 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg c
 		return a.runSecretCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "volume":
 		return a.runVolumeCmd(ctx, args, hostCfg, flt)
+	case "image":
+		return a.runImageCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "update":
 		return a.runUpdateCmd(ctx, args, hostCfg, prov, store, gopts.jsonOut)
 	case "doctor":
@@ -814,6 +816,72 @@ func (a *App) runVolumeCmd(ctx context.Context, args []string, hostCfg config.Ho
 	return flt.VolumeImport(ctx, st, subFS.Arg(1), subFS.Arg(2))
 }
 
+func (a *App) runImageCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
+	fs := a.newFlagSet("image", "podctl image <prune> [FLAGS] [stack...]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pos := fs.Args()
+	if len(pos) < 1 {
+		return errors.New("usage: podctl image <prune> [FLAGS] [stack...]")
+	}
+	sub := pos[0]
+	if sub != "prune" {
+		return fmt.Errorf("unknown image subcommand: %s", sub)
+	}
+	subFS := a.newFlagSet("image prune", "podctl image prune [-a|--all] [-f|--force] [stack...]")
+	var all, force bool
+	subFS.BoolVar(&all, "a", false, "Remove all unused images, not only dangling images")
+	subFS.BoolVar(&all, "all", false, "Remove all unused images, not only dangling images")
+	subFS.BoolVar(&force, "f", false, "Do not prompt for confirmation")
+	subFS.BoolVar(&force, "force", false, "Do not prompt for confirmation")
+	if err := subFS.Parse(pos[1:]); err != nil {
+		return err
+	}
+
+	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+	if err != nil {
+		return err
+	}
+	for _, name := range subFS.Args() {
+		if _, ok := stacks[name]; !ok {
+			return fmt.Errorf("unknown stack: %s", name)
+		}
+	}
+
+	if !force {
+		if a.Prompter == nil {
+			return errors.New("image prune requires -f or interactive confirmation")
+		}
+		answer, promptErr := a.Prompter.Prompt(ctx, "confirm image prune (y/N)", false)
+		if promptErr != nil {
+			return promptErr
+		}
+		reply := strings.ToLower(strings.TrimSpace(answer))
+		if reply != "y" && reply != "yes" {
+			a.writeStderr("[INFO] Image prune canceled.\n")
+			if jsonOut {
+				return a.outputImagePrune(make([]fleet.ImagePruneResult, 0), true)
+			}
+			return nil
+		}
+	}
+
+	results, pruneErr := flt.ImagePrune(ctx, stacks, subFS.Args(), fleet.ImagePruneOptions{
+		All:   all,
+		Force: true,
+	})
+	if results != nil {
+		if outErr := a.outputImagePrune(results, jsonOut); outErr != nil {
+			if pruneErr != nil {
+				return errors.Join(pruneErr, outErr)
+			}
+			return outErr
+		}
+	}
+	return pruneErr
+}
+
 func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, store *state.Store, jsonOut bool) error {
 	topFS := a.newFlagSet("update", "podctl update <check|run> [--min-age-days N] [stack...]")
 	if err := topFS.Parse(args); err != nil {
@@ -1004,6 +1072,26 @@ func (a *App) outputDoctor(checks []fleet.DoctorCheck, jsonOut bool) error {
 	return tw.Flush()
 }
 
+func (a *App) outputImagePrune(items []fleet.ImagePruneResult, jsonOut bool) error {
+	if jsonOut {
+		return writeJSON(a.Stdout, items)
+	}
+	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
+	ew := &errWriter{w: tw}
+	ew.println("STACK\tUSER\tPRUNED")
+	for _, it := range items {
+		if it.ErrorDetail != "" {
+			ew.printf("%s\t%s\terror\n", it.Stack, it.User)
+			continue
+		}
+		ew.printf("%s\t%s\t%d\n", it.Stack, it.User, len(it.Removed))
+	}
+	if ew.err != nil {
+		return ew.err
+	}
+	return tw.Flush()
+}
+
 type errWriter struct {
 	w   io.Writer
 	err error
@@ -1071,6 +1159,7 @@ Commands:
   exec [-u user] <stack> <ctr> --  Run a command inside a container
   secret <list|inspect|set>        List, inspect, or set Podman secrets for a stack
   volume <export|import>  Export or import a stack volume archive
+  image prune [-a] [-f]   Prune unused Podman images across stacks
   update <check|run>      Check or apply delayed SemVer image updates
   doctor                  Check host prerequisites
   completion bash         Print bash tab-completion script

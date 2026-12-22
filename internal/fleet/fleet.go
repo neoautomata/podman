@@ -54,6 +54,20 @@ type SecretStatus struct {
 	Exists bool   `json:"exists"`
 }
 
+// ImagePruneOptions configures podman image prune across stacks.
+type ImagePruneOptions struct {
+	All   bool
+	Force bool
+}
+
+// ImagePruneResult reports pruned images for one managed stack.
+type ImagePruneResult struct {
+	Stack       string   `json:"stack"`
+	User        string   `json:"user"`
+	Removed     []string `json:"removed"`
+	ErrorDetail string   `json:"error,omitempty"`
+}
+
 // DoctorCheck represents one host prerequisite check.
 type DoctorCheck struct {
 	Name   string `json:"name"`
@@ -509,6 +523,61 @@ func (m *Manager) VolumeImport(ctx context.Context, st *config.Stack, volumeName
 		return fmt.Errorf("import volume %s for %s: %w", volumeName, st.Name, err)
 	}
 	return nil
+}
+
+// ImagePrune runs podman image prune across selected stacks.
+func (m *Manager) ImagePrune(ctx context.Context, allStacks map[string]*config.Stack, filter []string, opts ImagePruneOptions) ([]ImagePruneResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	targets, err := m.resolveTargets(ctx, allStacks, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	args := []string{"image", "prune"}
+	if opts.All {
+		args = append(args, "--all")
+	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
+
+	results := make([]ImagePruneResult, 0, len(targets))
+	var errs []error
+	for _, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		res, runErr := m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{}, "podman", args...)
+		item := ImagePruneResult{
+			Stack:   t.stack.Name,
+			User:    t.user.Name,
+			Removed: parsePrunedImageIDs(res.Stdout),
+		}
+		if runErr != nil {
+			wrapped := fmt.Errorf("podman image prune for stack %s (user %s): %w", t.stack.Name, t.user.Name, runErr)
+			item.ErrorDetail = runErr.Error()
+			errs = append(errs, wrapped)
+		}
+		results = append(results, item)
+	}
+	if len(errs) > 0 {
+		return results, errors.Join(errs...)
+	}
+	return results, nil
+}
+
+func parsePrunedImageIDs(stdout string) []string {
+	removed := make([]string, 0)
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		removed = append(removed, trimmed)
+	}
+	return removed
 }
 
 // Doctor checks host prerequisites for podctl.

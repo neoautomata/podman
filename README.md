@@ -24,7 +24,7 @@ Key design choices:
 - **Cross-stack config drops**: A stack can drop templated snippets into another stack's declared slot (such as `gw`'s `services` and `portal_links`). `podctl` runs `validate_cmd`, reverts changes on failure, and runs `reload_cmd` on success.
 - **File-based `restic-ops` backups**: Stacks with `[backup]` generate `/etc/restic/conf.d/podctl-<stack>.toml` drop-ins that target volume `_data` directories directly. Each drop-in excludes ephemeral Podman storage and configures online SQLite snapshot hooks. Drop-ins do not target Podman secret stores or `/etc/podctl/vars.toml` directly. See the User Guide for host backup details.
 - **Mixed-network topologies**: `podctl` supports both shared `.pod` stacks and multi-network stacks with `Internal=true` networks for internet-isolated containers.
-- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. When invoked without stack arguments, `podctl update run` updates only installed stacks whose persisted `update_mode` is `delayed`. Source builds without `base_image` pass `--pull=newer` to `podman build`. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
+- **Pure-Go delayed image updates**: `podctl update` queries OCI Registry v2 and `proxy.golang.org` in Go and selects the newest SemVer releases aged 7 days or more. It pulls images by immutable `@sha256:...` digest, rebuilds custom Containerfile images with pinned `--build-arg` versions, bounds each pull and build with timeouts, and reverts on restart failure. After a stack update succeeds with active services, `podctl` runs `podman image prune --all --force` for that stack user. When invoked without stack arguments, `podctl update run` updates only installed stacks whose persisted `update_mode` is `delayed`. Source builds without `base_image` pass `--pull=newer` to `podman build`. A single host-wide `podctl-update.timer` unit installs in `/etc/systemd/system/`, so `podctl` runs as `root` and drops privileges per stack.
 
 ## Prerequisites
 
@@ -75,11 +75,12 @@ Pull repository updates via `git` or `jj`, rebuild `podctl` if Go files changed,
 sudo podctl sync
 ```
 
-Check or run 7-day delayed image updates:
+Check or run 7-day delayed image updates, or prune unused images across all stacks:
 
 ```bash
 sudo podctl update check
 sudo podctl update run vw
+sudo podctl image prune -a -f
 ```
 
 Print the bash tab-completion script (`install.sh` installs it to `/etc/bash_completion.d/podctl` automatically):

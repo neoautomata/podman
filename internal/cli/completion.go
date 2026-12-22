@@ -49,7 +49,7 @@ _podctl_completions() {
   fi
 
   local global_flags="--config --repo --state-dir --vars --json --help -h"
-  local commands="apply diff remove sync self-build ps status logs start stop restart exec secret volume update doctor completion version help"
+  local commands="apply diff remove sync self-build ps status logs start stop restart exec secret volume image update doctor completion version help"
 
   # Locate subcommand and collect positional words after it.
   local cmd=""
@@ -256,6 +256,22 @@ _podctl_completions() {
         mapfile -t COMPREPLY < <(compgen -W "$vols" -- "$cur")
       elif [[ ${#pos[@]} -eq 3 ]]; then
         mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+      fi
+      ;;
+    image)
+      if [[ "$cur" == -* ]]; then
+        if [[ "${pos[0]:-}" == "prune" ]]; then
+          mapfile -t COMPREPLY < <(compgen -W "-a --all -f --force --help" -- "$cur")
+        else
+          mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
+        fi
+        return 0
+      fi
+      if [[ ${#pos[@]} -eq 0 ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "prune" -- "$cur")
+      else
+        stacks="$(_podctl_complete_dynamic stacks)"
+        mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
       fi
       ;;
     update)

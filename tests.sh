@@ -383,6 +383,16 @@ case "${1:-}" in
   exec)
     exit 0
     ;;
+  image)
+    if [[ "${2:-}" == "prune" ]]; then
+      if [[ "${MOCK_ACTIVE_USER:-}" == "caddy" ]]; then
+        printf 'sha256:111111111111\n'
+      else
+        printf 'sha256:222222222222\nsha256:333333333333\n'
+      fi
+    fi
+    exit 0
+    ;;
 esac
 EOF
 
@@ -478,6 +488,21 @@ stacks = {r.get("stack") for r in rows}
 assert stacks == {"caddy", "vw"}, f"unexpected stacks: {stacks}"
 ' <<<"$ps_out"
   pass "e2e_ps_cross_user"
+
+  # 3b. podctl --json image prune -a -f executes across both caddy and vw users
+  local prune_out=""
+  prune_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json image prune -a -f)"
+  python3 -c '
+import json, sys
+rows = json.loads(sys.stdin.read())
+assert isinstance(rows, list) and len(rows) == 2, f"expected 2 prune rows, got {rows}"
+by_stack = {r.get("stack"): r for r in rows}
+assert len(by_stack["caddy"].get("removed", [])) == 1, f"unexpected caddy prune: {by_stack}"
+assert len(by_stack["vw"].get("removed", [])) == 2, f"unexpected vw prune: {by_stack}"
+' <<<"$prune_out"
+  assert_contains "$(cat "$mock_state/calls.log")" "podman[caddy] image prune --all --force" "image prune ran for caddy"
+  assert_contains "$(cat "$mock_state/calls.log")" "podman[vw] image prune --all --force" "image prune ran for vw"
+  pass "e2e_image_prune_cross_user"
 
   # 4. podctl status
   local status_out=""

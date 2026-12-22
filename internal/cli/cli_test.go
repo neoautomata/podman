@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/fleet"
 	"github.com/podctl/podctl/internal/oci"
 	"github.com/podctl/podctl/internal/state"
 	"github.com/podctl/podctl/internal/updater"
@@ -946,4 +947,133 @@ service = "%s-app.service"
 	if len(results) != 0 {
 		t.Fatalf("expected 0 results after delayed-stack removal, got %+v", results)
 	}
+}
+
+func TestCLIImagePrune(t *testing.T) {
+	repo := t.TempDir()
+	for _, name := range []string{"caddy", "vw"} {
+		dir := filepath.Join(repo, "stacks", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unit := "[Container]\nImage=docker.io/example/" + name + ":latest\n"
+		if err := os.WriteFile(filepath.Join(dir, name+".container"), []byte(unit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifest := fmt.Sprintf("name = %q\nuser = %q\nprimary_unit = \"%s.service\"\nunits = [\"%s.container\"]\n", name, name, name, name)
+		if err := os.WriteFile(filepath.Join(dir, "stack.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	stateDir := t.TempDir()
+	varsPath := filepath.Join(t.TempDir(), "vars.toml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, stateDir, varsPath)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newRunner := func() *cliMockRunner {
+		return &cliMockRunner{
+			runFn: func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "getent" && len(args) >= 2 {
+					u := args[len(args)-1]
+					return execx.Result{Stdout: fmt.Sprintf("%s:x:1001:1001::/home/%s:/usr/sbin/nologin\n", u, u)}, nil
+				}
+				return execx.Result{}, nil
+			},
+			runAsUsrFn: func(_ context.Context, user execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) >= 2 && args[0] == "image" && args[1] == "prune" {
+					if user.Name == "caddy" {
+						return execx.Result{Stdout: "sha256:1111\nsha256:2222\n"}, nil
+					}
+					return execx.Result{Stdout: "sha256:3333\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+	}
+
+	t.Run("image prune -a -f across all stacks table and JSON", func(t *testing.T) {
+		r := newRunner()
+		var stdout, stderr bytes.Buffer
+		app := &App{Runner: r, Stdout: &stdout, Stderr: &stderr}
+
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune", "-a", "-f"}); code != 0 {
+			t.Fatalf("image prune -a -f failed (code=%d): %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "STACK") || !strings.Contains(stdout.String(), "caddy") || !strings.Contains(stdout.String(), "vw") {
+			t.Fatalf("unexpected table output:\n%s", stdout.String())
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "[caddy] podman image prune --all --force") || !strings.Contains(joined, "[vw] podman image prune --all --force") {
+			t.Fatalf("expected prune --all --force on both stacks, got:\n%s", joined)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "--json", "image", "prune", "--all", "--force", "vw"}); code != 0 {
+			t.Fatalf("--json image prune failed (code=%d): %s", code, stderr.String())
+		}
+		var got []fleet.ImagePruneResult
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("parse image prune JSON: %v\n%s", err, stdout.String())
+		}
+		if len(got) != 1 || got[0].Stack != "vw" || len(got[0].Removed) != 1 {
+			t.Fatalf("unexpected JSON results: %+v", got)
+		}
+	})
+
+	t.Run("image prune without -f prompts and respects answer", func(t *testing.T) {
+		r := newRunner()
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   r,
+			Prompter: &staticPrompter{val: "n"},
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune", "-a"}); code != 0 {
+			t.Fatalf("canceled prune should exit 0, got %d: %s", code, stderr.String())
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "podman image prune") {
+			t.Fatalf("canceled prune must not call podman: %v", r.calls)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		app.Prompter = &staticPrompter{val: "y"}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune"}); code != 0 {
+			t.Fatalf("confirmed prune failed (code=%d): %s", code, stderr.String())
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "[caddy] podman image prune --force") || strings.Contains(joined, "--all") {
+			t.Fatalf("expected prune --force without --all, got:\n%s", joined)
+		}
+	})
+
+	t.Run("validation and help errors", func(t *testing.T) {
+		r := newRunner()
+		var stdout, stderr bytes.Buffer
+		app := &App{Runner: r, Stdout: &stdout, Stderr: &stderr}
+
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "--help"}); code != 0 {
+			t.Fatalf("expected exit 0 for image --help, got %d", code)
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune", "--help"}); code != 0 {
+			t.Fatalf("expected exit 0 for image prune --help, got %d", code)
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image"}); code == 0 {
+			t.Fatal("expected error for missing image subcommand")
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "bogus"}); code == 0 {
+			t.Fatal("expected error for unknown image subcommand")
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune", "-a", "-f", "unknown"}); code == 0 {
+			t.Fatal("expected error for unknown stack")
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "image", "prune", "-a"}); code == 0 {
+			t.Fatal("expected error when -f omitted and prompter is nil")
+		}
+	})
 }

@@ -56,6 +56,8 @@ type mockUpdaterRunner struct {
 	serviceActive      bool
 	isActiveExitCode   int
 	isActiveErr        error
+	pruneErr           error
+	cancelOnPrune      context.CancelFunc
 }
 
 func (m *mockUpdaterRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
@@ -67,6 +69,15 @@ func (m *mockUpdaterRunner) Run(ctx context.Context, opts execx.RunOptions, name
 		osRunner := execx.NewOSRunner()
 		return osRunner.Run(ctx, opts, name, args...)
 	case "podman":
+		if len(args) >= 2 && args[0] == "image" && args[1] == "prune" {
+			if m.cancelOnPrune != nil {
+				m.cancelOnPrune()
+			}
+			if m.pruneErr != nil {
+				return execx.Result{ExitCode: 125}, m.pruneErr
+			}
+			return execx.Result{}, nil
+		}
 		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
 			if m.localID == "" {
 				return execx.Result{ExitCode: 1}, errors.New("not found")
@@ -838,6 +849,118 @@ func TestUpdaterRollbackSucceedsWhenParentContextCancelled(t *testing.T) {
 		}
 		if base.localID != "prev-id" {
 			t.Fatalf("expected localID restored to prev-id, got %q", base.localID)
+		}
+	})
+}
+
+func TestUpdaterPrunesUnusedImagesAfterSuccessfulUpdate(t *testing.T) {
+	const digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	sel := &stubSelector{cand: oci.Candidate{
+		Repo:   "docker.io/vaultwarden/server",
+		Tag:    "1.34.0",
+		Digest: digest,
+	}}
+
+	t.Run("prunes after active update and skips on up-to-date rerun", func(t *testing.T) {
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+
+		res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(res) != 1 || res[0].Action != "updated" {
+			t.Fatalf("update failed: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(strings.Join(r.calls, "\n"), "podman image prune --all --force") {
+			t.Fatalf("expected podman image prune --all --force after update, got:\n%s", strings.Join(r.calls, "\n"))
+		}
+
+		r.calls = nil
+		res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(res2) != 1 || res2[0].Action != "up-to-date" {
+			t.Fatalf("expected up-to-date rerun, got res=%+v err=%v", res2, err)
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "podman image prune") {
+			t.Fatalf("up-to-date rerun must not prune images, got:\n%s", strings.Join(r.calls, "\n"))
+		}
+	})
+
+	t.Run("does not prune on dry run or rollback", func(t *testing.T) {
+		rDry := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+		uDry := New(rDry, sel, &bytes.Buffer{})
+		if _, err := uDry.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir(), DryRun: true}); err != nil {
+			t.Fatalf("dry run failed: %v", err)
+		}
+		if strings.Contains(strings.Join(rDry.calls, "\n"), "podman image prune") {
+			t.Fatalf("dry run must not prune images: %v", rDry.calls)
+		}
+
+		rFail := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", restartFailOnce: true, serviceActive: true}
+		uFail := New(rFail, sel, &bytes.Buffer{})
+		if _, err := uFail.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir()}); err == nil {
+			t.Fatal("expected restart failure")
+		}
+		if strings.Contains(strings.Join(rFail.calls, "\n"), "podman image prune") {
+			t.Fatalf("failed update must not prune images: %v", rFail.calls)
+		}
+	})
+
+	t.Run("skips prune when updated service is inactive", func(t *testing.T) {
+		r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: false}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+		res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir()})
+		if err != nil || len(res) != 1 || res[0].Action != "updated" {
+			t.Fatalf("inactive service update failed: res=%+v err=%v", res, err)
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "podman image prune") {
+			t.Fatalf("inactive service update must skip prune: %v", r.calls)
+		}
+		if !strings.Contains(buf.String(), "Skipping image prune") {
+			t.Fatalf("expected skip log message, got %q", buf.String())
+		}
+	})
+
+	t.Run("logs warning on prune error without failing update", func(t *testing.T) {
+		r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true, pruneErr: errors.New("prune failed")}
+		var buf bytes.Buffer
+		u := New(r, sel, &buf)
+		res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir()})
+		if err != nil || len(res) != 1 || res[0].Action != "updated" {
+			t.Fatalf("prune failure should warn without failing update: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(buf.String(), "[WARN] Image prune failed for vw") {
+			t.Fatalf("expected warn log for prune failure, got %q", buf.String())
+		}
+	})
+
+	t.Run("returns context error if canceled during prune", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &mockUpdaterRunner{
+			localID:       "prev-id",
+			localDigest:   "sha256:old",
+			serviceActive: true,
+			pruneErr:      context.Canceled,
+			cancelOnPrune: cancel,
+		}
+		u := New(r, sel, &bytes.Buffer{})
+		if _, err := u.UpdateStack(ctx, st, rootUser, Options{StateDir: t.TempDir()}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
 }

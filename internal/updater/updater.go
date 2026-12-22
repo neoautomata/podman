@@ -107,22 +107,47 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 
 	var results []Result
 	var errs []error
+	updated := false
+	allUpdatedActive := true
 	for _, img := range st.Update.Images {
-		res, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, now, stateDir, opts.DryRun)
+		res, restarted, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, now, stateDir, opts.DryRun)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
+		} else if res.Action == "updated" {
+			updated = true
+			if !restarted {
+				allUpdatedActive = false
+			}
 		}
 	}
 	for _, build := range st.Update.Builds {
-		res, err := u.updateOneBuild(ctx, st, user, build, minAge, buildTimeout, now, stateDir, opts.HostVars, opts.DryRun)
+		res, restarted, err := u.updateOneBuild(ctx, st, user, build, minAge, buildTimeout, now, stateDir, opts.HostVars, opts.DryRun)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
+		} else if res.Action == "updated" {
+			updated = true
+			if !restarted {
+				allUpdatedActive = false
+			}
 		}
 	}
 	if len(errs) > 0 {
 		return results, errors.Join(errs...)
+	}
+	if updated && !opts.DryRun {
+		if allUpdatedActive {
+			u.logf("[INFO] Pruning unused images for %s\n", st.Name)
+			if _, pruneErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "image", "prune", "--all", "--force"); pruneErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return results, ctxErr
+				}
+				u.logf("[WARN] Image prune failed for %s: %v\n", st.Name, pruneErr)
+			}
+		} else {
+			u.logf("[INFO] Skipping image prune for %s because an updated service is inactive\n", st.Name)
+		}
 	}
 	return results, nil
 }
@@ -137,7 +162,7 @@ func (u *Updater) updateOneImage(
 	now time.Time,
 	stateDir string,
 	dryRun bool,
-) (Result, error) {
+) (Result, bool, error) {
 	res := Result{
 		Stack:   stackName,
 		Service: img.Service,
@@ -148,14 +173,14 @@ func (u *Updater) updateOneImage(
 		err := fmt.Errorf("invalid service name: %q", img.Service)
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, err
+		return res, false, err
 	}
 
 	cand, err := u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
 	if err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, err
+		return res, false, err
 	}
 	res.TargetTag = cand.Tag
 	res.Digest = cand.Digest
@@ -164,13 +189,13 @@ func (u *Updater) updateOneImage(
 	if u.isAlreadyCurrent(ctx, user, img.LocalImage, cand.Tag, cand.Digest, stateFile) {
 		res.Action = "up-to-date"
 		u.logf("[INFO] %s/%s already uses %s:%s\n", stackName, img.Service, img.Repo, cand.Tag)
-		return res, nil
+		return res, false, nil
 	}
 
 	if dryRun {
 		res.Action = "would-update"
 		u.logf("[INFO] Dry run: would update %s/%s to %s:%s (%s)\n", stackName, img.Service, img.Repo, cand.Tag, cand.Digest)
-		return res, nil
+		return res, false, nil
 	}
 
 	prevID := ""
@@ -187,36 +212,38 @@ func (u *Updater) updateOneImage(
 	if pullErr != nil {
 		res.Action = "error"
 		res.ErrorDetail = pullErr.Error()
-		return res, fmt.Errorf("pull %s: %w", digestRef, pullErr)
+		return res, false, fmt.Errorf("pull %s: %w", digestRef, pullErr)
 	}
 
 	if _, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "tag", digestRef, img.LocalImage); err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("tag %s as %s: %w", digestRef, img.LocalImage, err)
+		return res, false, fmt.Errorf("tag %s as %s: %w", digestRef, img.LocalImage, err)
 	}
 
 	newIDRes, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
 		"podman", "image", "inspect", "--format", "{{.Id}}", img.LocalImage)
 	if err != nil {
-		return u.rollbackImageTag(ctx, user, img.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", img.LocalImage, err))
+		rbRes, rbErr := u.rollbackImageTag(ctx, user, img.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", img.LocalImage, err))
+		return rbRes, false, rbErr
 	}
 	newID := execx.TrimOutput(newIDRes.Stdout)
 
-	if rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, img.Service, img.LocalImage, prevID, res); rbErr != nil {
-		return rbRes, rbErr
+	restarted, rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, img.Service, img.LocalImage, prevID, res)
+	if rbErr != nil {
+		return rbRes, false, rbErr
 	}
 
 	stateLine := fmt.Sprintf("%s %s %s\n", cand.Tag, cand.Digest, newID)
 	if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, stateFile, []byte(stateLine), 0o600); err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("write update state %s: %w", stateFile, err)
+		return res, false, fmt.Errorf("write update state %s: %w", stateFile, err)
 	}
 
 	res.Action = "updated"
 	u.logf("[INFO] Updated %s/%s to %s:%s\n", stackName, img.Service, img.Repo, cand.Tag)
-	return res, nil
+	return res, restarted, nil
 }
 
 func (u *Updater) updateOneBuild(
@@ -230,7 +257,7 @@ func (u *Updater) updateOneBuild(
 	stateDir string,
 	hostVars map[string]string,
 	dryRun bool,
-) (Result, error) {
+) (Result, bool, error) {
 	stackName := st.Name
 	res := Result{
 		Stack:   stackName,
@@ -242,13 +269,13 @@ func (u *Updater) updateOneBuild(
 		err := fmt.Errorf("invalid service name: %q", build.Service)
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, err
+		return res, false, err
 	}
 	if build.Containerfile == "" || strings.ContainsAny(build.Containerfile, "/\\") || strings.Contains(build.Containerfile, "..") {
 		err := fmt.Errorf("invalid containerfile name: %q", build.Containerfile)
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, err
+		return res, false, err
 	}
 
 	var buildArgs []string
@@ -260,7 +287,7 @@ func (u *Updater) updateOneBuild(
 		if err != nil {
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, err
+			return res, false, err
 		}
 		buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
 		versionParts = append(versionParts, fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
@@ -276,7 +303,7 @@ func (u *Updater) updateOneBuild(
 		if err != nil {
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, err
+			return res, false, err
 		}
 		buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", mod.BuildArg, cand.Version))
 		versionParts = append(versionParts, fmt.Sprintf("%s=%s", mod.BuildArg, cand.Version))
@@ -291,31 +318,31 @@ func (u *Updater) updateOneBuild(
 			err := fmt.Errorf("missing host var %q for source build %s", build.SourceRepoVar, build.LocalImage)
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, err
+			return res, false, err
 		}
 		ctxDir, rev, err := resolveSourceRepoContext(ctx, u.Runner, repoPath, build.SourceSubdir, build.SourceBranch, build.SourcePull, dryRun)
 		if err != nil {
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, err
+			return res, false, err
 		}
 		cfSrc, err := filepath.Abs(filepath.Join(st.Dir, build.Containerfile))
 		if err != nil {
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, fmt.Errorf("resolve containerfile path %s: %w", build.Containerfile, err)
+			return res, false, fmt.Errorf("resolve containerfile path %s: %w", build.Containerfile, err)
 		}
 		cfData, _, cfExists, cfErr := fsutil.ReadFileNoFollowLimited(cfSrc, maxContainerfileSize)
 		if cfErr != nil {
 			res.Action = "error"
 			res.ErrorDetail = cfErr.Error()
-			return res, fmt.Errorf("read containerfile %s: %w", cfSrc, cfErr)
+			return res, false, fmt.Errorf("read containerfile %s: %w", cfSrc, cfErr)
 		}
 		if !cfExists {
 			err := fmt.Errorf("containerfile not found: %s", cfSrc)
 			res.Action = "error"
 			res.ErrorDetail = err.Error()
-			return res, err
+			return res, false, err
 		}
 		sourceContextDir = ctxDir
 		containerfileBytes = cfData
@@ -339,13 +366,13 @@ func (u *Updater) updateOneBuild(
 	if u.isBuildAlreadyCurrent(ctx, user, build.LocalImage, fingerprint, stateFile) {
 		res.Action = "up-to-date"
 		u.logf("[INFO] %s/%s already uses %s\n", stackName, build.Service, targetSummary)
-		return res, nil
+		return res, false, nil
 	}
 
 	if dryRun {
 		res.Action = "would-update"
 		u.logf("[INFO] Dry run: would rebuild %s/%s with %s\n", stackName, build.Service, targetSummary)
-		return res, nil
+		return res, false, nil
 	}
 
 	prevID := ""
@@ -367,7 +394,7 @@ func (u *Updater) updateOneBuild(
 	if err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("stage build secrets for %s: %w", build.LocalImage, err)
+		return res, false, fmt.Errorf("stage build secrets for %s: %w", build.LocalImage, err)
 	}
 	defer cleanupSecrets()
 
@@ -431,30 +458,32 @@ func (u *Updater) updateOneBuild(
 	if buildErr != nil {
 		res.Action = "error"
 		res.ErrorDetail = buildErr.Error()
-		return res, fmt.Errorf("build %s: %w", build.LocalImage, buildErr)
+		return res, false, fmt.Errorf("build %s: %w", build.LocalImage, buildErr)
 	}
 
 	newIDRes, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
 		"podman", "image", "inspect", "--format", "{{.Id}}", build.LocalImage)
 	if err != nil {
-		return u.rollbackImageTag(ctx, user, build.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", build.LocalImage, err))
+		rbRes, rbErr := u.rollbackImageTag(ctx, user, build.LocalImage, prevID, res, fmt.Errorf("inspect updated image %s: %w", build.LocalImage, err))
+		return rbRes, false, rbErr
 	}
 	newID := execx.TrimOutput(newIDRes.Stdout)
 
-	if rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, build.Service, build.LocalImage, prevID, res); rbErr != nil {
-		return rbRes, rbErr
+	restarted, rbRes, rbErr := u.restartServiceOrRollback(ctx, stackName, user, build.Service, build.LocalImage, prevID, res)
+	if rbErr != nil {
+		return rbRes, false, rbErr
 	}
 
 	stateLine := fmt.Sprintf("build %s %s\n", fingerprint, newID)
 	if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, stateFile, []byte(stateLine), 0o600); err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
-		return res, fmt.Errorf("write update state %s: %w", stateFile, err)
+		return res, false, fmt.Errorf("write update state %s: %w", stateFile, err)
 	}
 
 	res.Action = "updated"
 	u.logf("[INFO] Rebuilt %s/%s with %s\n", stackName, build.Service, targetSummary)
-	return res, nil
+	return res, restarted, nil
 }
 
 func (u *Updater) restartServiceOrRollback(
@@ -465,20 +494,22 @@ func (u *Updater) restartServiceOrRollback(
 	localImage string,
 	prevID string,
 	res Result,
-) (Result, error) {
+) (bool, Result, error) {
 	activeArgs := execx.SystemctlArgs(user, "is-active", "--quiet", service)
 	// RunAsUser returns a value Result with ExitCode populated even when err is non-nil.
 	// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 	activeRes, activeErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", activeArgs...)
 	if activeErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, ctxErr))
+			rbRes, rbErr := u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, ctxErr))
+			return false, rbRes, rbErr
 		}
 		// Exit code 3 means inactive and exit code 4 means unknown or not found on systemd 250+.
 		if activeRes.ExitCode != 3 && activeRes.ExitCode != 4 {
-			return u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, activeErr))
+			rbRes, rbErr := u.rollbackImageTag(ctx, user, localImage, prevID, res, fmt.Errorf("check service %s state: %w", service, activeErr))
+			return false, rbRes, rbErr
 		}
-		return res, nil
+		return false, res, nil
 	}
 
 	u.logf("[INFO] Restarting %s/%s\n", stackName, service)
@@ -489,7 +520,7 @@ func (u *Updater) restartServiceOrRollback(
 		if prevID == "" {
 			res.Action = "error"
 			res.ErrorDetail = restartErr.Error()
-			return res, wrappedRestart
+			return false, res, wrappedRestart
 		}
 		u.logf("[WARN] Restoring %s to previous image %s\n", localImage, prevID)
 		rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
@@ -500,7 +531,7 @@ func (u *Updater) restartServiceOrRollback(
 			joined := errors.Join(wrappedRestart, rbErr)
 			res.Action = "rollback-failed"
 			res.ErrorDetail = joined.Error()
-			return res, joined
+			return false, res, joined
 		}
 		if _, rbRestartErr := u.Runner.RunAsUser(rbCtx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
 			u.logf("[ERROR] Rollback restart failed for %s/%s: %v\n", stackName, service, rbRestartErr)
@@ -508,13 +539,13 @@ func (u *Updater) restartServiceOrRollback(
 			joined := errors.Join(wrappedRestart, rbErr)
 			res.Action = "rollback-failed"
 			res.ErrorDetail = joined.Error()
-			return res, joined
+			return false, res, joined
 		}
 		res.Action = "rolled-back"
 		res.ErrorDetail = restartErr.Error()
-		return res, wrappedRestart
+		return false, res, wrappedRestart
 	}
-	return res, nil
+	return true, res, nil
 }
 
 func (u *Updater) rollbackImageTag(

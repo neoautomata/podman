@@ -704,3 +704,114 @@ func TestDoctorAndParsePodmanMajor(t *testing.T) {
 		}
 	}
 }
+
+func TestImagePruneAcrossStacks(t *testing.T) {
+	stacks := map[string]*config.Stack{
+		"caddy": {Name: "caddy", User: "caddy", PrimaryUnit: "caddy.service"},
+		"vw":    {Name: "vw", User: "vw", PrimaryUnit: "vw-pod.service"},
+		"root":  {Name: "root", User: "root", Rootful: true, PrimaryUnit: "root.service"},
+		"skip":  {Name: "skip", User: "missinguser", PrimaryUnit: "skip.service"},
+	}
+
+	t.Run("all and force across all provisioned stacks", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, user execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) >= 2 && args[0] == "image" && args[1] == "prune" {
+					switch user.Name {
+					case "caddy":
+						return execx.Result{Stdout: "sha256:1111\nsha256:2222\n"}, nil
+					case "vw":
+						return execx.Result{Stdout: "\n"}, nil
+					case "root":
+						return execx.Result{Stdout: "sha256:3333\n"}, nil
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		got, err := m.ImagePrune(context.Background(), stacks, nil, ImagePruneOptions{All: true, Force: true})
+		if err != nil {
+			t.Fatalf("ImagePrune failed: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("expected 3 stack results (caddy, root, vw), got %d: %+v", len(got), got)
+		}
+		if got[0].Stack != "caddy" || len(got[0].Removed) != 2 {
+			t.Fatalf("unexpected caddy result: %+v", got[0])
+		}
+		if got[1].Stack != "root" || len(got[1].Removed) != 1 {
+			t.Fatalf("unexpected root result: %+v", got[1])
+		}
+		if got[2].Stack != "vw" || got[2].Removed == nil || len(got[2].Removed) != 0 {
+			t.Fatalf("unexpected vw result: %+v", got[2])
+		}
+		joined := strings.Join(r.calls, "\n")
+		for _, want := range []string{
+			"[caddy] podman image prune --all --force",
+			"[root] podman image prune --all --force",
+			"[vw] podman image prune --all --force",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing call %q in:\n%s", want, joined)
+			}
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"removed":null`) {
+			t.Fatalf("expected empty removed array in JSON, got %s", raw)
+		}
+	})
+
+	t.Run("filtered stack without all flag", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		m := newTestManager(t, r)
+		got, err := m.ImagePrune(context.Background(), stacks, []string{"vw"}, ImagePruneOptions{All: false, Force: true})
+		if err != nil {
+			t.Fatalf("ImagePrune failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Stack != "vw" {
+			t.Fatalf("unexpected result: %+v", got)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "[vw] podman image prune --force") || strings.Contains(joined, "--all") {
+			t.Fatalf("unexpected calls:\n%s", joined)
+		}
+	})
+
+	t.Run("partial failure continues remaining stacks", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, user execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) >= 2 && args[0] == "image" && args[1] == "prune" {
+					if user.Name == "caddy" {
+						return execx.Result{ExitCode: 125}, errors.New("storage busy")
+					}
+					return execx.Result{Stdout: "sha256:aaaa\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		got, err := m.ImagePrune(context.Background(), stacks, []string{"caddy", "vw"}, ImagePruneOptions{All: true, Force: true})
+		if err == nil || !strings.Contains(err.Error(), "storage busy") {
+			t.Fatalf("expected storage busy error, got %v", err)
+		}
+		if len(got) != 2 || got[0].ErrorDetail == "" || len(got[1].Removed) != 1 {
+			t.Fatalf("expected partial results with vw succeeding, got %+v", got)
+		}
+	})
+
+	t.Run("unknown stack and canceled context", func(t *testing.T) {
+		m := newTestManager(t, &mockFleetRunner{})
+		if _, err := m.ImagePrune(context.Background(), stacks, []string{"nope"}, ImagePruneOptions{Force: true}); err == nil {
+			t.Fatal("expected error for unknown stack")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := m.ImagePrune(ctx, stacks, nil, ImagePruneOptions{Force: true}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
