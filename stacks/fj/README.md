@@ -10,7 +10,7 @@ This stack runs Forgejo and a Tailscale sidecar in a rootless Podman pod managed
 - `fj-data.volume`, `fj-config.volume`, and `fj-ts-state.volume`: Persistent storage volumes for repositories, config, and Tailscale state.
 - `drops/fj.caddy`: Caddy HTTPS route for `fj.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/fj-l4.caddy`: Caddy Layer 4 SSH proxy on port `3522` dropped into `gw`.
-- `drops/fj-pod.conf`: Quadlet drop-in publishing `3522:3522` on `gw.pod` only when `fj` is installed.
+- `drops/fj-pod.conf`: Quadlet drop-in publishing `3522:3522` on `gw.pod` only when you install `fj`.
 - `drops/fj-links.caddy`: Portal link for role `authp/user`.
 
 ## Authentication and Network Isolation
@@ -61,6 +61,8 @@ ssh -T -p 3522 git@fj.<site_domain>
 ## Updates and Backups
 
 `podctl update run fj` applies 7-day delayed SemVer updates for `fj-ts` and `fj-fj`.
+`tag_pattern` pins Forgejo to major version `17` (`^17\.[0-9]+\.[0-9]+-rootless$`).
+When a newer Forgejo major release meets `min_age_days`, `podctl update` warns and prints the adopt command.
 
 When `restic-ops` is present, `podctl` writes `/etc/restic/conf.d/podctl-fj.toml`.
 The drop-in backs up `fj-data`, `fj-config`, and `fj-ts-state`, excludes live `forgejo.db*`, `queues`, `tmp`, and `indexers`, and runs an online SQLite backup to `/var/local/podctl-backups/fj`.

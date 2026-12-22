@@ -547,6 +547,11 @@ func (m *Manager) resolveTargets(ctx context.Context, allStacks map[string]*conf
 			}
 			return nil, fmt.Errorf("user %s for stack %s does not exist. Run podctl apply %s first", st.User, st.Name, st.Name)
 		}
+		if !st.Rootful {
+			if err := sysuser.ValidateNonRootfulUser(user); err != nil {
+				return nil, fmt.Errorf("invalid user for stack %s: %w", st.Name, err)
+			}
+		}
 		targets = append(targets, stackTarget{stack: st, user: user})
 	}
 	return targets, nil
@@ -563,11 +568,14 @@ func (m *Manager) lookupStackUser(ctx context.Context, st *config.Stack) (execx.
 	if !found {
 		return execx.TargetUser{}, fmt.Errorf("user %s for stack %s does not exist. Run podctl apply %s first", st.User, st.Name, st.Name)
 	}
+	if err := sysuser.ValidateNonRootfulUser(user); err != nil {
+		return execx.TargetUser{}, fmt.Errorf("invalid user for stack %s: %w", st.Name, err)
+	}
 	return user, nil
 }
 
 func validateContainerName(container string) error {
-	if container == "" || strings.HasPrefix(container, "-") || strings.Contains(container, "/") || strings.ContainsAny(container, " \t\r\n") {
+	if container == "" || strings.HasPrefix(container, "-") || strings.Contains(container, "/") || strings.ContainsAny(container, " \t\r\n\x00") {
 		return fmt.Errorf("invalid container name: %q", container)
 	}
 	return nil
@@ -577,7 +585,7 @@ func validateExecUser(execUser string) error {
 	if execUser == "" {
 		return nil
 	}
-	if strings.HasPrefix(execUser, "-") || strings.Contains(execUser, "/") || strings.ContainsAny(execUser, " \t\r\n") {
+	if strings.HasPrefix(execUser, "-") || strings.Contains(execUser, "/") || strings.ContainsAny(execUser, " \t\r\n\x00") {
 		return fmt.Errorf("invalid container user: %q", execUser)
 	}
 	parts := strings.Split(execUser, ":")
@@ -593,7 +601,7 @@ func validateExecUser(execUser string) error {
 }
 
 func validateVolumeName(volumeName string) error {
-	if volumeName == "" || strings.HasPrefix(volumeName, "-") || strings.Contains(volumeName, "/") || strings.ContainsAny(volumeName, " \t\r\n") {
+	if volumeName == "" || strings.HasPrefix(volumeName, "-") || strings.Contains(volumeName, "/") || strings.ContainsAny(volumeName, " \t\r\n\x00") {
 		return fmt.Errorf("invalid volume name: %q", volumeName)
 	}
 	return nil

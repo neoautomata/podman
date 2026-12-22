@@ -64,7 +64,9 @@ func setupOpsCLIFixture(t *testing.T) (string, *cliMockRunner) {
 						return execx.Result{Stdout: `{"version":{"Version":"5.3.0"},"store":{"graphDriverName":"overlay"},"host":{"cgroupVersion":"v2","security":{"rootless":true}}}`}, nil
 					case "events":
 						if opts.Stdout != nil {
-							_, _ = io.WriteString(opts.Stdout, "event-line\n")
+							if _, err := io.WriteString(opts.Stdout, "event-line\n"); err != nil {
+								return execx.Result{}, err
+							}
 						}
 					}
 				}
@@ -72,13 +74,19 @@ func setupOpsCLIFixture(t *testing.T) (string, *cliMockRunner) {
 				return execx.Result{Stdout: fmt.Sprintf(`[{"Id":"sha256:1122334455667788","Names":["docker.io/example/%s:1.0"],"Size":1048576,"CreatedSince":"1 day ago"}]`, user.Name)}, nil
 			case "image":
 				if len(args) >= 2 && args[1] == "save" && opts.Stdout != nil {
-					_, _ = opts.Stdout.Write([]byte("SAVED"))
+					if _, err := opts.Stdout.Write([]byte("SAVED")); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				if len(args) >= 2 && args[1] == "load" && opts.Stdin != nil {
-					_, _ = io.ReadAll(opts.Stdin)
+					if _, err := io.ReadAll(opts.Stdin); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				if opts.Stdout != nil && (len(args) < 2 || args[1] != "save") {
-					_, _ = io.WriteString(opts.Stdout, "ok\n")
+					if _, err := io.WriteString(opts.Stdout, "ok\n"); err != nil {
+						return execx.Result{}, err
+					}
 				}
 			case "volume":
 				if len(args) >= 2 && args[1] == "ls" {
@@ -104,22 +112,30 @@ func setupOpsCLIFixture(t *testing.T) (string, *cliMockRunner) {
 				}
 				if len(args) >= 2 && args[1] == "stats" {
 					if opts.Stdout != nil {
-						_, _ = io.WriteString(opts.Stdout, "streamed-pod-stats\n")
+						if _, err := io.WriteString(opts.Stdout, "streamed-pod-stats\n"); err != nil {
+							return execx.Result{}, err
+						}
 					}
 					return execx.Result{Stdout: fmt.Sprintf(`[{"Pod":"111122223333","Name":"%s-pod","CPU":"0.5%%","MemUsage":"32MiB","Mem":"1%%","NetIO":"1B / 2B","BlockIO":"0B / 0B","PIDS":"4"}]`, user.Name)}, nil
 				}
 			case "stats":
 				if opts.Stdout != nil {
-					_, _ = io.WriteString(opts.Stdout, "streamed-stats\n")
+					if _, err := io.WriteString(opts.Stdout, "streamed-stats\n"); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{Stdout: fmt.Sprintf(`[{"id":"111122223333","name":"%s","cpu_percent":"0.5%%","mem_usage":"32MiB","mem_percent":"1%%","net_io":"1B / 2B","block_io":"0B / 0B","pids":"4"}]`, user.Name)}, nil
 			case "cp":
 				if opts.Stdout != nil {
-					_, _ = io.WriteString(opts.Stdout, "TAR")
+					if _, err := io.WriteString(opts.Stdout, "TAR"); err != nil {
+						return execx.Result{}, err
+					}
 				}
 			default:
 				if opts.Stdout != nil {
-					_, _ = io.WriteString(opts.Stdout, "ok\n")
+					if _, err := io.WriteString(opts.Stdout, "ok\n"); err != nil {
+						return execx.Result{}, err
+					}
 				}
 			}
 			return execx.Result{}, nil
@@ -166,17 +182,25 @@ func TestCLISystemImageVolumeNetworkPodSecretCommands(t *testing.T) {
 	if code, out, errOut := run(nil, "images"); code != 0 || !strings.Contains(out, "REPOSITORY") || !strings.Contains(out, "docker.io/example/vw") {
 		t.Fatalf("images alias failed: code=%d out=%q err=%q", code, out, errOut)
 	}
-	for _, cmd := range [][]string{
-		{"image", "ls", "vw"},
-		{"image", "inspect", "vw", "docker.io/example/vw:1.0"},
-		{"image", "rm", "-f", "vw", "docker.io/example/vw:1.0"},
-		{"image", "rmi", "vw", "docker.io/example/vw:1.0"},
-		{"image", "history", "vw", "docker.io/example/vw:1.0"},
-		{"image", "pull", "vw", "docker.io/example/vw:1.0"},
-		{"image", "tag", "vw", "docker.io/example/vw:1.0", "localhost/vw:stable"},
+	for _, tc := range []struct {
+		cmd      []string
+		wantCall string
+	}{
+		{[]string{"image", "ls", "vw"}, "[vw] podman images --format json"},
+		{[]string{"image", "inspect", "vw", "docker.io/example/vw:1.0"}, "[vw] podman image inspect -- docker.io/example/vw:1.0"},
+		{[]string{"image", "rm", "-f", "vw", "docker.io/example/vw:1.0"}, "[vw] podman image rm --force -- docker.io/example/vw:1.0"},
+		{[]string{"image", "rmi", "vw", "docker.io/example/vw:1.0"}, "[vw] podman image rm -- docker.io/example/vw:1.0"},
+		{[]string{"image", "history", "vw", "docker.io/example/vw:1.0"}, "[vw] podman image history -- docker.io/example/vw:1.0"},
+		{[]string{"image", "pull", "vw", "docker.io/example/vw:1.0"}, "[vw] podman image pull -- docker.io/example/vw:1.0"},
+		{[]string{"image", "tag", "vw", "docker.io/example/vw:1.0", "localhost/vw:stable"}, "[vw] podman image tag -- docker.io/example/vw:1.0 localhost/vw:stable"},
 	} {
-		if code, _, errOut := run(nil, cmd...); code != 0 {
-			t.Fatalf("%v failed: code=%d err=%q", cmd, code, errOut)
+		startIdx := len(r.calls)
+		if code, _, errOut := run(nil, tc.cmd...); code != 0 {
+			t.Fatalf("%v failed: code=%d err=%q", tc.cmd, code, errOut)
+		}
+		joined := strings.Join(r.calls[startIdx:], "\n")
+		if !strings.Contains(joined, tc.wantCall) {
+			t.Fatalf("%v: expected call %q in:\n%s", tc.cmd, tc.wantCall, joined)
 		}
 	}
 	tarFile := filepath.Join(t.TempDir(), "img.tar")
@@ -241,25 +265,33 @@ func TestCLISystemImageVolumeNetworkPodSecretCommands(t *testing.T) {
 	}
 
 	// Container top-level and subcommands.
-	for _, cmd := range [][]string{
-		{"inspect", "vw", "vw"},
-		{"stats", "--no-stream"},
-		{"stats", "vw"},
-		{"top", "vw", "vw"},
-		{"port", "vw"},
-		{"port", "vw", "vw"},
-		{"cp", "vw", "vw:/etc/hosts", "-"},
-		{"healthcheck", "run", "vw", "vw"},
-		{"container", "diff", "vw", "vw"},
-		{"container", "start", "vw", "vw"},
-		{"container", "stop", "vw", "vw"},
-		{"container", "restart", "vw", "vw"},
-		{"container", "kill", "-s", "SIGTERM", "vw", "vw"},
-		{"container", "pause", "vw", "vw"},
-		{"container", "unpause", "vw", "vw"},
+	for _, tc := range []struct {
+		cmd      []string
+		wantCall string
+	}{
+		{[]string{"inspect", "vw", "vw"}, "[vw] podman container inspect -- vw"},
+		{[]string{"stats", "--no-stream"}, "[vw] podman stats --no-stream --format json"},
+		{[]string{"stats", "vw"}, "[vw] podman stats"},
+		{[]string{"top", "vw", "vw"}, "[vw] podman top -- vw"},
+		{[]string{"port", "vw"}, "[vw] podman port --all"},
+		{[]string{"port", "vw", "vw"}, "[vw] podman port -- vw"},
+		{[]string{"cp", "vw", "vw:/etc/hosts", "-"}, "[vw] podman cp -- vw:/etc/hosts -"},
+		{[]string{"healthcheck", "run", "vw", "vw"}, "[vw] podman healthcheck run -- vw"},
+		{[]string{"container", "diff", "vw", "vw"}, "[vw] podman container diff -- vw"},
+		{[]string{"container", "start", "vw", "vw"}, "[vw] podman container start -- vw"},
+		{[]string{"container", "stop", "vw", "vw"}, "[vw] podman container stop -- vw"},
+		{[]string{"container", "restart", "vw", "vw"}, "[vw] podman container restart -- vw"},
+		{[]string{"container", "kill", "-s", "SIGTERM", "vw", "vw"}, "[vw] podman container kill --signal SIGTERM -- vw"},
+		{[]string{"container", "pause", "vw", "vw"}, "[vw] podman container pause -- vw"},
+		{[]string{"container", "unpause", "vw", "vw"}, "[vw] podman container unpause -- vw"},
 	} {
-		if code, _, errOut := run(nil, cmd...); code != 0 {
-			t.Fatalf("%v failed: code=%d err=%q", cmd, code, errOut)
+		startIdx := len(r.calls)
+		if code, _, errOut := run(nil, tc.cmd...); code != 0 {
+			t.Fatalf("%v failed: code=%d err=%q", tc.cmd, code, errOut)
+		}
+		joined := strings.Join(r.calls[startIdx:], "\n")
+		if !strings.Contains(joined, tc.wantCall) {
+			t.Fatalf("%v: expected call %q in:\n%s", tc.cmd, tc.wantCall, joined)
 		}
 	}
 

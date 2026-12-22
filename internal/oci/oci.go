@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -26,6 +27,7 @@ const (
 
 var (
 	validDigestRe     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	pinnedMajorRe     = regexp.MustCompile(`^\^(v?)([0-9]+)\\\.`)
 	defaultHTTPClient = newDefaultHTTPClient()
 )
 
@@ -38,10 +40,11 @@ var acceptManifestHeader = strings.Join([]string{
 
 // Candidate represents a resolved SemVer image release eligible for deployment.
 type Candidate struct {
-	Repo    string
-	Tag     string
-	Digest  string
-	Created time.Time
+	Repo          string
+	Tag           string
+	Digest        string
+	Created       time.Time
+	NewerMajorTag string
 }
 
 // Selector finds the newest SemVer tag aged at least minAge.
@@ -106,14 +109,18 @@ func (c *Client) scheme() string {
 
 // ParseRepo splits an image repository into registry host and repository path.
 func ParseRepo(repo string) (host string, path string, err error) {
-	trimmed := strings.TrimSpace(repo)
-	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n@?#") {
+	if repo == "" || strings.HasPrefix(repo, "-") || strings.ContainsAny(repo, "@?#") {
 		return "", "", fmt.Errorf("invalid image repository: %q", repo)
 	}
-	parts := strings.SplitN(trimmed, "/", 2)
+	for _, r := range repo {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", "", fmt.Errorf("invalid image repository: %q", repo)
+		}
+	}
+	parts := strings.SplitN(repo, "/", 2)
 	if len(parts) < 2 {
 		host = "registry-1.docker.io"
-		path = "library/" + trimmed
+		path = "library/" + repo
 	} else if isRegistryHost(parts[0]) {
 		host = parts[0]
 		path = parts[1]
@@ -125,7 +132,7 @@ func ParseRepo(repo string) (host string, path string, err error) {
 		}
 	} else {
 		host = "registry-1.docker.io"
-		path = trimmed
+		path = repo
 	}
 	if host == "" || host == "." || host == ".." || strings.HasPrefix(host, ":") || strings.HasSuffix(host, ":") {
 		return "", "", fmt.Errorf("invalid image repository host: %q", repo)
@@ -148,6 +155,9 @@ func isRegistryHost(segment string) bool {
 // SelectEligible returns the newest tag matching tagPattern whose Created timestamp
 // is at least minAge before now.
 func (c *Client) SelectEligible(ctx context.Context, repo, tagPattern string, minAge time.Duration, now time.Time) (Candidate, error) {
+	if minAge < 0 {
+		return Candidate{}, fmt.Errorf("minimum age must be non-negative: %s", minAge)
+	}
 	re, err := regexp.Compile(tagPattern)
 	if err != nil {
 		return Candidate{}, fmt.Errorf("compile tag pattern %q: %w", tagPattern, err)
@@ -204,18 +214,20 @@ func (c *Client) SelectEligible(ctx context.Context, repo, tagPattern string, mi
 			lastErr = inspectErr
 			continue
 		}
-		inspected++
 		if !validDigestRe.MatchString(digest) {
 			lastErr = fmt.Errorf("invalid digest %q for %s:%s", digest, repo, sv.raw)
 			continue
 		}
+		inspected++
 		if now.Sub(created) >= minAge {
-			return Candidate{
+			cand := Candidate{
 				Repo:    repo,
 				Tag:     sv.raw,
 				Digest:  digest,
 				Created: created,
-			}, nil
+			}
+			cand.NewerMajorTag = c.findNewerMajorTag(ctx, host, repoPath, tagPattern, tags, minAge, now, limit, tokens)
+			return cand, nil
 		}
 	}
 
@@ -223,6 +235,59 @@ func (c *Client) SelectEligible(ctx context.Context, repo, tagPattern string, mi
 		return Candidate{}, fmt.Errorf("failed to inspect any candidate tags for %s: %w", repo, lastErr)
 	}
 	return Candidate{}, fmt.Errorf("no tag for %s met minimum age %s", repo, minAge)
+}
+
+func (c *Client) findNewerMajorTag(ctx context.Context, host, repoPath, tagPattern string, tags []string, minAge time.Duration, now time.Time, limit int, tokens map[string]string) string {
+	m := pinnedMajorRe.FindStringSubmatch(tagPattern)
+	if len(m) != 3 {
+		return ""
+	}
+	pinnedMajor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return ""
+	}
+	relaxedPattern := "^" + m[1] + `[0-9]+\.` + tagPattern[len(m[0]):]
+	relaxedRe, err := regexp.Compile(relaxedPattern)
+	if err != nil {
+		return ""
+	}
+
+	var higher []semverTag
+	for _, t := range tags {
+		if !relaxedRe.MatchString(t) {
+			continue
+		}
+		sv, ok := parseSemver(t)
+		if !ok || sv.major <= pinnedMajor {
+			continue
+		}
+		higher = append(higher, sv)
+	}
+	if len(higher) == 0 {
+		return ""
+	}
+
+	sort.Slice(higher, func(i, j int) bool {
+		return compareSemver(higher[i], higher[j]) > 0
+	})
+	if len(higher) > limit {
+		higher = higher[:limit]
+	}
+
+	for _, sv := range higher {
+		if ctx.Err() != nil {
+			return ""
+		}
+		// Ignore inspection errors on this advisory check so they never fail a valid update.
+		digest, created, inspectErr := c.inspectTag(ctx, host, repoPath, sv.raw, tokens)
+		if inspectErr != nil || !validDigestRe.MatchString(digest) {
+			continue
+		}
+		if now.Sub(created) >= minAge {
+			return sv.raw
+		}
+	}
+	return ""
 }
 
 type semverTag struct {

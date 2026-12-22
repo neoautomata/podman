@@ -1846,7 +1846,7 @@ func TestApplyEmptyFilterOnlyUpdatesInstalledStacks(t *testing.T) {
 		t.Fatal("bare Apply on fresh host must not create user home directories")
 	}
 
-	// 2. Explicitly install only caddy; bare Apply must reconcile caddy and never install vw.
+	// 2. Explicitly install only caddy. Bare Apply must reconcile caddy and never install vw.
 	if _, err := eng.Apply(context.Background(), stacks, []string{"caddy"}, opts); err != nil {
 		t.Fatalf("explicit Apply caddy failed: %v", err)
 	}
@@ -1877,7 +1877,7 @@ func TestApplyEmptyFilterOnlyUpdatesInstalledStacks(t *testing.T) {
 		t.Fatalf("expected warning for missing repo stack, got:\n%s", out.String())
 	}
 
-	// 4. Explicitly install vw; bare Apply now reconciles both caddy and vw.
+	// 4. Explicitly install vw. Bare Apply now reconciles both caddy and vw.
 	if _, err := eng.Apply(context.Background(), stacks, []string{"vw"}, opts); err != nil {
 		t.Fatalf("explicit Apply vw failed: %v", err)
 	}
@@ -1891,5 +1891,274 @@ func TestApplyEmptyFilterOnlyUpdatesInstalledStacks(t *testing.T) {
 	}
 	if !seen["caddy"] || !seen["vw"] {
 		t.Fatalf("expected bare Apply to include both caddy and vw, saw %+v", seen)
+	}
+}
+
+func TestApplyNoStartPersistsPendingDropReloadsAndFollowUpReloads(t *testing.T) {
+	tmp := t.TempDir()
+	repo := buildTestRepo(t)
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+		Prompter: mapPrompter{values: map[string]string{
+			"vw_admin_token": "super-secret-token",
+			"public_host":    "vault.example.test",
+		}},
+		Out: &out,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	opts := Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}
+
+	// Install caddy first so the drop receiver exists.
+	if _, err := eng.Apply(context.Background(), stacks, []string{"caddy"}, opts); err != nil {
+		t.Fatalf("Apply caddy failed: %v", err)
+	}
+
+	// 1. Apply vw with NoStart: true. Receiver reload must be skipped and recorded in state.
+	runner.calls = nil
+	noStartOpts := opts
+	noStartOpts.NoStart = true
+	if _, err := eng.Apply(context.Background(), stacks, []string{"vw"}, noStartOpts); err != nil {
+		t.Fatalf("Apply vw --no-start failed: %v", err)
+	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "podman exec caddy validate") || strings.Contains(call, "podman exec caddy reload") {
+			t.Fatalf("expected no receiver validate/reload with --no-start, saw call: %s", call)
+		}
+	}
+	vwState, err := eng.StateStore.Load("vw")
+	if err != nil {
+		t.Fatalf("Load vw state: %v", err)
+	}
+	if len(vwState.PendingDropReloads) != 1 || vwState.PendingDropReloads[0] != (state.PendingDropReload{TargetStack: "caddy", Slot: "sites"}) {
+		t.Fatalf("expected pending reload for caddy/sites, got %+v", vwState.PendingDropReloads)
+	}
+
+	// 2. Follow-up Apply with NoStart: false and reload failure must preserve PendingDropReloads.
+	runner.calls = nil
+	runner.reloadFailFor["caddy:caddy"] = true
+	if _, err := eng.Apply(context.Background(), stacks, []string{"vw"}, opts); err == nil {
+		t.Fatal("expected Apply vw to fail when deferred receiver reload fails")
+	}
+	vwState, err = eng.StateStore.Load("vw")
+	if err != nil {
+		t.Fatalf("Load vw state after failed reload: %v", err)
+	}
+	if len(vwState.PendingDropReloads) != 1 || vwState.PendingDropReloads[0] != (state.PendingDropReload{TargetStack: "caddy", Slot: "sites"}) {
+		t.Fatalf("expected pending reload preserved after failed reload, got %+v", vwState.PendingDropReloads)
+	}
+
+	// 3. Follow-up Apply with NoStart: false and unchanged drop files validates, reloads, and clears PendingDropReloads.
+	runner.reloadFailFor["caddy:caddy"] = false
+	runner.calls = nil
+	rep, err := eng.Apply(context.Background(), stacks, []string{"vw"}, opts)
+	if err != nil {
+		t.Fatalf("follow-up Apply vw failed: %v", err)
+	}
+	for _, ch := range rep.Changes {
+		if ch.TargetStack == "caddy" && ch.Action != "unchanged" {
+			t.Fatalf("expected unchanged drop file on follow-up apply, got %+v", ch)
+		}
+	}
+	sawValidate := false
+	sawReload := false
+	for _, call := range runner.calls {
+		if strings.Contains(call, "podman exec caddy validate") {
+			sawValidate = true
+		}
+		if strings.Contains(call, "podman exec caddy reload") {
+			sawReload = true
+		}
+	}
+	if !sawValidate || !sawReload {
+		t.Fatalf("expected deferred validate and reload on follow-up apply, sawValidate=%v sawReload=%v calls=%v", sawValidate, sawReload, runner.calls)
+	}
+	vwState, err = eng.StateStore.Load("vw")
+	if err != nil {
+		t.Fatalf("Load vw state after follow-up apply: %v", err)
+	}
+	if len(vwState.PendingDropReloads) != 0 {
+		t.Fatalf("expected PendingDropReloads cleared after reload, got %+v", vwState.PendingDropReloads)
+	}
+}
+
+func TestApplyDropRollbackReloadsAlreadyReloadedSlot(t *testing.T) {
+	tmp := t.TempDir()
+	repo := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	// Receiver stack with two drop slots sorted as a_slot then b_slot.
+	gwDir := filepath.Join(repo, "stacks", "gw")
+	mustMkdir(t, gwDir)
+	mustWrite(t, filepath.Join(gwDir, "gw.container"), "[Container]\nImage=docker.io/library/caddy:2\nPull=missing\n")
+	mustWrite(t, filepath.Join(gwDir, "stack.toml"), `
+name = "gw"
+primary_unit = "gw.service"
+units = ["gw.container"]
+
+[drop_slots.a_slot]
+dir = "config/a.d"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-a", "validate"]
+reload_cmd = ["podman", "exec", "gw-a", "reload"]
+
+[drop_slots.b_slot]
+dir = "config/b.d"
+file_mode = "0644"
+validate_cmd = ["podman", "exec", "gw-b", "validate"]
+reload_cmd = ["podman", "exec", "gw-b", "reload"]
+
+[update]
+mode = "none"
+`)
+
+	// Provider stack dropping into both slots.
+	appDir := filepath.Join(repo, "stacks", "app")
+	mustMkdir(t, filepath.Join(appDir, "drops"))
+	mustWrite(t, filepath.Join(appDir, "app.container"), "[Container]\nImage=docker.io/library/nginx:latest\nPull=missing\n")
+	mustWrite(t, filepath.Join(appDir, "drops", "a.conf"), "a-config\n")
+	mustWrite(t, filepath.Join(appDir, "drops", "b.conf"), "b-config\n")
+	mustWrite(t, filepath.Join(appDir, "stack.toml"), `
+name = "app"
+primary_unit = "app.service"
+units = ["app.container"]
+
+[[drops]]
+target_stack = "gw"
+slot = "a_slot"
+src = "drops/a.conf"
+filename = "app-a.conf"
+
+[[drops]]
+target_stack = "gw"
+slot = "b_slot"
+src = "drops/b.conf"
+filename = "app-b.conf"
+
+[update]
+mode = "none"
+`)
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+		Out:         &out,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	opts := Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}
+
+	if _, err := eng.Apply(context.Background(), stacks, []string{"gw"}, opts); err != nil {
+		t.Fatalf("Apply gw failed: %v", err)
+	}
+
+	runner.reloadFailFor["gw:gw-b"] = true
+	runner.calls = nil
+	_, err = eng.Apply(context.Background(), stacks, []string{"app"}, opts)
+	if err == nil || !strings.Contains(err.Error(), "b_slot") {
+		t.Fatalf("expected reload error for b_slot, got: %v", err)
+	}
+
+	// Both drop files must be removed by rollback.
+	for _, rel := range []string{filepath.Join("config", "a.d", "app-a.conf"), filepath.Join("config", "b.d", "app-b.conf")} {
+		p := filepath.Join(homes, "gw", rel)
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected rolled-back drop %s to be absent, statErr=%v", p, statErr)
+		}
+	}
+
+	// a_slot reload must run once during apply and a second time during rollback.
+	reloadACount := 0
+	for _, call := range runner.calls {
+		if strings.Contains(call, "podman exec gw-a reload") {
+			reloadACount++
+		}
+	}
+	if reloadACount != 2 {
+		t.Fatalf("expected gw-a reload twice (forward + rollback), got %d, calls=%v", reloadACount, runner.calls)
+	}
+}
+
+func TestApplyInvalidUpdateModeFailsBeforeProvisioning(t *testing.T) {
+	tmp := t.TempDir()
+	repo := buildTestRepo(t)
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	opts := Options{
+		BinPath:        "/usr/local/bin/podctl",
+		VarsPath:       varsPath,
+		SystemdDir:     systemdDir,
+		UpdateModeOver: "bogus",
+	}
+
+	_, err = eng.Apply(context.Background(), stacks, []string{"caddy"}, opts)
+	if err == nil || !strings.Contains(err.Error(), "invalid --update-mode") {
+		t.Fatalf("expected invalid --update-mode error, got: %v", err)
+	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "useradd") {
+			t.Fatalf("useradd must not run when --update-mode is invalid, saw: %s", call)
+		}
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected zero runner calls on invalid --update-mode, got %v", runner.calls)
 	}
 }

@@ -38,13 +38,14 @@ type Options struct {
 
 // Result summarizes one image update check or execution.
 type Result struct {
-	Stack       string `json:"stack"`
-	Service     string `json:"service"`
-	Repo        string `json:"repo"`
-	TargetTag   string `json:"target_tag"`
-	Digest      string `json:"digest"`
-	Action      string `json:"action"`
-	ErrorDetail string `json:"error,omitempty"`
+	Stack         string `json:"stack"`
+	Service       string `json:"service"`
+	Repo          string `json:"repo"`
+	TargetTag     string `json:"target_tag"`
+	Digest        string `json:"digest"`
+	Action        string `json:"action"`
+	NewerMajorTag string `json:"newer_major_tag,omitempty"`
+	ErrorDetail   string `json:"error,omitempty"`
 }
 
 // Updater coordinates OCI registry and Go module checks with rootless Podman and systemd restarts.
@@ -139,6 +140,8 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	if updated && !opts.DryRun {
 		if allUpdatedActive {
 			u.logf("[INFO] Pruning unused images for %s\n", st.Name)
+			// Assume all stack containers stay running and no rootful containers share UID 0.
+			// The --all flag removes tagged images of stopped services.
 			if _, pruneErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "image", "prune", "--all", "--force"); pruneErr != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return results, ctxErr
@@ -184,6 +187,8 @@ func (u *Updater) updateOneImage(
 	}
 	res.TargetTag = cand.Tag
 	res.Digest = cand.Digest
+	res.NewerMajorTag = cand.NewerMajorTag
+	u.warnNewerMajor(stackName, img.Service, img.Repo, cand.NewerMajorTag)
 
 	stateFile := filepath.Join(stateDir, img.Service+".state")
 	if u.isAlreadyCurrent(ctx, user, img.LocalImage, cand.Tag, cand.Digest, stateFile) {
@@ -289,6 +294,8 @@ func (u *Updater) updateOneBuild(
 			res.ErrorDetail = err.Error()
 			return res, false, err
 		}
+		res.NewerMajorTag = cand.NewerMajorTag
+		u.warnNewerMajor(stackName, build.Service, build.BaseImage.Repo, cand.NewerMajorTag)
 		buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
 		versionParts = append(versionParts, fmt.Sprintf("%s=%s", build.BaseImage.BuildArg, cand.Tag))
 		digestParts = append(digestParts, fmt.Sprintf("base:%s@%s", cand.Tag, cand.Digest))
@@ -390,7 +397,7 @@ func (u *Updater) updateOneBuild(
 		pullPolicy = "--pull=newer"
 	}
 
-	secretArgs, cleanupSecrets, err := stageBuildSecrets(ctx, u.Runner, user, stateDir, build, hostVars)
+	secretArgs, cleanupSecrets, err := u.stageBuildSecrets(ctx, user, stateDir, build, hostVars)
 	if err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
@@ -628,6 +635,14 @@ func (u *Updater) isAlreadyCurrent(ctx context.Context, user execx.TargetUser, l
 		return false
 	}
 	return strings.TrimSpace(string(data)) == fmt.Sprintf("%s %s %s", tag, digest, localID)
+}
+
+func (u *Updater) warnNewerMajor(stackName, service, repo, newerMajorTag string) {
+	if newerMajorTag == "" {
+		return
+	}
+	u.logf("[WARN] Newer major tag %s is available for %s/%s (%s). Update tag_pattern and local_image in stacks/%s/stack.toml. Then run: sudo podctl apply %s && sudo podctl update run %s\n",
+		newerMajorTag, stackName, service, repo, stackName, stackName, stackName)
 }
 
 func (u *Updater) logf(format string, args ...any) {

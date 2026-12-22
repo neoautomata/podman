@@ -223,8 +223,8 @@ func (m *Manager) VolumeImport(ctx context.Context, st *config.Stack, volumeName
 	return nil
 }
 
-// writeAtomicFromUserCmd streams stdout from an unprivileged command into a root-owned temp file
-// and renames it into place so the target user never needs permissions on the caller's cwd.
+// writeAtomicFromUserCmd streams stdout from an unprivileged command into a root-owned temporary file.
+// It then renames the file into place so the target user does not need permissions on the caller's directory.
 func (m *Manager) writeAtomicFromUserCmd(ctx context.Context, user execx.TargetUser, outputPath, bin string, args ...string) error {
 	absPath, err := resolveSafeFilePath(outputPath)
 	if err != nil {

@@ -55,8 +55,9 @@ type dropMutation struct {
 }
 
 type dropTracker struct {
-	dirtySlots map[receiverSlotKey]struct{}
-	mutations  []dropMutation
+	dirtySlots      map[receiverSlotKey]struct{}
+	mutations       []dropMutation
+	reloadedTargets []dirtyReceiverTarget
 }
 
 func (t *dropTracker) record(key receiverSlotKey, backup backupEntry) {
@@ -67,8 +68,19 @@ func (t *dropTracker) record(key receiverSlotKey, backup backupEntry) {
 	t.mutations = append(t.mutations, dropMutation{key: key, backup: backup})
 }
 
+func (t *dropTracker) enqueuePending(key receiverSlotKey) {
+	if t.dirtySlots == nil {
+		t.dirtySlots = make(map[receiverSlotKey]struct{})
+	}
+	t.dirtySlots[key] = struct{}{}
+}
+
 func (t *dropTracker) hasChanges() bool {
 	return len(t.mutations) > 0
+}
+
+func (t *dropTracker) hasDirtySlots() bool {
+	return len(t.dirtySlots) > 0
 }
 
 type dirtyReceiverTarget struct {
@@ -78,8 +90,8 @@ type dirtyReceiverTarget struct {
 }
 
 type stackApplyResult struct {
-	finalState   state.StackState
-	hasDropDelta bool
+	finalState     state.StackState
+	deferStateSave bool
 }
 
 // Prompter requests missing secret or host-variable values from an operator.
@@ -130,6 +142,10 @@ type Engine struct {
 
 // Apply reconciles selected stacks, or only already-installed stacks when filter is empty.
 func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, filter []string, opts Options) (Report, error) {
+	if err := validateUpdateModeOverride(opts.UpdateModeOver); err != nil {
+		return Report{}, err
+	}
+
 	effectiveFilter := filter
 	if len(effectiveFilter) == 0 {
 		installed, err := e.StateStore.ListAll()
@@ -197,12 +213,12 @@ func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, 
 		if err != nil {
 			return report, err
 		}
-		if !opts.DryRun && res.hasDropDelta {
+		if !opts.DryRun && res.deferStateSave {
 			pendingDropStates = append(pendingDropStates, res.finalState)
 		}
 	}
 
-	if !opts.DryRun && tracker.hasChanges() {
+	if !opts.DryRun && tracker.hasDirtySlots() {
 		if err := e.validateAndReloadReceivers(ctx, allStacks, resolvedUsers, &tracker, opts.NoStart); err != nil {
 			return report, err
 		}
@@ -300,8 +316,11 @@ func (e *Engine) resolveUsers(
 }
 
 func validateLookedUpUser(st *config.Stack, user execx.TargetUser) error {
-	if !st.Rootful && user.UID == 0 {
-		return fmt.Errorf("target user %s for stack %s must not have UID 0", user.Name, st.Name)
+	if !st.Rootful {
+		if err := sysuser.ValidateNonRootfulUser(user); err != nil {
+			return fmt.Errorf("stack %s: %w", st.Name, err)
+		}
+		return nil
 	}
 	if err := fsutil.ValidateTargetHome(user.Home); err != nil {
 		return fmt.Errorf("target user %s for stack %s: %w", user.Name, st.Name, err)
@@ -309,16 +328,23 @@ func validateLookedUpUser(st *config.Stack, user execx.TargetUser) error {
 	return nil
 }
 
+func validateUpdateModeOverride(override string) error {
+	switch override {
+	case "", "delayed", "podman", "none":
+		return nil
+	default:
+		return fmt.Errorf("invalid --update-mode %q", override)
+	}
+}
+
 func resolveUpdateMode(st *config.Stack, override string) (string, error) {
+	if err := validateUpdateModeOverride(override); err != nil {
+		return "", err
+	}
 	if override == "" {
 		return st.Update.Mode, nil
 	}
-	switch override {
-	case "delayed", "podman", "none":
-		return override, nil
-	default:
-		return "", fmt.Errorf("invalid --update-mode %q", override)
-	}
+	return override, nil
 }
 
 func (e *Engine) applyStack(
@@ -416,6 +442,7 @@ func (e *Engine) applyStack(
 		return stackApplyResult{}, err
 	}
 
+	mutStart := len(tracker.mutations)
 	dropsMutated, err := e.applyDrops(ctx, allStacks, st, resolvedUsers, renderData, opts.DryRun, tracker, &managed, report)
 	if err != nil {
 		return stackApplyResult{}, err
@@ -457,32 +484,86 @@ func (e *Engine) applyStack(
 		return stackApplyResult{}, err
 	}
 
+	var prevPending []state.PendingDropReload
+	if prevState != nil {
+		prevPending = prevState.PendingDropReloads
+	}
+
+	var nextPending []state.PendingDropReload
+	if opts.NoStart {
+		nextPending = mergePendingDropReloads(prevPending, tracker.mutations[mutStart:])
+	} else {
+		for _, p := range prevPending {
+			targetStack, ok := allStacks[p.TargetStack]
+			if !ok {
+				continue
+			}
+			if _, ok := targetStack.DropSlots[p.Slot]; !ok {
+				continue
+			}
+			tracker.enqueuePending(receiverSlotKey{stack: p.TargetStack, slot: p.Slot})
+		}
+	}
+
 	finalState := state.StackState{
-		Stack:      st.Name,
-		User:       user.Name,
-		UID:        user.UID,
-		GID:        user.GID,
-		Home:       user.Home,
-		Rootful:    st.Rootful,
-		UpdateMode: updateMode,
-		StartUnits: st.EffectiveStartUnits(),
-		Files:      managed,
+		Stack:              st.Name,
+		User:               user.Name,
+		UID:                user.UID,
+		GID:                user.GID,
+		Home:               user.Home,
+		Rootful:            st.Rootful,
+		UpdateMode:         updateMode,
+		StartUnits:         st.EffectiveStartUnits(),
+		Files:              managed,
+		PendingDropReloads: nextPending,
 	}
 
 	hasDropDelta := dropsMutated || orphanDrops
-	if hasDropDelta {
+	hasPendingReloads := len(prevPending) > 0
+	if hasDropDelta || (!opts.NoStart && hasPendingReloads) {
 		// Save committed non-drop files with previous drop entries until receiver validation succeeds.
 		interimState := buildInterimState(finalState, prevState)
 		if err := e.StateStore.Save(interimState); err != nil {
 			return stackApplyResult{}, err
 		}
-		return stackApplyResult{finalState: finalState, hasDropDelta: true}, nil
+		return stackApplyResult{finalState: finalState, deferStateSave: true}, nil
 	}
 
 	if err := e.StateStore.Save(finalState); err != nil {
 		return stackApplyResult{}, err
 	}
-	return stackApplyResult{finalState: finalState, hasDropDelta: false}, nil
+	return stackApplyResult{finalState: finalState, deferStateSave: false}, nil
+}
+
+func mergePendingDropReloads(existing []state.PendingDropReload, mutations []dropMutation) []state.PendingDropReload {
+	seen := make(map[receiverSlotKey]struct{}, len(existing)+len(mutations))
+	for _, p := range existing {
+		if p.TargetStack != "" && p.Slot != "" {
+			seen[receiverSlotKey{stack: p.TargetStack, slot: p.Slot}] = struct{}{}
+		}
+	}
+	for _, m := range mutations {
+		if m.key.stack != "" && m.key.slot != "" {
+			seen[m.key] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]state.PendingDropReload, 0, len(seen))
+	for k := range seen {
+		out = append(out, state.PendingDropReload{
+			TargetStack: k.stack,
+			Slot:        k.slot,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TargetStack != out[j].TargetStack {
+			return out[i].TargetStack < out[j].TargetStack
+		}
+		return out[i].Slot < out[j].Slot
+	})
+	return out
 }
 
 func buildInterimState(finalState state.StackState, prevState *state.StackState) state.StackState {
@@ -492,15 +573,18 @@ func buildInterimState(finalState state.StackState, prevState *state.StackState)
 			files = append(files, f)
 		}
 	}
+	var pendingReloads []state.PendingDropReload
 	if prevState != nil {
 		for _, f := range prevState.Files {
 			if f.TargetStack != "" {
 				files = append(files, f)
 			}
 		}
+		pendingReloads = append(pendingReloads, prevState.PendingDropReloads...)
 	}
 	interim := finalState
 	interim.Files = files
+	interim.PendingDropReloads = pendingReloads
 	return interim
 }
 
@@ -1090,6 +1174,7 @@ func (e *Engine) validateAndReloadReceivers(
 			e.logf("[ERROR] Reload failed for %s slot %s. Reverting drop changes.\n", t.key.stack, t.key.slot)
 			return fmt.Errorf("reload %s after drop slot %s update: %w", t.key.stack, t.key.slot, relErr)
 		}
+		tracker.reloadedTargets = append(tracker.reloadedTargets, t)
 	}
 	return nil
 }
@@ -1105,6 +1190,14 @@ func (e *Engine) revertDrops(ctx context.Context, tracker *dropTracker) {
 			}
 		} else if rbErr := fsutil.RemoveFileAsUser(rbCtx, e.Runner, b.owner, b.path); rbErr != nil {
 			e.logf("[ERROR] Revert removal failed for %s: %v\n", b.path, rbErr)
+		}
+	}
+	for _, t := range tracker.reloadedTargets {
+		if len(t.slot.ReloadCmd) == 0 {
+			continue
+		}
+		if _, relErr := e.Runner.RunAsUser(rbCtx, t.user, execx.RunOptions{}, t.slot.ReloadCmd[0], t.slot.ReloadCmd[1:]...); relErr != nil {
+			e.logf("[ERROR] Revert reload failed for %s slot %s: %v\n", t.key.stack, t.key.slot, relErr)
 		}
 	}
 }

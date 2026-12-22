@@ -462,3 +462,80 @@ func TestEnsureSupplementaryGroups(t *testing.T) {
 		}
 	})
 }
+
+func TestNewProvisioner(t *testing.T) {
+	r := &fakeRunner{}
+	p := NewProvisioner(r)
+	if p.Runner != r {
+		t.Fatal("expected Runner to match input")
+	}
+	if p.SubUIDFile != "/etc/subuid" {
+		t.Fatalf("SubUIDFile = %q, want /etc/subuid", p.SubUIDFile)
+	}
+	if p.SubGIDFile != "/etc/subgid" {
+		t.Fatalf("SubGIDFile = %q, want /etc/subgid", p.SubGIDFile)
+	}
+}
+
+func TestValidateNonRootfulUser(t *testing.T) {
+	tmp := t.TempDir()
+	validHome := filepath.Join(tmp, "vw")
+	if err := os.MkdirAll(validHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(tmp, "link")
+	if err := os.Symlink(validHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		user    execx.TargetUser
+		wantErr string
+	}{
+		{
+			name: "valid user",
+			user: execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: validHome},
+		},
+		{
+			name:    "uid zero rejected",
+			user:    execx.TargetUser{Name: "toor", UID: 0, GID: 0, Home: validHome},
+			wantErr: "UID 0",
+		},
+		{
+			name:    "root home rejected",
+			user:    execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: "/"},
+			wantErr: "must not be root",
+		},
+		{
+			name:    "relative home rejected",
+			user:    execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: "home/vw"},
+			wantErr: "absolute path",
+		},
+		{
+			name:    "symlink home rejected",
+			user:    execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: linkHome},
+			wantErr: "symlink",
+		},
+		{
+			name:    "whitespace in home rejected",
+			user:    execx.TargetUser{Name: "vw", UID: 1001, GID: 1001, Home: "/home/bad user"},
+			wantErr: "unsupported characters",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateNonRootfulUser(tc.user)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateNonRootfulUser(%+v) error = %v, want substring %q", tc.user, err, tc.wantErr)
+			}
+		})
+	}
+}

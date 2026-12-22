@@ -1,10 +1,14 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/podctl/podctl/internal/fsutil"
 )
 
 func TestLoadRealVWStack(t *testing.T) {
@@ -101,12 +105,45 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if len(stacks["gw"].PortRedirects) != 2 || stacks["gw"].PortRedirects[0].FromPort != 80 || stacks["gw"].PortRedirects[0].ToPort != 8080 {
 		t.Fatalf("unexpected gw PortRedirects: %+v", stacks["gw"].PortRedirects)
 	}
+	iot, ok := stacks["iot"]
+	if !ok {
+		t.Fatal("expected iot stack in repo")
+	}
+	if len(iot.UdevDevices) != 1 || iot.UdevDevices[0].Subsystem != "tty" || iot.UdevDevices[0].DeviceVar != "zigbee_device" || iot.UdevDevices[0].Mode != "0660" {
+		t.Fatalf("expected iot udev_devices for zigbee_device, got %+v", iot.UdevDevices)
+	}
 	ordered, err := TopologicalOrder(stacks, nil)
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 8 || ordered[0].Name != "gw" || ordered[1].Name != "brd" || ordered[2].Name != "fj" || ordered[3].Name != "iot" || ordered[4].Name != "mt" || ordered[5].Name != "pm" || ordered[6].Name != "vmetrics" || ordered[7].Name != "vw" {
-		t.Fatalf("expected gw before brd, fj, iot, mt, pm, vmetrics, and vw, got %v", ordered)
+	if len(ordered) != len(stacks) {
+		t.Fatalf("ordered length = %d, want %d", len(ordered), len(stacks))
+	}
+	pos := make(map[string]int, len(ordered))
+	for i, st := range ordered {
+		if _, dup := pos[st.Name]; dup {
+			t.Fatalf("duplicate stack %q in ordered output", st.Name)
+		}
+		pos[st.Name] = i
+	}
+	for name := range stacks {
+		if _, ok := pos[name]; !ok {
+			t.Fatalf("missing stack %q in ordered output", name)
+		}
+	}
+	gwDropCount := 0
+	for _, st := range ordered {
+		for _, drop := range st.Drops {
+			if pos[drop.TargetStack] >= pos[st.Name] {
+				t.Fatalf("drop target %q (pos %d) must precede %q (pos %d)", drop.TargetStack, pos[drop.TargetStack], st.Name, pos[st.Name])
+			}
+			if drop.TargetStack == "gw" {
+				gwDropCount++
+			}
+		}
+	}
+	if gwDropCount == 0 {
+		t.Fatal("expected at least one stack with a drop targeting gw")
 	}
 }
 
@@ -452,24 +489,27 @@ min_age_days = `+tc.minAgeDays+`
 	}
 }
 
-func TestLoadHostConfigRejectsControlChars(t *testing.T) {
-	fields := []string{"repo_path", "state_dir", "vars_path", "bin_path"}
-	chars := []struct {
-		name   string
-		escape string
+func TestLoadHostConfigRejectsInvalidPaths(t *testing.T) {
+	fields := []string{"repo_path", "state_dir", "vars_path", "bin_path", "restic_conf_dir", "restic_config_path"}
+	cases := []struct {
+		name    string
+		value   string
+		wantErr string
 	}{
-		{name: "newline", escape: `\n`},
-		{name: "carriage return", escape: `\r`},
-		{name: "nul", escape: `\u0000`},
+		{name: "newline", value: `/srv/bad\npath`, wantErr: "control character"},
+		{name: "carriage return", value: `/srv/bad\rpath`, wantErr: "control character"},
+		{name: "nul", value: `/srv/bad\u0000path`, wantErr: "control character"},
+		{name: "relative path", value: `relative/path`, wantErr: "path must be absolute"},
+		{name: "parent traversal", value: `/srv/bad/../path`, wantErr: "parent traversal"},
 	}
 	for _, field := range fields {
-		for _, ch := range chars {
-			t.Run(field+"_"+ch.name, func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(field+"_"+tc.name, func(t *testing.T) {
 				cfgPath := filepath.Join(t.TempDir(), "config.toml")
-				writeFile(t, cfgPath, field+` = "/srv/bad`+ch.escape+`path"`+"\n")
+				writeFile(t, cfgPath, field+` = "`+tc.value+`"`+"\n")
 				_, err := LoadHostConfig(cfgPath)
-				if err == nil || !strings.Contains(err.Error(), "control character") {
-					t.Fatalf("LoadHostConfig(%s with %s): got err=%v, want control character error", field, ch.name, err)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadHostConfig(%s with %s): got err=%v, want substring %q", field, tc.name, err, tc.wantErr)
 				}
 			})
 		}
@@ -744,6 +784,16 @@ func TestValidateUpdateBuilds(t *testing.T) {
 				LocalImage:    "localhost/caddy-cloudflare:latest",
 				Service:       "gw-caddy.service",
 				GoModules:     []UpdateGoModuleSpec{{Module: "not-a-module", BuildArg: "MOD_V"}},
+			}},
+			wantErr: "invalid go module",
+		},
+		{
+			name: "go module path with double slash",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "caddy-custom.containerfile",
+				LocalImage:    "localhost/caddy-cloudflare:latest",
+				Service:       "gw-caddy.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "github.com/a//b", BuildArg: "MOD_V"}},
 			}},
 			wantErr: "invalid go module",
 		},
@@ -1420,20 +1470,156 @@ supplementary_groups = ["dialout"]
 	}
 }
 
-func TestLoadRepoStacks(t *testing.T) {
-	stacks, err := DiscoverStacks(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("DiscoverStacks repo failed: %v", err)
-	}
-	for _, want := range []string{"gw", "iot", "pm", "vw"} {
-		if _, ok := stacks[want]; !ok {
-			t.Fatalf("expected repo stack %q in DiscoverStacks", want)
+func TestValidateUpdateImageRefs(t *testing.T) {
+	baseStack := func(t *testing.T) *Stack {
+		t.Helper()
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=localhost/app:latest\n")
+		return &Stack{
+			Name:        "app",
+			User:        "app",
+			PrimaryUnit: "app.service",
+			Units:       []string{"app.container"},
+			Dir:         dir,
+			Update:      UpdateSpec{Mode: "delayed", MinAgeDays: 7},
 		}
 	}
-	iot := stacks["iot"]
-	if len(iot.UdevDevices) != 1 || iot.UdevDevices[0].Subsystem != "tty" || iot.UdevDevices[0].DeviceVar != "zigbee_device" || iot.UdevDevices[0].Mode != "0660" {
-		t.Fatalf("expected iot udev_devices for zigbee_device, got %+v", iot.UdevDevices)
+
+	badRefs := []struct {
+		name string
+		ref  string
+	}{
+		{name: "leading dash", ref: "-flag"},
+		{name: "double leading dash", ref: "--tls-verify=false"},
+		{name: "space", ref: "docker.io/library/alpine latest"},
+		{name: "tab", ref: "docker.io/library/alpine\tlatest"},
+		{name: "newline", ref: "docker.io/library/alpine\nlatest"},
+		{name: "nul", ref: "docker.io/library/alpine\x00"},
+		{name: "escape", ref: "docker.io/library/alpine\x1b"},
 	}
+
+	for _, tc := range badRefs {
+		t.Run("image_repo_"+tc.name, func(t *testing.T) {
+			st := baseStack(t)
+			st.Update.Images = []UpdateImageSpec{{
+				Repo:       tc.ref,
+				LocalImage: "localhost/alpine:latest",
+				TagPattern: `^[0-9]+\.[0-9]+$`,
+				Service:    "app.service",
+			}}
+			if err := st.Validate(); err == nil {
+				t.Fatalf("expected error for image repo %q", tc.ref)
+			}
+		})
+
+		t.Run("image_local_image_"+tc.name, func(t *testing.T) {
+			st := baseStack(t)
+			st.Update.Images = []UpdateImageSpec{{
+				Repo:       "docker.io/library/alpine",
+				LocalImage: tc.ref,
+				TagPattern: `^[0-9]+\.[0-9]+$`,
+				Service:    "app.service",
+			}}
+			if err := st.Validate(); err == nil {
+				t.Fatalf("expected error for image local_image %q", tc.ref)
+			}
+		})
+
+		t.Run("build_local_image_"+tc.name, func(t *testing.T) {
+			st := baseStack(t)
+			st.Update.Builds = []UpdateBuildSpec{{
+				Containerfile: "app.containerfile",
+				LocalImage:    tc.ref,
+				Service:       "app.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "github.com/a/b", BuildArg: "MOD_V"}},
+			}}
+			if err := st.Validate(); err == nil {
+				t.Fatalf("expected error for build local_image %q", tc.ref)
+			}
+		})
+
+		t.Run("build_base_image_repo_"+tc.name, func(t *testing.T) {
+			st := baseStack(t)
+			st.Update.Builds = []UpdateBuildSpec{{
+				Containerfile: "app.containerfile",
+				LocalImage:    "localhost/app:latest",
+				Service:       "app.service",
+				BaseImage: &UpdateBuildBaseSpec{
+					Repo:       tc.ref,
+					TagPattern: `^[0-9]+\.[0-9]+$`,
+					BuildArg:   "BASE_V",
+				},
+			}}
+			if err := st.Validate(); err == nil {
+				t.Fatalf("expected error for build base_image repo %q", tc.ref)
+			}
+		})
+	}
+}
+
+func TestConfigLoadersRejectFIFOAndOversizedFiles(t *testing.T) {
+	tmp := t.TempDir()
+	oversized := strings.Repeat("#", maxConfigFileBytes+1)
+
+	t.Run("LoadHostConfig FIFO", func(t *testing.T) {
+		fifo := filepath.Join(tmp, "cfg.fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadHostConfig(fifo); err == nil {
+			t.Fatal("expected LoadHostConfig to reject FIFO")
+		}
+	})
+
+	t.Run("LoadHostConfig oversized", func(t *testing.T) {
+		big := filepath.Join(tmp, "big-cfg.toml")
+		writeFile(t, big, oversized)
+		if _, err := LoadHostConfig(big); !errors.Is(err, fsutil.ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge, got %v", err)
+		}
+	})
+
+	t.Run("LoadHostVars FIFO", func(t *testing.T) {
+		fifo := filepath.Join(tmp, "vars.fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadHostVars(fifo); err == nil {
+			t.Fatal("expected LoadHostVars to reject FIFO")
+		}
+	})
+
+	t.Run("LoadHostVars oversized", func(t *testing.T) {
+		big := filepath.Join(tmp, "big-vars.toml")
+		writeFile(t, big, oversized)
+		if _, err := LoadHostVars(big); !errors.Is(err, fsutil.ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge, got %v", err)
+		}
+	})
+
+	t.Run("LoadStack FIFO", func(t *testing.T) {
+		stackDir := filepath.Join(tmp, "fifo-stack")
+		if err := os.MkdirAll(stackDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(filepath.Join(stackDir, "stack.toml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadStack(stackDir); err == nil {
+			t.Fatal("expected LoadStack to reject FIFO")
+		}
+	})
+
+	t.Run("LoadStack oversized", func(t *testing.T) {
+		stackDir := filepath.Join(tmp, "big-stack")
+		if err := os.MkdirAll(stackDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(stackDir, "stack.toml"), oversized)
+		if _, err := LoadStack(stackDir); !errors.Is(err, fsutil.ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge, got %v", err)
+		}
+	})
 }
 
 func TestUdevDevicesValidation(t *testing.T) {

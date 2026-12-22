@@ -15,7 +15,15 @@ import (
 	"github.com/podctl/podctl/internal/fsutil"
 )
 
+const maxStateFileBytes = 1 << 20 // 1 MiB state manifest safety cap.
+
 var validStackRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// PendingDropReload records a cross-stack drop target that awaits a reload.
+type PendingDropReload struct {
+	TargetStack string `json:"target_stack"`
+	Slot        string `json:"slot"`
+}
 
 // ManagedFile records a file installed by podctl for drift detection and pruning.
 type ManagedFile struct {
@@ -31,15 +39,16 @@ type ManagedFile struct {
 
 // StackState stores the persisted reconciliation state for one stack.
 type StackState struct {
-	Stack      string        `json:"stack"`
-	User       string        `json:"user"`
-	UID        int           `json:"uid"`
-	GID        int           `json:"gid"`
-	Home       string        `json:"home"`
-	Rootful    bool          `json:"rootful"`
-	UpdateMode string        `json:"update_mode"`
-	StartUnits []string      `json:"start_units,omitempty"`
-	Files      []ManagedFile `json:"files"`
+	Stack              string              `json:"stack"`
+	User               string              `json:"user"`
+	UID                int                 `json:"uid"`
+	GID                int                 `json:"gid"`
+	Home               string              `json:"home"`
+	Rootful            bool                `json:"rootful"`
+	UpdateMode         string              `json:"update_mode"`
+	StartUnits         []string            `json:"start_units,omitempty"`
+	Files              []ManagedFile       `json:"files"`
+	PendingDropReloads []PendingDropReload `json:"pending_drop_reloads,omitempty"`
 }
 
 // Store persists StackState records in a directory.
@@ -65,12 +74,12 @@ func (s *Store) Load(stackName string) (*StackState, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, _, exists, err := fsutil.ReadFileNoFollowLimited(path, maxStateFileBytes)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("read state for %s: %w", stackName, err)
+	}
+	if !exists {
+		return nil, nil
 	}
 	var st StackState
 	if err := json.Unmarshal(data, &st); err != nil {

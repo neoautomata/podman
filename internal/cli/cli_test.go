@@ -1083,3 +1083,211 @@ func TestCLIImagePrune(t *testing.T) {
 		}
 	})
 }
+
+func TestNewDefaultApp(t *testing.T) {
+	app := NewDefaultApp()
+	if app == nil {
+		t.Fatal("NewDefaultApp returned nil")
+	}
+	if app.Runner == nil {
+		t.Fatal("expected non-nil Runner")
+	}
+	if app.Selector == nil {
+		t.Fatal("expected non-nil Selector")
+	}
+	if app.ModuleSelector == nil {
+		t.Fatal("expected non-nil ModuleSelector")
+	}
+	if app.Prompter == nil {
+		t.Fatal("expected non-nil Prompter")
+	}
+	if app.Stdin == nil {
+		t.Fatal("expected non-nil Stdin")
+	}
+	if app.Stdout == nil {
+		t.Fatal("expected non-nil Stdout")
+	}
+	if app.Stderr == nil {
+		t.Fatal("expected non-nil Stderr")
+	}
+}
+
+func TestSecretSetNilPrompterFailsClosed(t *testing.T) {
+	repo := makeTestRepo(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, t.TempDir(), filepath.Join(t.TempDir(), "vars.toml"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Runner: &cliMockRunner{},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}
+	code := app.Run(context.Background(), []string{"--config", cfgPath, "secret", "set", "vw", "vw_domain"})
+	if code == 0 {
+		t.Fatal("expected secret set with nil prompter to fail")
+	}
+	if !strings.Contains(stderr.String(), "secret set requires an interactive prompter") {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+type majorUpgradeSelector struct {
+	called bool
+}
+
+func (s *majorUpgradeSelector) SelectEligible(_ context.Context, _ string, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	s.called = true
+	return oci.Candidate{
+		Tag:           "1.32.0",
+		Digest:        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		NewerMajorTag: "2.0.0",
+	}, nil
+}
+
+func TestUpdateRejectsUnsafeNonRootfulUser(t *testing.T) {
+	repo := makeTestRepo(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, t.TempDir(), filepath.Join(t.TempDir(), "vars.toml"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		passwdRow string
+		wantErr   string
+	}{
+		{
+			name:      "uid_zero",
+			passwdRow: "vw:x:0:0::/home/vw:/usr/sbin/nologin\n",
+			wantErr:   "must not have UID 0",
+		},
+		{
+			name:      "unsafe_root_home",
+			passwdRow: "vw:x:1001:1001::/:/usr/sbin/nologin\n",
+			wantErr:   "home directory must not be root",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, sub := range []string{"check", "run"} {
+			t.Run(tc.name+"_"+sub, func(t *testing.T) {
+				sel := &majorUpgradeSelector{}
+				runner := &cliMockRunner{
+					runFn: func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+						if name == "getent" && len(args) >= 2 && args[len(args)-1] == "vw" {
+							return execx.Result{Stdout: tc.passwdRow}, nil
+						}
+						return execx.Result{}, nil
+					},
+				}
+				var stdout, stderr bytes.Buffer
+				app := &App{
+					Runner:   runner,
+					Selector: sel,
+					Stdout:   &stdout,
+					Stderr:   &stderr,
+				}
+				code := app.Run(context.Background(), []string{"--config", cfgPath, "update", sub, "vw"})
+				if code == 0 {
+					t.Fatalf("expected update %s to fail for %s", sub, tc.name)
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Fatalf("expected stderr to contain %q, got %q", tc.wantErr, stderr.String())
+				}
+				if sel.called {
+					t.Fatalf("expected selector not to run when user validation fails")
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateMajorUpgradeVisibility(t *testing.T) {
+	repo := makeTestRepo(t)
+	homeDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, t.TempDir(), filepath.Join(t.TempDir(), "vars.toml"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newRunner := func() *cliMockRunner {
+		tagged := false
+		return &cliMockRunner{
+			homeDir: homeDir,
+			runAsUsrFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 {
+					switch args[0] {
+					case "tag":
+						tagged = true
+						return execx.Result{}, nil
+					case "image":
+						if tagged {
+							return execx.Result{Stdout: "sha256:newid\n"}, nil
+						}
+						return execx.Result{ExitCode: 1}, errors.New("not found")
+					}
+				}
+				if name == "bash" && len(args) >= 4 && args[0] == "-c" && opts.Stdin != nil {
+					dst := args[3]
+					if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+						return execx.Result{}, err
+					}
+					data, err := io.ReadAll(opts.Stdin)
+					if err != nil {
+						return execx.Result{}, err
+					}
+					if err := os.WriteFile(dst, data, 0o600); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+	}
+
+	for _, sub := range []string{"check", "run"} {
+		t.Run("text_"+sub, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := &App{
+				Runner:   newRunner(),
+				Selector: &majorUpgradeSelector{},
+				Stdout:   &stdout,
+				Stderr:   &stderr,
+			}
+			code := app.Run(context.Background(), []string{"--config", cfgPath, "update", sub, "vw"})
+			if code != 0 {
+				t.Fatalf("update %s failed: code=%d stderr=%q", sub, code, stderr.String())
+			}
+			out := stdout.String()
+			for _, want := range []string{"NEWER_MAJOR", "vw-vw.service", "1.32.0", "2.0.0"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("expected %q in update %s table output:\n%s", want, sub, out)
+				}
+			}
+		})
+
+		t.Run("json_"+sub, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := &App{
+				Runner:   newRunner(),
+				Selector: &majorUpgradeSelector{},
+				Stdout:   &stdout,
+				Stderr:   &stderr,
+			}
+			code := app.Run(context.Background(), []string{"--config", cfgPath, "--json", "update", sub, "vw"})
+			if code != 0 {
+				t.Fatalf("update %s --json failed: code=%d stderr=%q", sub, code, stderr.String())
+			}
+			var results []updater.Result
+			if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
+				t.Fatalf("unmarshal update %s JSON: %v\n%s", sub, err, stdout.String())
+			}
+			if len(results) != 1 || results[0].NewerMajorTag != "2.0.0" {
+				t.Fatalf("expected NewerMajorTag=2.0.0, got %+v", results)
+			}
+		})
+	}
+}

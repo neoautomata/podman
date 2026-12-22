@@ -3,7 +3,9 @@ package vcs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -222,6 +224,9 @@ func BuildVersion(ctx context.Context, runner execx.Runner, repoPath string, now
 
 // SelfBuild runs go test -race, builds ./cmd/podctl, and atomically installs it to binPath.
 func SelfBuild(ctx context.Context, runner execx.Runner, repoPath, binPath string, skipTests bool) error {
+	if err := validateBinPath(binPath); err != nil {
+		return err
+	}
 	opts := execx.RunOptions{Dir: repoPath}
 	if !skipTests {
 		if _, err := runner.Run(ctx, opts, "go", "test", "-race", "./..."); err != nil {
@@ -251,6 +256,29 @@ func SelfBuild(ctx context.Context, runner execx.Runner, repoPath, binPath strin
 	}
 	if _, err := fsutil.WriteFileAtomic(binPath, data, 0o755); err != nil {
 		return fmt.Errorf("install binary to %s: %w", binPath, err)
+	}
+	return nil
+}
+
+func validateBinPath(binPath string) error {
+	if binPath == "" || !filepath.IsAbs(binPath) {
+		return fmt.Errorf("binary path must be absolute: %q", binPath)
+	}
+	if filepath.Clean(binPath) != binPath {
+		return fmt.Errorf("binary path must be clean: %q", binPath)
+	}
+	if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(binPath)); err != nil {
+		return fmt.Errorf("validate binary path %s: %w", binPath, err)
+	}
+	info, err := os.Lstat(binPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect binary path %s: %w", binPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("binary path must be a regular file: %s", binPath)
 	}
 	return nil
 }

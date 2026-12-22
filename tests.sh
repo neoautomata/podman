@@ -444,7 +444,7 @@ EOF
   assert_contains "$help_out" "Usage: podctl" "podctl --help prints usage"
   pass "e2e_help_exit_zero"
 
-  # 1. podctl --json diff with no installed stacks emits empty changes; explicit names preview adds
+  # 1. podctl --json diff with no installed stacks emits empty changes. Explicit names preview adds.
   local empty_diff_out=""
   local diff_err="$TEST_ROOT/diff.stderr"
   if ! empty_diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json diff 2>"$diff_err")"; then

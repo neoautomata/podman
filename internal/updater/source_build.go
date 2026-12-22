@@ -3,6 +3,7 @@ package updater
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -32,10 +33,10 @@ func resolveSourceRepoContext(
 	if repoPath == "" || !filepath.IsAbs(repoPath) {
 		return "", "", fmt.Errorf("source repo path must be absolute: %q", repoPath)
 	}
-	cleanRepo := filepath.Clean(repoPath)
-	if err := fsutil.ValidateNoSymlinkAncestors(cleanRepo); err != nil {
-		return "", "", fmt.Errorf("validate source repo path %s: %w", cleanRepo, err)
+	if err := fsutil.ValidateNoSymlinkAncestors(repoPath); err != nil {
+		return "", "", fmt.Errorf("validate source repo path %s: %w", repoPath, err)
 	}
+	cleanRepo := filepath.Clean(repoPath)
 	info, err := os.Stat(cleanRepo)
 	if err != nil {
 		return "", "", fmt.Errorf("inspect source repo %s: %w", cleanRepo, err)
@@ -65,10 +66,19 @@ func resolveSourceRepoContext(
 
 	contextDir = cleanRepo
 	if subdir != "" {
-		contextDir = filepath.Join(cleanRepo, subdir)
-		if err := fsutil.ValidateNoSymlinkAncestors(contextDir); err != nil {
-			return "", "", fmt.Errorf("validate source subdir %s: %w", contextDir, err)
+		if filepath.IsAbs(subdir) {
+			return "", "", fmt.Errorf("source subdir must be relative: %q", subdir)
 		}
+		for _, part := range strings.Split(filepath.ToSlash(subdir), "/") {
+			if part == ".." {
+				return "", "", fmt.Errorf("source subdir must not contain parent traversal: %q", subdir)
+			}
+		}
+		rawSubdir := cleanRepo + string(filepath.Separator) + subdir
+		if err := fsutil.ValidateNoSymlinkAncestors(rawSubdir); err != nil {
+			return "", "", fmt.Errorf("validate source subdir %s: %w", rawSubdir, err)
+		}
+		contextDir = filepath.Join(cleanRepo, subdir)
 		subInfo, subErr := os.Stat(contextDir)
 		if subErr != nil {
 			return "", "", fmt.Errorf("inspect source subdir %s: %w", contextDir, subErr)
@@ -100,7 +110,11 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 	}
 
 	cleanRoot := filepath.Clean(contextDir)
-	err := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("resolve build context root %s: %w", cleanRoot, err)
+	}
+	err = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -144,8 +158,15 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 			if filepath.IsAbs(target) {
 				return fmt.Errorf("build context symlink %s must be relative", relSlash)
 			}
-			resolved := filepath.Clean(filepath.Join(filepath.Dir(path), target))
-			if resolved != cleanRoot && !strings.HasPrefix(resolved, cleanRoot+string(filepath.Separator)) {
+			lexical := filepath.Clean(filepath.Join(filepath.Dir(path), target))
+			if !isWithinRoot(lexical, cleanRoot) {
+				return fmt.Errorf("build context symlink %s escapes %s", relSlash, cleanRoot)
+			}
+			resolved, err := resolveSymlinkTarget(path, target)
+			if err != nil {
+				return fmt.Errorf("resolve build context symlink %s: %w", relSlash, err)
+			}
+			if !isWithinRoot(resolved, evalRoot) {
 				return fmt.Errorf("build context symlink %s escapes %s", relSlash, cleanRoot)
 			}
 			hdr := &tar.Header{
@@ -156,20 +177,9 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 			}
 			return tw.WriteHeader(hdr)
 		case mode.IsRegular():
-			f, err := os.OpenFile(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			f, stInfo, err := openRegularBuildFile(path, relSlash)
 			if err != nil {
 				return err
-			}
-			stInfo, err := f.Stat()
-			if err != nil {
-				// Ignore close error when returning the stat error.
-				_ = f.Close()
-				return err
-			}
-			if !stInfo.Mode().IsRegular() {
-				// Ignore close error when rejecting a non-regular file.
-				_ = f.Close()
-				return fmt.Errorf("build context entry %s is not a regular file", relSlash)
 			}
 			hdr := &tar.Header{
 				Name:     relSlash,
@@ -188,8 +198,10 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 				return copyErr
 			}
 			return closeErr
+		case mode&os.ModeNamedPipe != 0:
+			return fmt.Errorf("build context entry %s is not a regular file", relSlash)
 		default:
-			// Skip sockets, FIFOs, and device nodes inside source trees.
+			// Skip sockets and device nodes inside source trees.
 			return nil
 		}
 	})
@@ -199,6 +211,68 @@ func streamBuildContextTar(ctx context.Context, w io.Writer, contextDir string, 
 		return err
 	}
 	return tw.Close()
+}
+
+func isWithinRoot(path, root string) bool {
+	if root == string(filepath.Separator) {
+		return strings.HasPrefix(path, root)
+	}
+	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+func resolveSymlinkTarget(linkPath, target string) (string, error) {
+	// Join without cleaning so symlinks before parent segments resolve on the real filesystem.
+	rawPath := filepath.Dir(linkPath) + string(filepath.Separator) + target
+	if resolved, err := filepath.EvalSymlinks(rawPath); err == nil {
+		return resolved, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+
+	// Walk raw segments to find the longest existing ancestor without collapsing symlinks.
+	var suffix []string
+	cur := rawPath
+	for {
+		idx := strings.LastIndexByte(cur, filepath.Separator)
+		if idx <= 0 {
+			return "", fmt.Errorf("no existing ancestor for symlink target %s", target)
+		}
+		seg := cur[idx+1:]
+		cur = cur[:idx]
+		if seg != "" {
+			suffix = append(suffix, seg)
+		}
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i, j := 0, len(suffix)-1; i < j; i, j = i+1, j-1 {
+				suffix[i], suffix[j] = suffix[j], suffix[i]
+			}
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+func openRegularBuildFile(path, relSlash string) (*os.File, fs.FileInfo, error) {
+	f, err := os.OpenFile(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	stInfo, err := f.Stat()
+	if err != nil {
+		// Ignore close error when returning the stat error.
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !stInfo.Mode().IsRegular() {
+		// Ignore close error when rejecting a non-regular file.
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("build context entry %s is not a regular file", relSlash)
+	}
+	return f, stInfo, nil
 }
 
 func shortCommit(rev string) string {
@@ -213,9 +287,8 @@ func shortCommitN(rev string, maxLen int) string {
 	return trimmed
 }
 
-func stageBuildSecrets(
+func (u *Updater) stageBuildSecrets(
 	ctx context.Context,
-	runner execx.Runner,
 	user execx.TargetUser,
 	stateDir string,
 	build config.UpdateBuildSpec,
@@ -228,9 +301,12 @@ func stageBuildSecrets(
 
 	var stagedPaths []string
 	cleanup := func() {
-		cleanCtx := context.Background()
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
 		for _, p := range stagedPaths {
-			_ = fsutil.RemoveFileAsUser(cleanCtx, runner, user, p)
+			if err := fsutil.RemoveFileAsUser(cleanCtx, u.Runner, user, p); err != nil {
+				u.logf("[WARN] Cannot remove staged build secret %s: %v\n", p, err)
+			}
 		}
 	}
 
@@ -238,7 +314,7 @@ func stageBuildSecrets(
 	var args []string
 
 	for _, bs := range build.BuildSecrets {
-		res, err := runner.RunAsUser(ctx, user, execx.RunOptions{},
+		res, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{},
 			"podman", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", "--", bs.Secret)
 		if err != nil {
 			cleanup()
@@ -246,7 +322,7 @@ func stageBuildSecrets(
 		}
 		val := strings.TrimRight(res.Stdout, "\r\n")
 		dst := filepath.Join(secretDir, bs.ID)
-		if _, err := fsutil.WriteFileAsUser(ctx, runner, user, dst, []byte(val), 0o600); err != nil {
+		if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, dst, []byte(val), 0o600); err != nil {
 			cleanup()
 			return nil, noop, fmt.Errorf("stage podman secret %s: %w", bs.ID, err)
 		}
@@ -264,11 +340,17 @@ func stageBuildSecrets(
 			cleanup()
 			return nil, noop, fmt.Errorf("host var %q must be an absolute path", bsf.HostVar)
 		}
-		cleanSrc := filepath.Clean(srcPath)
-		if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(cleanSrc)); err != nil {
-			cleanup()
-			return nil, noop, fmt.Errorf("validate build secret file %s: %w", cleanSrc, err)
+		for _, part := range strings.Split(filepath.ToSlash(srcPath), "/") {
+			if part == ".." {
+				cleanup()
+				return nil, noop, fmt.Errorf("build secret file %s must not contain parent traversal", srcPath)
+			}
 		}
+		if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(srcPath)); err != nil {
+			cleanup()
+			return nil, noop, fmt.Errorf("validate build secret file %s: %w", srcPath, err)
+		}
+		cleanSrc := filepath.Clean(srcPath)
 		data, _, exists, err := fsutil.ReadFileNoFollowLimited(cleanSrc, maxBuildSecretBytes)
 		if err != nil {
 			cleanup()
@@ -279,7 +361,7 @@ func stageBuildSecrets(
 			return nil, noop, fmt.Errorf("build secret file not found: %s", cleanSrc)
 		}
 		dst := filepath.Join(secretDir, bsf.ID)
-		if _, err := fsutil.WriteFileAsUser(ctx, runner, user, dst, data, 0o600); err != nil {
+		if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, dst, data, 0o600); err != nil {
 			cleanup()
 			return nil, noop, fmt.Errorf("stage build secret file %s: %w", bsf.ID, err)
 		}

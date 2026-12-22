@@ -964,3 +964,125 @@ func TestUpdaterPrunesUnusedImagesAfterSuccessfulUpdate(t *testing.T) {
 		}
 	})
 }
+
+func TestUpdaterWarnsOnNewerMajorTag(t *testing.T) {
+	const digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+
+	assertWarning := func(t *testing.T, logOut, wantTag, stackName string) {
+		t.Helper()
+		for _, want := range []string{
+			"[WARN] Newer major tag " + wantTag,
+			"stacks/" + stackName + "/stack.toml",
+			"sudo podctl apply " + stackName + " && sudo podctl update run " + stackName,
+		} {
+			if !strings.Contains(logOut, want) {
+				t.Fatalf("expected %q in warning log, got %q", want, logOut)
+			}
+		}
+	}
+
+	t.Run("image check and run warn on newer major when updated or up-to-date", func(t *testing.T) {
+		st := &config.Stack{
+			Name: "fj",
+			Update: config.UpdateSpec{
+				Mode:       "delayed",
+				MinAgeDays: 7,
+				Images: []config.UpdateImageSpec{{
+					Repo:       "codeberg.org/forgejo/forgejo",
+					LocalImage: "codeberg.org/forgejo/forgejo:17",
+					TagPattern: `^17\.[0-9]+\.[0-9]+$`,
+					Service:    "fj-fj.service",
+				}},
+			},
+		}
+		sel := &stubSelector{cand: oci.Candidate{
+			Repo:          "codeberg.org/forgejo/forgejo",
+			Tag:           "17.2.1",
+			Digest:        digest,
+			NewerMajorTag: "18.0.0",
+		}}
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+
+		// DryRun (update check) before update.
+		var checkBuf bytes.Buffer
+		uCheck := New(r, sel, &checkBuf)
+		checkRes, err := uCheck.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, DryRun: true})
+		if err != nil || len(checkRes) != 1 || checkRes[0].Action != "would-update" || checkRes[0].NewerMajorTag != "18.0.0" {
+			t.Fatalf("unexpected dry-run result: res=%+v err=%v", checkRes, err)
+		}
+		assertWarning(t, checkBuf.String(), "18.0.0", "fj")
+
+		// Live run (update run) transitions to updated.
+		var runBuf bytes.Buffer
+		uRun := New(r, sel, &runBuf)
+		runRes, err := uRun.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(runRes) != 1 || runRes[0].Action != "updated" || runRes[0].NewerMajorTag != "18.0.0" {
+			t.Fatalf("unexpected run result: res=%+v err=%v", runRes, err)
+		}
+		assertWarning(t, runBuf.String(), "18.0.0", "fj")
+
+		// Up-to-date check still warns about the newer major tag.
+		var upToDateCheckBuf bytes.Buffer
+		uCheck2 := New(r, sel, &upToDateCheckBuf)
+		checkRes2, err := uCheck2.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, DryRun: true})
+		if err != nil || len(checkRes2) != 1 || checkRes2[0].Action != "up-to-date" || checkRes2[0].NewerMajorTag != "18.0.0" {
+			t.Fatalf("unexpected up-to-date check result: res=%+v err=%v", checkRes2, err)
+		}
+		assertWarning(t, upToDateCheckBuf.String(), "18.0.0", "fj")
+
+		// Up-to-date live run still warns about the newer major tag.
+		var upToDateRunBuf bytes.Buffer
+		uRun2 := New(r, sel, &upToDateRunBuf)
+		runRes2, err := uRun2.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(runRes2) != 1 || runRes2[0].Action != "up-to-date" || runRes2[0].NewerMajorTag != "18.0.0" {
+			t.Fatalf("unexpected up-to-date run result: res=%+v err=%v", runRes2, err)
+		}
+		assertWarning(t, upToDateRunBuf.String(), "18.0.0", "fj")
+	})
+
+	t.Run("build base_image check and run warn on newer major", func(t *testing.T) {
+		st := &config.Stack{
+			Name: "gw",
+			Update: config.UpdateSpec{
+				Mode:       "delayed",
+				MinAgeDays: 7,
+				Builds: []config.UpdateBuildSpec{{
+					Containerfile: "caddy-custom.containerfile",
+					LocalImage:    "localhost/caddy-cloudflare:latest",
+					Service:       "gw-caddy.service",
+					BaseImage: &config.UpdateBuildBaseSpec{
+						Repo:       "docker.io/caddy",
+						TagPattern: `^2\.[0-9]+\.[0-9]+$`,
+						BuildArg:   "CADDY_VERSION",
+					},
+				}},
+			},
+		}
+		sel := &stubSelector{cand: oci.Candidate{
+			Repo:          "docker.io/caddy",
+			Tag:           "2.11.9",
+			Digest:        digest,
+			NewerMajorTag: "3.0.0",
+		}}
+		stateDir := t.TempDir()
+		r := &mockUpdaterRunner{localID: "prev-caddy-id", serviceActive: true}
+
+		var dryBuf bytes.Buffer
+		uDry := New(r, sel, &dryBuf)
+		dryRes, err := uDry.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, DryRun: true})
+		if err != nil || len(dryRes) != 1 || dryRes[0].Action != "would-update" || dryRes[0].NewerMajorTag != "3.0.0" {
+			t.Fatalf("unexpected dry-run build result: res=%+v err=%v", dryRes, err)
+		}
+		assertWarning(t, dryBuf.String(), "3.0.0", "gw")
+
+		var runBuf bytes.Buffer
+		uRun := New(r, sel, &runBuf)
+		runRes, err := uRun.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		if err != nil || len(runRes) != 1 || runRes[0].Action != "updated" || runRes[0].NewerMajorTag != "3.0.0" {
+			t.Fatalf("unexpected live build result: res=%+v err=%v", runRes, err)
+		}
+		assertWarning(t, runBuf.String(), "3.0.0", "gw")
+	})
+}

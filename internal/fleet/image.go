@@ -97,7 +97,7 @@ func (m *Manager) ImageList(ctx context.Context, allStacks map[string]*config.St
 					Tag:        "<none>",
 					Size:       item.Size,
 					Created:    created,
-					Dangling:   item.Dangling || true,
+					Dangling:   true,
 				})
 				continue
 			}

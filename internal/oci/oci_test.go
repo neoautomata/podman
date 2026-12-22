@@ -260,6 +260,15 @@ func TestParseRepo(t *testing.T) {
 		"ghcr.io/org/app@sha256:abc",
 		"/org/app",
 		":5000/org/app",
+		"--tls-verify=false",
+		"-repo",
+		" nginx",
+		"nginx ",
+		"\tnginx",
+		"nginx\n",
+		"ghcr.io/org/app\x00",
+		"ghcr.io/org/app\x1f",
+		"ghcr.io/org/app\x7f",
 	}
 	for _, repo := range invalidCases {
 		if host, path, err := ParseRepo(repo); err == nil {
@@ -502,5 +511,142 @@ func TestClientSelectEligibleVariantSuffix(t *testing.T) {
 	// Anchored pattern without suffix must still reject -rootless tags.
 	if _, err := client.SelectEligible(context.Background(), host+"/forgejo/forgejo", `^16\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now); err == nil {
 		t.Fatal("expected error when anchored tag_pattern excludes -rootless tags")
+	}
+}
+
+func TestClientSelectEligibleRejectsNegativeMinAge(t *testing.T) {
+	c := NewClient()
+	_, err := c.SelectEligible(context.Background(), "ghcr.io/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, -time.Second, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "non-negative") {
+		t.Fatalf("expected non-negative minimum age error, got %v", err)
+	}
+}
+
+func TestClientSelectEligiblePreservesInvalidDigestError(t *testing.T) {
+	const cfgDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/org/app/tags/list":
+			writeResponse(t, w, `{"tags":["v1.0.0"]}`)
+		case "/v2/org/app/manifests/v1.0.0":
+			w.Header().Set("Docker-Content-Digest", "not-a-valid-digest")
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfgDigest)
+		case "/v2/org/app/blobs/" + cfgDigest:
+			writeResponse(t, w, `{"created":"2026-12-01T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+	_, err := c.SelectEligible(context.Background(), host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, 24*time.Hour, now)
+	if err == nil {
+		t.Fatal("expected error for invalid digest header")
+	}
+	if !strings.Contains(err.Error(), "invalid digest") {
+		t.Fatalf("expected invalid digest error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "minimum age") {
+		t.Fatalf("invalid digest must not report minimum age error, got: %v", err)
+	}
+}
+
+func TestClientSelectEligibleDetectsNewerMajorTag(t *testing.T) {
+	const (
+		digest17 = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		digest18 = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		cfg17    = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+		cfg18    = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	)
+
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name         string
+		tagPattern   string
+		tagsJSON     string
+		created18    string
+		fail18       bool
+		wantTag      string
+		wantNewMajor string
+	}{
+		{
+			name:         "eligible_newer_major",
+			tagPattern:   `^17\.[0-9]+\.[0-9]+-rootless$`,
+			tagsJSON:     `{"tags":["17.0.4-rootless","18.0.1-rootless"]}`,
+			created18:    "2026-12-01T00:00:00Z",
+			wantTag:      "17.0.4-rootless",
+			wantNewMajor: "18.0.1-rootless",
+		},
+		{
+			name:         "too_new_major_ignored",
+			tagPattern:   `^17\.[0-9]+\.[0-9]+-rootless$`,
+			tagsJSON:     `{"tags":["17.0.4-rootless","18.0.1-rootless"]}`,
+			created18:    "2026-12-19T00:00:00Z",
+			wantTag:      "17.0.4-rootless",
+			wantNewMajor: "",
+		},
+		{
+			name:         "unanchored_pattern_skips_major_check",
+			tagPattern:   `17\.[0-9]+\.[0-9]+-rootless$`,
+			tagsJSON:     `{"tags":["17.0.4-rootless","18.0.1-rootless"]}`,
+			created18:    "2026-12-01T00:00:00Z",
+			wantTag:      "17.0.4-rootless",
+			wantNewMajor: "",
+		},
+		{
+			name:         "advisory_lookup_error_does_not_fail_update",
+			tagPattern:   `^17\.[0-9]+\.[0-9]+-rootless$`,
+			tagsJSON:     `{"tags":["17.0.4-rootless","18.0.1-rootless"]}`,
+			fail18:       true,
+			wantTag:      "17.0.4-rootless",
+			wantNewMajor: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/forgejo/forgejo/tags/list":
+					writeResponse(t, w, tc.tagsJSON)
+				case "/v2/forgejo/forgejo/manifests/17.0.4-rootless":
+					w.Header().Set("Docker-Content-Digest", digest17)
+					writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg17)
+				case "/v2/forgejo/forgejo/manifests/18.0.1-rootless":
+					if tc.fail18 {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					w.Header().Set("Docker-Content-Digest", digest18)
+					writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg18)
+				case "/v2/forgejo/forgejo/blobs/" + cfg17:
+					writeResponse(t, w, `{"created":"2026-12-01T00:00:00Z"}`)
+				case "/v2/forgejo/forgejo/blobs/" + cfg18:
+					writeResponsef(t, w, `{"created":"%s"}`, tc.created18)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			host := strings.TrimPrefix(srv.URL, "http://")
+			c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+			cand, err := c.SelectEligible(context.Background(), host+"/forgejo/forgejo", tc.tagPattern, 7*24*time.Hour, now)
+			if err != nil {
+				t.Fatalf("SelectEligible failed: %v", err)
+			}
+			if cand.Tag != tc.wantTag {
+				t.Fatalf("Tag = %q, want %q", cand.Tag, tc.wantTag)
+			}
+			if cand.NewerMajorTag != tc.wantNewMajor {
+				t.Fatalf("NewerMajorTag = %q, want %q", cand.NewerMajorTag, tc.wantNewMajor)
+			}
+		})
 	}
 }

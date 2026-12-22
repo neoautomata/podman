@@ -12,7 +12,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
@@ -317,6 +316,8 @@ func validateContainerPath(p string) error {
 	return nil
 }
 
+var errEmptyTarStream = errors.New("empty tar stream from container")
+
 func (m *Manager) copyFromContainer(ctx context.Context, stackName string, user execx.TargetUser, ctr, ctrPath, hostDst string, stdout, stderr io.Writer) error {
 	if hostDst == "-" {
 		_, err := m.Runner.RunAsUser(ctx, user, execx.RunOptions{Stdout: stdout, Stderr: stderr}, "podman", "cp", "--", ctr+":"+ctrPath, "-")
@@ -350,10 +351,13 @@ func (m *Manager) copyFromContainer(ctx context.Context, stackName string, user 
 	_ = pw.Close()
 	extractErr := <-extractErrCh
 
-	if runErr != nil {
+	if runErr != nil && (extractErr == nil || errors.Is(extractErr, errEmptyTarStream)) {
 		return fmt.Errorf("copy from %s:%s for %s: %w", ctr, ctrPath, stackName, runErr)
 	}
 	if extractErr != nil {
+		if runErr != nil && !errors.Is(runErr, io.ErrClosedPipe) {
+			return fmt.Errorf("extract %s:%s to %s: %w (podman cp: %v)", ctr, ctrPath, absDest, extractErr, runErr)
+		}
 		return fmt.Errorf("extract %s:%s to %s: %w", ctr, ctrPath, absDest, extractErr)
 	}
 	return nil
@@ -425,7 +429,7 @@ func (m *Manager) copyToContainer(ctx context.Context, stackName string, user ex
 func streamHostPathAsTar(ctx context.Context, w io.Writer, absSrc string, info os.FileInfo, entryName string) error {
 	tw := tar.NewWriter(w)
 	if info.Mode().IsRegular() {
-		if err := writeTarFileEntry(tw, absSrc, info, entryName); err != nil {
+		if err := writeTarFileEntry(tw, absSrc, entryName); err != nil {
 			// Ignore close error because write error is primary.
 			_ = tw.Close()
 			return err
@@ -481,7 +485,7 @@ func streamHostPathAsTar(ctx context.Context, w io.Writer, absSrc string, info o
 			return tw.WriteHeader(hdr)
 		}
 		if fi.Mode().IsRegular() {
-			return writeTarFileEntry(tw, p, fi, tarName)
+			return writeTarFileEntry(tw, p, tarName)
 		}
 		return fmt.Errorf("unsupported file type in copy source: %s", p)
 	})
@@ -493,8 +497,8 @@ func streamHostPathAsTar(ctx context.Context, w io.Writer, absSrc string, info o
 	return tw.Close()
 }
 
-func writeTarFileEntry(tw *tar.Writer, absPath string, info os.FileInfo, tarName string) error {
-	f, err := os.OpenFile(absPath, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func writeTarFileEntry(tw *tar.Writer, absPath string, tarName string) error {
+	f, _, err := openSafeRegularFile(absPath)
 	if err != nil {
 		return err
 	}
@@ -502,6 +506,10 @@ func writeTarFileEntry(tw *tar.Writer, absPath string, info os.FileInfo, tarName
 		// Ignore close error on read-only input file.
 		_ = f.Close()
 	}()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
 	hdr, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
@@ -529,7 +537,7 @@ func extractTarToHost(r io.Reader, absDest string, destIsDirHint bool) error {
 
 	firstHdr, err := tr.Next()
 	if errors.Is(err, io.EOF) {
-		return errors.New("empty tar stream from container")
+		return errEmptyTarStream
 	}
 	if err != nil {
 		return err
@@ -540,19 +548,31 @@ func extractTarToHost(r io.Reader, absDest string, destIsDirHint bool) error {
 		if err := validateTarEntryPath(firstHdr.Name); err != nil {
 			return err
 		}
-		if err := writeAtomicFileFromReader(absDest, tr, fs.FileMode(firstHdr.Mode)&0o777); err != nil {
-			return err
-		}
-		if _, nextErr := tr.Next(); nextErr != nil && !errors.Is(nextErr, io.EOF) {
-			return nextErr
-		}
-		return nil
+		return writeAtomicFileFromReader(absDest, tr, fs.FileMode(firstHdr.Mode)&0o777, func() error {
+			if _, nextErr := tr.Next(); nextErr == nil {
+				return fmt.Errorf("multi-entry archive requires a directory destination: %s", absDest)
+			} else if !errors.Is(nextErr, io.EOF) {
+				return nextErr
+			}
+			return nil
+		})
 	}
 
 	if err := os.MkdirAll(absDest, 0o755); err != nil {
 		return err
 	}
-	if err := extractOneTarEntry(tr, firstHdr, absDest); err != nil {
+	resolvedRoot, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return fmt.Errorf("resolve destination %s: %w", absDest, err)
+	}
+	var symlinks []extractedSymlink
+	cleanupSymlinks := true
+	defer func() {
+		if cleanupSymlinks {
+			removeExtractedSymlinks(symlinks)
+		}
+	}()
+	if err := extractOneTarEntry(tr, firstHdr, absDest, resolvedRoot, &symlinks); err != nil {
 		return err
 	}
 	for {
@@ -563,11 +583,42 @@ func extractTarToHost(r io.Reader, absDest string, destIsDirHint bool) error {
 		if nextErr != nil {
 			return nextErr
 		}
-		if err := extractOneTarEntry(tr, hdr, absDest); err != nil {
+		if err := extractOneTarEntry(tr, hdr, absDest, resolvedRoot, &symlinks); err != nil {
 			return err
 		}
 	}
+	if err := validateExtractedSymlinks(symlinks, resolvedRoot); err != nil {
+		return err
+	}
+	cleanupSymlinks = false
 	return nil
+}
+
+type extractedSymlink struct {
+	resolvedParent string
+	target         string
+	name           string
+	linkname       string
+}
+
+func validateExtractedSymlinks(symlinks []extractedSymlink, resolvedRoot string) error {
+	for _, s := range symlinks {
+		resolved, err := resolveSymlinkPath(s.resolvedParent, s.linkname, 0)
+		if err != nil {
+			return fmt.Errorf("resolve tar symlink %q: %w", s.name, err)
+		}
+		if !pathWithinRoot(resolved, resolvedRoot) {
+			return fmt.Errorf("tar symlink %q escapes destination", s.name)
+		}
+	}
+	return nil
+}
+
+func removeExtractedSymlinks(symlinks []extractedSymlink) {
+	for _, s := range symlinks {
+		// Ignore removal errors during failure cleanup because the caller returns the primary error.
+		_ = os.Remove(s.target)
+	}
 }
 
 func validateTarEntryPath(name string) error {
@@ -581,7 +632,74 @@ func validateTarEntryPath(name string) error {
 	return nil
 }
 
-func extractOneTarEntry(tr *tar.Reader, hdr *tar.Header, rootDir string) error {
+func pathWithinRoot(p, root string) bool {
+	return p == root || strings.HasPrefix(p, root+string(os.PathSeparator))
+}
+
+func validateExtractTargetParent(target, resolvedRoot, entryName string) (string, error) {
+	parentDir := filepath.Dir(target)
+	if err := fsutil.ValidateNoSymlinkAncestors(parentDir); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return "", err
+	}
+	resolvedParent, err := filepath.EvalSymlinks(parentDir)
+	if err != nil {
+		return "", err
+	}
+	if !pathWithinRoot(resolvedParent, resolvedRoot) {
+		return "", fmt.Errorf("tar entry parent escapes destination: %q", entryName)
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("tar entry target must not be a symlink: %q", entryName)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	return resolvedParent, nil
+}
+
+func resolveSymlinkPath(baseDir, linkname string, depth int) (string, error) {
+	if depth > 40 {
+		return "", errors.New("too many levels of symbolic links")
+	}
+	cur := baseDir
+	if filepath.IsAbs(linkname) {
+		cur = string(os.PathSeparator)
+	}
+	for _, part := range strings.Split(filepath.ToSlash(linkname), "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, part)
+		}
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				return "", err
+			}
+			cur, err = resolveSymlinkPath(filepath.Dir(cur), target, depth+1)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return filepath.Clean(cur), nil
+}
+
+func extractOneTarEntry(tr *tar.Reader, hdr *tar.Header, rootDir, resolvedRoot string, symlinks *[]extractedSymlink) error {
 	if err := validateTarEntryPath(hdr.Name); err != nil {
 		return err
 	}
@@ -590,43 +708,60 @@ func extractOneTarEntry(tr *tar.Reader, hdr *tar.Header, rootDir string) error {
 		return nil
 	}
 	target := filepath.Join(rootDir, filepath.FromSlash(rel))
-	if target != rootDir && !strings.HasPrefix(target, rootDir+string(os.PathSeparator)) {
+	if !pathWithinRoot(target, rootDir) {
 		return fmt.Errorf("tar entry escapes destination: %q", hdr.Name)
 	}
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		return os.MkdirAll(target, 0o755)
-	case tar.TypeReg:
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if _, err := validateExtractTargetParent(target, resolvedRoot, hdr.Name); err != nil {
 			return err
 		}
-		if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(target)); err != nil {
+		return os.MkdirAll(target, 0o755)
+	case tar.TypeReg:
+		if _, err := validateExtractTargetParent(target, resolvedRoot, hdr.Name); err != nil {
 			return err
 		}
 		mode := fs.FileMode(hdr.Mode) & 0o777
 		if mode == 0 {
 			mode = 0o644
 		}
-		return writeAtomicFileFromReader(target, tr, mode)
+		return writeAtomicFileFromReader(target, tr, mode, nil)
 	case tar.TypeSymlink:
-		resolved := hdr.Linkname
-		if !filepath.IsAbs(resolved) {
-			resolved = filepath.Join(filepath.Dir(target), hdr.Linkname)
-		}
-		resolved = filepath.Clean(resolved)
-		if resolved != rootDir && !strings.HasPrefix(resolved, rootDir+string(os.PathSeparator)) {
-			return fmt.Errorf("tar symlink %q escapes destination", hdr.Name)
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		resolvedParent, err := validateExtractTargetParent(target, resolvedRoot, hdr.Name)
+		if err != nil {
 			return err
 		}
-		return os.Symlink(hdr.Linkname, target)
+		lexical := hdr.Linkname
+		if !filepath.IsAbs(lexical) {
+			lexical = filepath.Join(resolvedParent, hdr.Linkname)
+		}
+		lexical = filepath.Clean(lexical)
+		if !pathWithinRoot(lexical, resolvedRoot) {
+			return fmt.Errorf("tar symlink %q escapes destination", hdr.Name)
+		}
+		resolvedTarget, err := resolveSymlinkPath(resolvedParent, hdr.Linkname, 0)
+		if err != nil {
+			return fmt.Errorf("resolve tar symlink %q: %w", hdr.Name, err)
+		}
+		if !pathWithinRoot(resolvedTarget, resolvedRoot) {
+			return fmt.Errorf("tar symlink %q escapes destination", hdr.Name)
+		}
+		if err := os.Symlink(hdr.Linkname, target); err != nil {
+			return err
+		}
+		*symlinks = append(*symlinks, extractedSymlink{
+			resolvedParent: resolvedParent,
+			target:         target,
+			name:           hdr.Name,
+			linkname:       hdr.Linkname,
+		})
+		return nil
 	default:
 		return fmt.Errorf("unsupported tar entry type %d for %q", hdr.Typeflag, hdr.Name)
 	}
 }
 
-func writeAtomicFileFromReader(absPath string, r io.Reader, mode fs.FileMode) error {
+func writeAtomicFileFromReader(absPath string, r io.Reader, mode fs.FileMode, beforeRename func() error) error {
 	if mode == 0 {
 		mode = 0o644
 	}
@@ -644,15 +779,22 @@ func writeAtomicFileFromReader(absPath string, r io.Reader, mode fs.FileMode) er
 		}
 	}()
 	if err := tmp.Chmod(mode); err != nil {
+		// Ignore close error because the deferred cleanup removes tmp and the chmod error is primary.
 		_ = tmp.Close()
 		return err
 	}
 	if _, err := io.Copy(tmp, r); err != nil {
+		// Ignore close error because the deferred cleanup removes tmp and the copy error is primary.
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if beforeRename != nil {
+		if err := beforeRename(); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmpPath, absPath); err != nil {
 		return err

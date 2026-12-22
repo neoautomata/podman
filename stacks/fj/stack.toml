@@ -61,7 +61,7 @@ service = "fj-ts.service"
 [[update.images]]
 repo = "codeberg.org/forgejo/forgejo"
 local_image = "codeberg.org/forgejo/forgejo:17-rootless"
-tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+-rootless$'
+tag_pattern = '^17\.[0-9]+\.[0-9]+-rootless$'
 service = "fj-fj.service"
 
 [backup]

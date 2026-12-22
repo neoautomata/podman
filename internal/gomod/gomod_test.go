@@ -95,20 +95,6 @@ func TestClientSelectEligible(t *testing.T) {
 	}
 }
 
-func TestCheckProxyRedirectRejectsDowngrade(t *testing.T) {
-	prevReq, err := http.NewRequest(http.MethodGet, "https://proxy.golang.org/a", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nextReq, err := http.NewRequest(http.MethodGet, "http://proxy.golang.org/a", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkProxyRedirect(nextReq, []*http.Request{prevReq}); err == nil {
-		t.Fatal("expected HTTPS-to-HTTP redirect rejection")
-	}
-}
-
 func TestNewClient(t *testing.T) {
 	c := NewClient()
 	if c.HTTPClient == nil || c.HTTPClient.Timeout != 30*time.Second || c.HTTPClient.CheckRedirect == nil {
@@ -116,6 +102,9 @@ func TestNewClient(t *testing.T) {
 	}
 	if c.baseURL() != defaultProxyBaseURL {
 		t.Fatalf("expected default base URL %q, got %q", defaultProxyBaseURL, c.baseURL())
+	}
+	if (&Client{}).httpClient() != defaultHTTPClient {
+		t.Fatal("expected zero-value Client to reuse package defaultHTTPClient")
 	}
 
 	// Verify the client's CheckRedirect enforces redirect limit and scheme protection.

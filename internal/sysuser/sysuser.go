@@ -56,6 +56,17 @@ func (p *Provisioner) Lookup(ctx context.Context, username string) (execx.Target
 	return user, true, nil
 }
 
+// ValidateNonRootfulUser checks that a non-rootful user has a non-zero UID and a safe home path.
+func ValidateNonRootfulUser(u execx.TargetUser) error {
+	if u.UID == 0 {
+		return fmt.Errorf("target user %s must not have UID 0", u.Name)
+	}
+	if err := fsutil.ValidateTargetHome(u.Home); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ParsePasswdEntry parses one colon-delimited passwd line into a TargetUser.
 func ParsePasswdEntry(line string) (execx.TargetUser, error) {
 	firstLine, _, _ := strings.Cut(strings.TrimSpace(line), "\n")
@@ -127,10 +138,7 @@ func (p *Provisioner) Ensure(ctx context.Context, username string, rootful bool,
 		}
 	}
 
-	if user.UID == 0 {
-		return execx.TargetUser{}, fmt.Errorf("target user %s must not have UID 0", username)
-	}
-	if err := fsutil.ValidateTargetHome(user.Home); err != nil {
+	if err := ValidateNonRootfulUser(user); err != nil {
 		return execx.TargetUser{}, err
 	}
 

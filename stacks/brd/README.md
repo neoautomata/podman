@@ -15,11 +15,11 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 
 ## Components
 
-- `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It mounts `~brd/config/config.json` read-only at `/config/config.json`, mounts `brd-data.volume` at `/data`, sets `ShmSize=256m` for headless Chromium, and injects `TS_AUTHKEY` from the `brd_ts_authkey` Podman secret.
-- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.21` with `chromium`, `ca-certificates`, `tzdata`, `font-dejavu`, `font-noto`, and `font-noto-emoji`.
+- `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It mounts `~brd/config/config.json` read-only at `/config/config.json` and mounts `brd-data.volume` at `/data`. It sets `ShmSize=256m` for headless Chromium and injects `TS_AUTHKEY` from the `brd_ts_authkey` secret.
+- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.21` with Chromium and fonts. The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`.
 - `brd-data.volume`: Persistent storage volume for notes (`contents/`), Google OAuth2 files (`client_secret.json`, `token.json`), Tailscale `tsnet` state (`tailscale/`), and rendered display files (`screenshots/`, `imgs/`).
 - `drops/brd.caddy`: HTTPS Caddy route for `brd.{$SITE_DOMAIN}`, dropped into `gw`'s `services` slot.
-- `drops/brd-http.caddy`: LAN-only HTTP Caddy route for `http://brd.{$SITE_DOMAIN}`, dropped into `gw`'s `http_services` slot for the ESP32 display.
+- `drops/brd-http.caddy`: LAN-only HTTP Caddy route for `http://brd.{$SITE_DOMAIN}`, dropped into `gw`'s `http_services` slot. On `@localnet`, it serves only `/img`, `/img.sha`, `/img2`, and `/img2.sha` and redirects all other paths to HTTPS.
 - `drops/brd-links.caddy`: Portal link `"Board"` for role `authp/user`.
 
 ## Host Variables and Secrets
@@ -37,7 +37,8 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 | --------------------------------------------------------------------------- | ---------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `https://brd.{$SITE_DOMAIN}/edit*`, `/update*`, `/newtoken*`, `/savetoken*` | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) | `X-WEBAUTH-USER` set from `{header.X-Token-User-Email}`                                           |
 | `https://brd.{$SITE_DOMAIN}` (other paths)                                  | No Caddy auth                      | Google auth (`google_auth`)        | Strips `X-WEBAUTH-USER` on LAN and Tailscale, sets from `{header.X-Token-User-Email}` on Internet |
-| `http://brd.{$SITE_DOMAIN}`                                                 | No Caddy auth (`@localnet` only)   | Permanent redirect to HTTPS        | Strips `X-WEBAUTH-USER`                                                                           |
+| `http://brd.{$SITE_DOMAIN}/img`, `/img.sha`, `/img2`, `/img2.sha`           | No Caddy auth (`@localnet` only)   | Permanent redirect to HTTPS        | Strips `X-WEBAUTH-USER`                                                                           |
+| `http://brd.{$SITE_DOMAIN}` (other paths)                                   | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        | None                                                                                              |
 
 > [!IMPORTANT]
 > In `~brd/config/config.json`, set `"trust_webauth_header": true` and `"trusted_proxy_tags": ["tag:gw"]`.

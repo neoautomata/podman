@@ -1,7 +1,14 @@
 package state
 
 import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/podctl/podctl/internal/fsutil"
 )
 
 func TestStoreRoundTripAndOrphans(t *testing.T) {
@@ -93,5 +100,70 @@ func TestStoreSaveDoesNotMutateCallerFiles(t *testing.T) {
 	}
 	if len(loaded.Files) != 3 || loaded.Files[0].Path != "/a/first" || loaded.Files[1].Path != "/m/middle" || loaded.Files[2].Path != "/z/last" {
 		t.Fatalf("loaded files not sorted: %+v", loaded.Files)
+	}
+}
+
+func TestStoreLoadRejectsSymlinkAndOversizedState(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	realTarget := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(realTarget, []byte(`{"stack":"vw"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, filepath.Join(dir, "vw.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load("vw"); err == nil {
+		t.Fatal("expected Load to reject symlink state file")
+	}
+
+	oversized := bytes.Repeat([]byte("a"), maxStateFileBytes+1)
+	if err := os.WriteFile(filepath.Join(dir, "big.json"), oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load("big"); err == nil || !errors.Is(err, fsutil.ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge for oversized state file, got %v", err)
+	}
+}
+
+func TestStorePendingDropReloadsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	emptyState := StackState{
+		Stack: "empty",
+		User:  "empty",
+	}
+	if err := store.Save(emptyState); err != nil {
+		t.Fatalf("Save empty state failed: %v", err)
+	}
+	rawEmpty, err := os.ReadFile(filepath.Join(dir, "empty.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawEmpty), "pending_drop_reloads") {
+		t.Fatalf("expected omitempty for empty PendingDropReloads, got %s", string(rawEmpty))
+	}
+
+	withPending := StackState{
+		Stack: "vw",
+		User:  "vw",
+		PendingDropReloads: []PendingDropReload{
+			{TargetStack: "gw", Slot: "sites"},
+			{TargetStack: "gw", Slot: "links"},
+		},
+	}
+	if err := store.Save(withPending); err != nil {
+		t.Fatalf("Save pending state failed: %v", err)
+	}
+	loaded, err := store.Load("vw")
+	if err != nil || loaded == nil {
+		t.Fatalf("Load pending state failed: loaded=%+v err=%v", loaded, err)
+	}
+	if len(loaded.PendingDropReloads) != 2 ||
+		loaded.PendingDropReloads[0] != (PendingDropReload{TargetStack: "gw", Slot: "sites"}) ||
+		loaded.PendingDropReloads[1] != (PendingDropReload{TargetStack: "gw", Slot: "links"}) {
+		t.Fatalf("unexpected PendingDropReloads: %+v", loaded.PendingDropReloads)
 	}
 }

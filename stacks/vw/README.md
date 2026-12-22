@@ -32,7 +32,7 @@ Escaping literal dots in `site_domain` rejects lookalike certificate CNs.
 Apply `gw` first, then apply `vw`:
 
 ```bash
-podctl apply vw
+sudo podctl apply vw
 ```
 
 `podctl` prompts for `vw_ts_authkey`, `vw_admin_token`, `vw_domain`, and `site_domain`, installs units and `gw` drops, and reloads Caddy.

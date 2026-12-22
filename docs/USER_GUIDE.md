@@ -162,6 +162,10 @@ When `podctl apply` runs:
 1. If validation fails, `podctl` restores the previous snippet and exits non-zero.
 1. If validation passes, `podctl` runs `reload_cmd`.
 
+> [!NOTE]
+> `podctl apply --no-start <stack>` writes drops without reloading receivers and records pending reloads in `/var/lib/podctl/state/<stack>.json`.
+> The follow-up `podctl apply <stack>` checks and reloads those receivers automatically.
+
 ### Gateway (`gw`) Port Redirects and Host-Only Files
 
 To receive port `80` and `443` traffic in rootless mode without lowering `net.ipv4.ip_unprivileged_port_start` host-wide, `gw` publishes ports `8080` and `8443` and declares `[[port_redirects]]`.
@@ -276,7 +280,8 @@ module = "github.com/caddy-dns/cloudflare"
 build_arg = "CF_DNS_VERSION"
 ```
 
-You can also track a local Git or Jujutsu source repository in `[[update.builds]]` using `source_repo_var`, `source_subdir`, `source_branch`, and `source_pull`:
+You can also track a local Git or Jujutsu repository in `[[update.builds]]`.
+Set `source_repo_var`, `source_subdir`, `source_branch`, and `source_pull`:
 
 ```toml
 [[update.builds]]
@@ -287,7 +292,19 @@ source_repo_var = "phone_mon_repo"
 source_subdir = "server"
 source_branch = "main"
 source_pull = true
+
+[[update.builds.build_secret_files]]
+id = "android_keystore"
+host_var = "android_keystore_path"
+
+[[update.builds.build_secrets]]
+id = "android_keystore_pass"
+secret = "pm_android_keystore_pass"
 ```
+
+Use `[[update.builds.build_secrets]]` (`id`, `secret`) to mount declared Podman secrets into `podman build` via `--secret`.
+Use `[[update.builds.build_secret_files]]` (`id`, `host_var`) to mount host files from `[[host_vars]]` into `podman build` via `--secret`.
+`podctl` stages each build secret temporarily and removes staged files after the build finishes.
 
 During `podctl update run`, `podctl` reads the path from `source_repo_var` in `/etc/podctl/vars.toml`.
 It pulls new commits when `source_pull = true` and streams the build context over standard input to `podman build`.
@@ -304,9 +321,17 @@ To bootstrap a stack that uses `source_repo_var` on a new host:
 When you run `podctl update run` (or `podctl update check`) without stack arguments, `podctl` updates only installed stacks whose persisted `update_mode` in `/var/lib/podctl/state/<stack>.json` is `delayed`.
 Pass explicit stack names to check or update specific stacks regardless of persisted `update_mode`.
 
-- **`delayed` (default)**: Installs a single host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` whenever at least one stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` directly in Go and selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure. After all updates in a stack succeed with active services, `podctl` runs `podman image prune --all --force` for that stack user.
+- **`delayed` (default)**: Installs one host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` when any stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` in Go. It selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure. After all updates in a stack succeed with active services, `podctl` runs `podman image prune --all --force` for that stack user.
 - **`podman`**: Injects `AutoUpdate=registry` into installed `.container` units and enables the per-user `podman-auto-update.timer`. Removes `podctl-update.timer` when no installed stack uses `delayed`.
 - **`none`**: Skips update timers for the stack. Removes `podctl-update.timer` when no installed stack uses `delayed`.
+
+When `tag_pattern` pins a major version (for example `^17\.`), `podctl update check` and `podctl update run` check for an eligible newer major tag.
+If a newer major tag meets `min_age_days`, `podctl` prints a `[WARN]` message with the adopt command.
+It also shows the tag in the `NEWER_MAJOR` column and sets `newer_major_tag` in `--json` output.
+
+> [!WARNING]
+> Post-update pruning runs `podman image prune --all --force` for the stack user.
+> This assumes all stack containers stay running and no rootful containers share UID `0`, because `--all` removes tagged images of stopped services.
 
 Override the mode for a single run with `podctl apply --update-mode <delayed|podman|none>`.
 
@@ -328,7 +353,7 @@ Pass global flags before `<command>`. All subcommands also support `-h` and `--h
 
 | Command                                                                                             | Description                                                                                                                                                                                                              |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `podctl apply [stack...]`                                                                           | Reconcile installed stacks when no names are given, or install and reconcile named stacks. Flags: `--no-start`, `--dry-run`, `--rootful`, `--update-mode <delayed\|podman\|none>`.                                       |
+| `podctl apply [stack...]`                                                                           | Reconcile installed stacks when you omit stack names, or install and reconcile named stacks. Flags: `--no-start`, `--dry-run`, `--rootful`, `--update-mode <delayed\|podman\|none>`.                                     |
 | `podctl diff [stack...]`                                                                            | Preview pending file additions, updates, and orphan prunes for installed or named stacks. Accepts the same flags as `apply`.                                                                                             |
 | `podctl remove [--purge-user] <stack>`                                                              | Stop services, remove managed files and drops, reload affected receivers, and remove state. With `--purge-user`, also stop `user@<uid>.service`, disable lingering, and remove non-rootful users via `userdel --remove`. |
 | `podctl sync [--branch main] [--allow-dirty] [--skip-tests] [--rootful] [stack...]`                 | Pull via `git` or `jj`, rebuild `podctl` if Go source changed, and run `apply`.                                                                                                                                          |
@@ -348,12 +373,12 @@ Pass global flags before `<command>`. All subcommands also support `-h` and `--h
 | `podctl secret list [-a\|--all] <stack>`                                                            | Check declared Podman secrets. Pass `-a` or `--all` to also list undeclared secrets in the user's Podman store.                                                                                                          |
 | `podctl secret inspect [--showsecret] <stack> <name>`                                               | Inspect Podman metadata for one secret. Pass `--showsecret` to include the secret value.                                                                                                                                 |
 | `podctl secret set <stack> <name>`                                                                  | Prompt and create or replace a Podman secret.                                                                                                                                                                            |
-| `podctl secret rm <stack> <name...>`                                                                | Delete one or more Podman secrets from a stack user's store.                                                                                                                                                             |
+| `podctl secret rm <stack> <name...>`                                                                | Remove one or more Podman secrets from a stack user's store.                                                                                                                                                             |
 | `podctl volume <ls\|inspect\|create\|rm\|prune\|export\|import> ...`                                | List, inspect, create, remove, prune, export, or import stack volumes (`rm` and `prune` support `-f`/`--force`).                                                                                                         |
-| `podctl image <ls\|inspect\|rm\|history\|pull\|tag\|save\|load\|prune> ...`                         | Manage stack images across users (`images [stack...]` is an alias for `image ls`; `save` and `load` stream archives safely as root).                                                                                     |
+| `podctl image <ls\|inspect\|rm\|history\|pull\|tag\|save\|load\|prune> ...`                         | Manage stack images across users. Use `images [stack...]` as an alias for `image ls`. `save` and `load` stream archives safely as root.                                                                                  |
 | `podctl network <ls\|inspect\|prune> ...`                                                           | List, inspect, or prune Podman networks across stacks (`prune` supports `-f`/`--force`).                                                                                                                                 |
-| `podctl pod <ps\|inspect\|stats\|top> ...`                                                          | List, inspect, monitor, or display running processes for Podman pods across stacks.                                                                                                                                      |
-| `podctl system <df\|prune\|info\|events> ...`                                                       | Inspect disk usage or system info across stacks, stream events for one stack, or prune unused resources (`prune` supports `-a`, `--volumes`, `-f`).                                                                      |
+| `podctl pod <ps\|inspect\|stats\|top> ...`                                                          | List, inspect, monitor, or show running processes for Podman pods across stacks.                                                                                                                                         |
+| `podctl system <df\|prune\|info\|events> ...`                                                       | Inspect disk usage or system info across stacks, or prune unused resources (`prune` supports `-a`, `--volumes`, `-f`). Stream events for one stack (`events` supports `--since` and `--until`).                          |
 | `podctl update check\|run [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [stack...]` | Check or apply delayed SemVer image and Containerfile build updates (`N` from `0` to `36500`, defaults `5m` pull and `15m` build).                                                                                       |
 | `podctl doctor`                                                                                     | Check host commands, Podman 5+, and `/dev/net/tun`.                                                                                                                                                                      |
 | `podctl completion bash`                                                                            | Print the bash tab-completion script to `stdout`.                                                                                                                                                                        |

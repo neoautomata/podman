@@ -332,6 +332,53 @@ func TestSelfBuild(t *testing.T) {
 	}
 }
 
+func TestSelfBuildRejectsInvalidBinPathBeforeRunningGo(t *testing.T) {
+	repoDir := t.TempDir()
+	outDir := t.TempDir()
+
+	realFile := filepath.Join(outDir, "real-podctl")
+	if err := os.WriteFile(realFile, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBin := filepath.Join(outDir, "link-podctl")
+	if err := os.Symlink(realFile, symlinkBin); err != nil {
+		t.Fatal(err)
+	}
+	realSubDir := filepath.Join(outDir, "real-dir")
+	if err := os.MkdirAll(realSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDir := filepath.Join(outDir, "link-dir")
+	if err := os.Symlink(realSubDir, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	badPaths := []struct {
+		name string
+		path string
+	}{
+		{name: "empty", path: ""},
+		{name: "relative", path: "podctl"},
+		{name: "unclean_traversal", path: outDir + "/sub/../podctl"},
+		{name: "trailing_slash", path: outDir + "/podctl/"},
+		{name: "symlink_target", path: symlinkBin},
+		{name: "directory_target", path: realSubDir},
+		{name: "symlink_ancestor", path: filepath.Join(symlinkDir, "podctl")},
+	}
+
+	for _, tc := range badPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &mockVCSRunner{}
+			if err := SelfBuild(context.Background(), r, repoDir, tc.path, false); err == nil {
+				t.Fatalf("SelfBuild(%q) succeeded, expected error", tc.path)
+			}
+			if len(r.calls) != 0 {
+				t.Fatalf("SelfBuild(%q) ran commands before validating binPath: %v", tc.path, r.calls)
+			}
+		})
+	}
+}
+
 func TestSyncJJRejectsMultiParentAndEmptyRevs(t *testing.T) {
 	jjDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {

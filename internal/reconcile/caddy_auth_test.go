@@ -791,30 +791,98 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		}
 	})
 
-	// --- vlogs, vmalert, vmetrics ---
-	for _, sub := range []string{"vlogs", "vmalert", "vmetrics"} {
-		t.Run(sub+"_lan_and_tailnet_no_auth", func(t *testing.T) {
+	// --- vmetrics.home.example.test ---
+	t.Run("vmetrics_ingest_lan_and_tailnet_no_auth", func(t *testing.T) {
+		for _, path := range []string{"/api/v1/write", "/api/v1/import", "/snapshot/create", "/snapshot/delete"} {
 			for _, xff := range []string{testLANIP, testTailnetIP} {
-				resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", xff, "", "")
+				resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, "", "")
 				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("%s xff=%s: got %d, want 200", sub, xff, resp.StatusCode)
+					t.Fatalf("vmetrics path=%s xff=%s: got %d, want 200", path, xff, resp.StatusCode)
 				}
 			}
-		})
-		t.Run(sub+"_external_unauth_redirects", func(t *testing.T) {
-			resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", testExternalIP, "", "")
+		}
+	})
+	t.Run("vmetrics_ingest_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, "/api/v1/write", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("vmetrics external /api/v1/write: got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		}
+	})
+	t.Run("vmetrics_ui_and_admin_require_google_auth_admin_on_all_networks", func(t *testing.T) {
+		for _, path := range []string{"/vmui", "/api/v1/query", "/api/v1/admin/tsdb/delete_series"} {
+			for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+				resp, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, "", "")
+				loc := resp.Header.Get("Location")
+				if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+					t.Fatalf("vmetrics path=%s xff=%s: unauth got %d Location=%q, want 302 to auth", path, xff, resp.StatusCode, loc)
+				}
+				respKid, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, kidJWT, "")
+				if respKid.StatusCode != http.StatusForbidden {
+					t.Fatalf("vmetrics path=%s xff=%s: kid JWT got %d, want 403", path, xff, respKid.StatusCode)
+				}
+				respAdmin, _ := doReq(t, noCertClient, "vmetrics."+testSiteDomain, path, xff, adminJWT, "")
+				if respAdmin.StatusCode != http.StatusOK {
+					t.Fatalf("vmetrics path=%s xff=%s: admin JWT got %d, want 200", path, xff, respAdmin.StatusCode)
+				}
+			}
+		}
+	})
+
+	// --- vlogs.home.example.test ---
+	t.Run("vlogs_ingest_lan_and_tailnet_no_auth", func(t *testing.T) {
+		for _, path := range []string{"/insert/jsonline", "/snapshot/create"} {
+			for _, xff := range []string{testLANIP, testTailnetIP} {
+				resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, path, xff, "", "")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("vlogs path=%s xff=%s: got %d, want 200", path, xff, resp.StatusCode)
+				}
+			}
+		}
+	})
+	t.Run("vlogs_ingest_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, "/insert/jsonline", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("vlogs external /insert/jsonline: got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		}
+	})
+	t.Run("vlogs_ui_requires_google_auth_admin_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, "/select/vmui", xff, "", "")
 			loc := resp.Header.Get("Location")
 			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
-				t.Fatalf("%s: got %d Location=%q, want 302 to auth", sub, resp.StatusCode, loc)
+				t.Fatalf("vlogs xff=%s: unauth got %d Location=%q, want 302 to auth", xff, resp.StatusCode, loc)
 			}
-		})
-		t.Run(sub+"_external_valid_jwt_allowed", func(t *testing.T) {
-			resp, _ := doReq(t, noCertClient, sub+"."+testSiteDomain, "/", testExternalIP, kidJWT, "")
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("%s: got %d, want 200", sub, resp.StatusCode)
+			respKid, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, "/select/vmui", xff, kidJWT, "")
+			if respKid.StatusCode != http.StatusForbidden {
+				t.Fatalf("vlogs xff=%s: kid JWT got %d, want 403", xff, respKid.StatusCode)
 			}
-		})
-	}
+			respAdmin, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, "/select/vmui", xff, adminJWT, "")
+			if respAdmin.StatusCode != http.StatusOK {
+				t.Fatalf("vlogs xff=%s: admin JWT got %d, want 200", xff, respAdmin.StatusCode)
+			}
+		}
+	})
+
+	// --- vmalert.home.example.test ---
+	t.Run("vmalert_requires_google_auth_admin_on_all_networks", func(t *testing.T) {
+		for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+			resp, _ := doReq(t, noCertClient, "vmalert."+testSiteDomain, "/", xff, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("vmalert xff=%s: unauth got %d Location=%q, want 302 to auth", xff, resp.StatusCode, loc)
+			}
+			respKid, _ := doReq(t, noCertClient, "vmalert."+testSiteDomain, "/", xff, kidJWT, "")
+			if respKid.StatusCode != http.StatusForbidden {
+				t.Fatalf("vmalert xff=%s: kid JWT got %d, want 403", xff, respKid.StatusCode)
+			}
+			respAdmin, _ := doReq(t, noCertClient, "vmalert."+testSiteDomain, "/", xff, adminJWT, "")
+			if respAdmin.StatusCode != http.StatusOK {
+				t.Fatalf("vmalert xff=%s: admin JWT got %d, want 200", xff, respAdmin.StatusCode)
+			}
+		}
+	})
 
 	// --- brd.home.example.test (HTTPS) ---
 	t.Run("brd_readonly_lan_and_tailnet_no_auth_and_no_spoofed_webauth_user", func(t *testing.T) {
@@ -833,6 +901,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 					t.Fatalf("path=%s xff=%s: request failed: %v", path, xff, err)
 				}
 				bodyBytes, readErr := io.ReadAll(resp.Body)
+				// Ignore close error after reading the full test response body.
 				_ = resp.Body.Close()
 				if readErr != nil {
 					t.Fatalf("read body: %v", readErr)
@@ -915,32 +984,57 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			return http.ErrUseLastResponse
 		},
 	}
-	t.Run("brd_http_lan_allows_and_strips_webauth_user", func(t *testing.T) {
-		url := fmt.Sprintf("http://brd.%s:%d/img.sha", testSiteDomain, httpPort)
-		req, err := http.NewRequest(http.MethodGet, url, nil)
-		if err != nil {
-			t.Fatalf("new request: %v", err)
+	t.Run("brd_http_lan_allows_epaper_paths_and_strips_webauth_user", func(t *testing.T) {
+		for _, path := range []string{"/img", "/img.sha", "/img2", "/img2.sha"} {
+			url := fmt.Sprintf("http://brd.%s:%d%s", testSiteDomain, httpPort, path)
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatalf("path=%s: new request: %v", path, err)
+			}
+			req.Header.Set("X-Forwarded-For", testLANIP)
+			req.Header.Set("X-WEBAUTH-USER", "spoofed@example.test")
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("path=%s: http request failed: %v", path, err)
+			}
+			bodyBytes, readErr := io.ReadAll(resp.Body)
+			// Ignore close error after reading the full test response body.
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("path=%s: read body: %v", path, readErr)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("path=%s: got %d, want 200", path, resp.StatusCode)
+			}
+			var echo map[string]string
+			if err := json.Unmarshal(bodyBytes, &echo); err != nil {
+				t.Fatalf("path=%s: unmarshal echo: %v", path, err)
+			}
+			if echo["webauth_user"] != "" {
+				t.Fatalf("path=%s: expected X-WEBAUTH-USER stripped on HTTP route, got %q", path, echo["webauth_user"])
+			}
 		}
-		req.Header.Set("X-Forwarded-For", testLANIP)
-		req.Header.Set("X-WEBAUTH-USER", "spoofed@example.test")
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			t.Fatalf("http request failed: %v", err)
-		}
-		bodyBytes, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			t.Fatalf("read body: %v", readErr)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("got %d, want 200", resp.StatusCode)
-		}
-		var echo map[string]string
-		if err := json.Unmarshal(bodyBytes, &echo); err != nil {
-			t.Fatalf("unmarshal echo: %v", err)
-		}
-		if echo["webauth_user"] != "" {
-			t.Fatalf("expected X-WEBAUTH-USER stripped on HTTP route, got %q", echo["webauth_user"])
+	})
+	t.Run("brd_http_lan_redirects_other_paths_to_https", func(t *testing.T) {
+		for _, path := range []string{"/", "/edit", "/update", "/newtoken", "/savetoken"} {
+			url := fmt.Sprintf("http://brd.%s:%d%s", testSiteDomain, httpPort, path)
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatalf("path=%s: new request: %v", path, err)
+			}
+			req.Header.Set("X-Forwarded-For", testLANIP)
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("path=%s: http request failed: %v", path, err)
+			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			// Ignore close error after draining the test response body.
+			_ = resp.Body.Close()
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://brd."+testSiteDomain) {
+				t.Fatalf("path=%s: got %d Location=%q, want 301 to https://brd.%s", path, resp.StatusCode, loc, testSiteDomain)
+			}
 		}
 	})
 	t.Run("brd_http_non_lan_redirects_to_https", func(t *testing.T) {
@@ -955,6 +1049,9 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("xff=%s: http request failed: %v", xff, err)
 			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			// Ignore close error after draining the test response body.
 			_ = resp.Body.Close()
 			loc := resp.Header.Get("Location")
 			if resp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://brd."+testSiteDomain) {
@@ -980,6 +1077,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 					t.Fatalf("path=%s xff=%s: request failed: %v", path, xff, err)
 				}
 				bodyBytes, readErr := io.ReadAll(resp.Body)
+				// Ignore close error after reading the full test response body.
 				_ = resp.Body.Close()
 				if readErr != nil {
 					t.Fatalf("read body: %v", readErr)

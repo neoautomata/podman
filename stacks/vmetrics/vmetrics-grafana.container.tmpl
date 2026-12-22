@@ -26,6 +26,7 @@ Environment=GF_AUTH_PROXY_ENABLED=true
 Environment=GF_AUTH_PROXY_HEADER_NAME=X-WEBAUTH-USER
 Environment=GF_AUTH_PROXY_HEADER_PROPERTY=email
 Environment=GF_AUTH_PROXY_AUTO_SIGN_UP=false
+Environment=GF_AUTH_PROXY_WHITELIST={{.HostVars.gw_tailscale_ip}}
 
 # Health
 HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1

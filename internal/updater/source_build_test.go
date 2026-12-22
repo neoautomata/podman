@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
-	"github.com/podctl/podctl/internal/vcs"
 )
 
 func TestStreamBuildContextTar(t *testing.T) {
@@ -92,10 +92,76 @@ func TestStreamBuildContextTarRejectsReservedContainerfile(t *testing.T) {
 	}
 }
 
+func TestStreamBuildContextTarRejectsChainedSymlinkEscape(t *testing.T) {
+	ctxDir := t.TempDir()
+	subDir := filepath.Join(ctxDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(subDir, "up")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/up/../../etc/passwd", filepath.Join(ctxDir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err := streamBuildContextTar(context.Background(), &buf, ctxDir, []byte("FROM scratch\n"))
+	if err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("expected chained symlink escape error, got %v", err)
+	}
+}
+
+func TestStreamBuildContextTarRejectsFIFOWithoutHanging(t *testing.T) {
+	ctxDir := t.TempDir()
+	fifoPath := filepath.Join(ctxDir, "pipe")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the direct FIFO walk path rejects without hanging.
+	var buf bytes.Buffer
+	err := streamBuildContextTar(context.Background(), &buf, ctxDir, []byte("FROM scratch\n"))
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error from tar stream, got %v", err)
+	}
+
+	// Verify openRegularBuildFile fails fast with O_NONBLOCK when a regular file is swapped with a FIFO.
+	f, _, openErr := openRegularBuildFile(fifoPath, "pipe")
+	if f != nil {
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatalf("close unexpected file: %v", closeErr)
+		}
+	}
+	if openErr == nil || !strings.Contains(openErr.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error from openRegularBuildFile, got %v", openErr)
+	}
+}
+
+func TestResolveSourceRepoContextRejectsParentTraversal(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := &sourceBuildMockRunner{rev: "abcdef123456"}
+
+	traversalRepo := filepath.Join(repo, "sub") + "/.."
+	if _, _, err := resolveSourceRepoContext(context.Background(), runner, traversalRepo, "", "main", false, true); err == nil || !strings.Contains(err.Error(), "parent traversal") {
+		t.Fatalf("expected parent traversal error for repo path, got %v", err)
+	}
+
+	if _, _, err := resolveSourceRepoContext(context.Background(), runner, repo, "sub/..", "main", false, true); err == nil || !strings.Contains(err.Error(), "parent traversal") {
+		t.Fatalf("expected parent traversal error for subdir, got %v", err)
+	}
+}
+
 type sourceBuildMockRunner struct {
 	calls              []string
 	rev                string
-	jjLogOut           string
 	imageID            string
 	receivedTarLen     int
 	stateFiles         map[string][]byte
@@ -123,9 +189,6 @@ func (m *sourceBuildMockRunner) Run(_ context.Context, _ execx.RunOptions, name 
 		case "diff":
 			return execx.Result{}, nil
 		}
-	}
-	if name == "jj" && len(args) > 0 && args[0] == "log" {
-		return execx.Result{Stdout: m.jjLogOut}, nil
 	}
 	return execx.Result{}, nil
 }
@@ -432,31 +495,13 @@ func TestUpdateStackSourceBuildPropagatesTarErrorWithNonZeroPodmanBuild(t *testi
 	}
 }
 
-func TestHeadRevJJ(t *testing.T) {
-	jjDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	runner := &sourceBuildMockRunner{jjLogOut: "jjcommit123456\n"}
-	rev, err := vcs.HeadRev(context.Background(), runner, jjDir)
-	if err != nil {
-		t.Fatalf("HeadRev jj single parent failed: %v", err)
-	}
-	if rev != "jjcommit123456" {
-		t.Fatalf("expected jjcommit123456, got %q", rev)
-	}
-
-	runner.jjLogOut = "jjcommit1\njjcommit2\n"
-	if _, err := vcs.HeadRev(context.Background(), runner, jjDir); err == nil || !strings.Contains(err.Error(), "parents") {
-		t.Fatalf("expected multi-parent error, got %v", err)
-	}
-}
-
 type secretStageMockRunner struct {
-	secrets map[string]string
-	files   map[string][]byte
-	removed []string
+	secrets           map[string]string
+	files             map[string][]byte
+	removed           []string
+	removeErr         error
+	removeHadDeadline bool
+	removeCtxErr      error
 }
 
 func (m *secretStageMockRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
@@ -465,7 +510,7 @@ func (m *secretStageMockRunner) Run(ctx context.Context, opts execx.RunOptions, 
 	return m.RunAsUser(ctx, execx.TargetUser{}, opts, name, args...)
 }
 
-func (m *secretStageMockRunner) RunAsUser(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+func (m *secretStageMockRunner) RunAsUser(ctx context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
 	if name == "podman" && len(args) >= 6 && args[0] == "secret" && args[1] == "inspect" {
 		secName := args[len(args)-1]
 		val, ok := m.secrets[secName]
@@ -477,8 +522,17 @@ func (m *secretStageMockRunner) RunAsUser(_ context.Context, _ execx.TargetUser,
 	if name == "rm" && len(args) > 0 {
 		dst := args[len(args)-1]
 		m.removed = append(m.removed, dst)
+		if _, ok := ctx.Deadline(); ok {
+			m.removeHadDeadline = true
+		}
+		m.removeCtxErr = ctx.Err()
+		if m.removeErr != nil {
+			return execx.Result{ExitCode: 1}, m.removeErr
+		}
 		delete(m.files, dst)
-		_ = os.Remove(dst)
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return execx.Result{ExitCode: 1}, err
+		}
 		return execx.Result{}, nil
 	}
 	if (name == "bash" || name == "sh") && len(args) >= 3 && args[0] == "-c" {
@@ -512,6 +566,8 @@ func TestStageBuildSecrets(t *testing.T) {
 		secrets: map[string]string{"pm_android_keystore_pass": "super-secret"},
 		files:   make(map[string][]byte),
 	}
+	var out bytes.Buffer
+	upd := &Updater{Runner: runner, Out: &out}
 	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: tmp}
 	stateDir := filepath.Join(tmp, "state")
 
@@ -524,7 +580,7 @@ func TestStageBuildSecrets(t *testing.T) {
 		},
 	}
 
-	args, cleanup, err := stageBuildSecrets(context.Background(), runner, user, stateDir, build, map[string]string{
+	args, cleanup, err := upd.stageBuildSecrets(context.Background(), user, stateDir, build, map[string]string{
 		"android_keystore_path": ksPath,
 	})
 	if err != nil {
@@ -552,9 +608,51 @@ func TestStageBuildSecrets(t *testing.T) {
 	if err := os.Symlink(ksPath, linkPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := stageBuildSecrets(context.Background(), runner, user, stateDir, build, map[string]string{
+	if _, _, err := upd.stageBuildSecrets(context.Background(), user, stateDir, build, map[string]string{
 		"android_keystore_path": linkPath,
 	}); err == nil {
 		t.Fatal("expected symlink build secret file to be rejected")
+	}
+
+	// Parent traversal in build secret file path must be rejected before cleaning.
+	traversalPath := filepath.Join(tmp, "sub", "..", "release.keystore")
+	if _, _, err := upd.stageBuildSecrets(context.Background(), user, stateDir, build, map[string]string{
+		"android_keystore_path": tmp + "/sub/../release.keystore",
+	}); err == nil || !strings.Contains(err.Error(), "parent traversal") {
+		t.Fatalf("expected parent traversal error for %s, got %v", traversalPath, err)
+	}
+}
+
+func TestStageBuildSecretsCleanupLogsWarningAndDetachesCancel(t *testing.T) {
+	tmp := t.TempDir()
+	runner := &secretStageMockRunner{
+		secrets:   map[string]string{"sec": "val"},
+		files:     make(map[string][]byte),
+		removeErr: errors.New("rm failed"),
+	}
+	var out bytes.Buffer
+	upd := &Updater{Runner: runner, Out: &out}
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: tmp}
+	stateDir := filepath.Join(tmp, "state")
+	build := config.UpdateBuildSpec{
+		BuildSecrets: []config.UpdateBuildSecretSpec{{ID: "sec_id", Secret: "sec"}},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, cleanup, err := upd.stageBuildSecrets(ctx, user, stateDir, build, nil)
+	if err != nil {
+		t.Fatalf("stageBuildSecrets failed: %v", err)
+	}
+	cancel()
+	cleanup()
+
+	if !runner.removeHadDeadline {
+		t.Fatal("expected cleanup context to carry a timeout deadline")
+	}
+	if runner.removeCtxErr != nil {
+		t.Fatalf("expected cleanup context to detach parent cancellation, got %v", runner.removeCtxErr)
+	}
+	if !strings.Contains(out.String(), "[WARN] Cannot remove staged build secret") {
+		t.Fatalf("expected warning log on cleanup failure, got %q", out.String())
 	}
 }

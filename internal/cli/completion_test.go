@@ -131,10 +131,20 @@ func TestCompletionBashCommand(t *testing.T) {
 				invoke: `COMP_WORDS=(podctl healthcheck ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
 				want:   "run",
 			},
+			{
+				name:   "logs completes service unit stem instead of ContainerName",
+				invoke: `COMP_WORDS=(podctl logs vw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw-ts-unit",
+			},
+			{
+				name:   "exec completes ContainerName instead of unit stem",
+				invoke: `COMP_WORDS=(podctl exec vw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw-ts-custom",
+			},
 		}
 		for _, tc := range bashCases {
 			t.Run(tc.name, func(t *testing.T) {
-				harness := `source "$1"; _podctl_complete_dynamic() { printf 'gw\nvw\n'; }; ` + tc.invoke
+				harness := `source "$1"; _podctl_complete_dynamic() { case "$1" in services) printf 'vw-ts-unit\n' ;; containers) printf 'vw-ts-custom\n' ;; *) printf 'gw\nvw\n' ;; esac; }; ` + tc.invoke
 				out, err := exec.Command(bashBin, "-c", harness, "_", scriptPath).CombinedOutput()
 				if err != nil {
 					t.Fatalf("bash completion harness failed: %v\n%s", err, out)
@@ -217,9 +227,11 @@ units = ["gw-caddy.container"]
 	}{
 		{"stacks", []string{"--config", cfgPath, "__complete", "stacks"}, "gw\nvw\n"},
 		{"containers", []string{"--config", cfgPath, "__complete", "containers", "vw"}, "vw-ts-custom\nvw-vw\n"},
+		{"services", []string{"--config", cfgPath, "__complete", "services", "vw"}, "vw-ts\nvw-vw\n"},
 		{"secrets", []string{"--config", cfgPath, "__complete", "secrets", "vw"}, "vw_admin_token\nvw_ts_authkey\n"},
 		{"volumes", []string{"--config", cfgPath, "__complete", "volumes", "vw"}, "vw-data-custom\n"},
 		{"unknown stack", []string{"--config", cfgPath, "__complete", "containers", "missing"}, ""},
+		{"services unknown stack", []string{"--config", cfgPath, "__complete", "services", "missing"}, ""},
 		{"unknown kind", []string{"--config", cfgPath, "__complete", "bogus"}, ""},
 		{"missing config fails silently", []string{"--config", filepath.Join(repo, "missing.toml"), "__complete", "stacks"}, ""},
 	}

@@ -9,12 +9,17 @@ This stack runs VictoriaMetrics, VictoriaLogs, `vmalert`, Grafana, and a Tailsca
 - `vmetrics-db.container.tmpl`: VictoriaMetrics server (`docker.io/victoriametrics/victoria-metrics:latest`, port `8428`, 10-year retention).
 - `vmetrics-logs.container`: VictoriaLogs server (`docker.io/victoriametrics/victoria-logs:latest`, port `9428`, 31-day retention).
 - `vmetrics-alert.container`: `vmalert` alerting engine (`docker.io/victoriametrics/vmalert:latest`, port `8880`).
-- `vmetrics-grafana.container`: Grafana dashboard server (`docker.io/grafana/grafana:latest`, port `3000`, proxy authentication on `X-WEBAUTH-USER`).
+- `vmetrics-grafana.container.tmpl`: Grafana dashboard server (`docker.io/grafana/grafana:latest`, port `3000`, proxy authentication on `X-WEBAUTH-USER`). It sets `GF_AUTH_PROXY_WHITELIST` from the `gw_tailscale_ip` host variable.
 - `vmetrics-ts-state.volume`, `vmetrics-metrics-data.volume`, `vmetrics-logs-data.volume`, `vmetrics-rules-data.volume`, and `vmetrics-grafana-data.volume`: Persistent storage volumes for Tailscale, time-series metrics, logs, alert rules, and Grafana.
 - `drops/vmetrics.caddy`: Caddy routes for `grafana`, `vlogs`, `vmalert`, and `vmetrics` dropped into `gw`.
 - `drops/vmetrics-links.caddy`: Portal links for `authp/user` (Grafana) and `authp/admin` (Victoria Logs, Victoria Metrics, and VM Alert).
 
-## Host-Only Files
+## Host Variables, Secrets, and Host-Only Files
+
+`podctl apply vmetrics` prompts for:
+
+- `gw_tailscale_ip` (host variable in `/etc/podctl/vars.toml`): Gateway Tailscale IPv4 address used in `GF_AUTH_PROXY_WHITELIST` for Grafana.
+- `vmetrics_ts_authkey` (Podman secret): Tailscale auth key for `vmetrics`.
 
 Place one private file outside this repository before starting `vmetrics`:
 
@@ -24,12 +29,14 @@ Place one private file outside this repository before starting `vmetrics`:
 
 `drops/vmetrics.caddy` protects all four endpoints with `gw` authorization policies:
 
-| Route                     | LAN / Tailscale             | Internet                    | Application Auth                                                                 |
-| ------------------------- | --------------------------- | --------------------------- | -------------------------------------------------------------------------------- |
-| `grafana.{$SITE_DOMAIN}`  | Google auth (`google_auth`) | Google auth (`google_auth`) | Grafana auth proxy (`X-WEBAUTH-USER` from `X-Token-User-Email`, no auto sign-up) |
-| `vlogs.{$SITE_DOMAIN}`    | No Caddy auth               | Google auth (`google_auth`) | None                                                                             |
-| `vmalert.{$SITE_DOMAIN}`  | No Caddy auth               | Google auth (`google_auth`) | None                                                                             |
-| `vmetrics.{$SITE_DOMAIN}` | No Caddy auth               | Google auth (`google_auth`) | None                                                                             |
+| Route                                                                                                                                | LAN / Tailscale (`@localnet`, `@tailnet`) | Internet                          | Application Auth                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `grafana.{$SITE_DOMAIN}`                                                                                                             | Google auth (`google_auth`)               | Google auth (`google_auth`)       | Grafana auth proxy (`X-WEBAUTH-USER` from `X-Token-User-Email`, no auto sign-up, `GF_AUTH_PROXY_WHITELIST`) |
+| `vlogs.{$SITE_DOMAIN}` (`/insert/*`, `/snapshot/*`)                                                                                  | No Caddy auth                             | Google auth (`google_auth_admin`) | None                                                                                                        |
+| `vlogs.{$SITE_DOMAIN}` (other paths)                                                                                                 | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                                                                        |
+| `vmalert.{$SITE_DOMAIN}`                                                                                                             | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                                                                        |
+| `vmetrics.{$SITE_DOMAIN}` (`/api/v1/write`, `/api/v1/import*`, `/write`, `/influx/write`, `/prometheus/api/v1/write`, `/snapshot/*`) | No Caddy auth                             | Google auth (`google_auth_admin`) | None                                                                                                        |
+| `vmetrics.{$SITE_DOMAIN}` (other paths)                                                                                              | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                                                                        |
 
 > [!IMPORTANT]
 > `vmetrics-ts.container` advertises `tag:vmetrics`.
@@ -45,7 +52,7 @@ Stage `vmetrics` before starting it so you can place `scrape-config.yaml` and pr
 sudo podctl apply --no-start vmetrics
 ```
 
-`podctl` prompts for `vmetrics_ts_authkey`, creates user `vmetrics`, and installs units and `gw` drops.
+`podctl` prompts for `vmetrics_ts_authkey` and `gw_tailscale_ip`, creates user `vmetrics`, and installs units and `gw` drops.
 
 Copy `/home/vmetrics/config/scrape-config.yaml` with `vmetrics:vmetrics` ownership, then start the stack:
 
@@ -64,5 +71,5 @@ The drop-in backs up `vmetrics-metrics-data`, `vmetrics-logs-data`, `vmetrics-ru
 It excludes live `grafana.db*` files and runs an online SQLite backup of `grafana.db` to `/var/local/podctl-backups/vmetrics` with 10-day retention.
 
 > [!NOTE]
-> `vmetrics-grafana.container` mounts `vmetrics-grafana-data.volume` with `:Z`.
+> `vmetrics-grafana.container.tmpl` mounts `vmetrics-grafana-data.volume` with `:Z`.
 > If SELinux is in `enforcing` mode on the host, the host `sqlite3` backup hook may require SELinux policy access to read the `:Z`-labeled database file.

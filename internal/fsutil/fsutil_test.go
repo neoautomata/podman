@@ -172,6 +172,67 @@ func TestReadFileNoFollowLimited(t *testing.T) {
 	}
 }
 
+func TestReadRegularFileLimited(t *testing.T) {
+	tmp := t.TempDir()
+	regPath := filepath.Join(tmp, "data.txt")
+	if err := os.WriteFile(regPath, []byte("abcdef"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular file normal read and exact size-limit read.
+	data, err := ReadRegularFileLimited(regPath, 10)
+	if err != nil || string(data) != "abcdef" {
+		t.Fatalf("normal read: data=%q err=%v", data, err)
+	}
+	data, err = ReadRegularFileLimited(regPath, 6)
+	if err != nil || string(data) != "abcdef" {
+		t.Fatalf("exact limit read: data=%q err=%v", data, err)
+	}
+
+	// Symlink to regular file is followed and read.
+	sym := filepath.Join(tmp, "sym.txt")
+	if err := os.Symlink(regPath, sym); err != nil {
+		t.Fatal(err)
+	}
+	data, err = ReadRegularFileLimited(sym, 10)
+	if err != nil || string(data) != "abcdef" {
+		t.Fatalf("symlink read: data=%q err=%v", data, err)
+	}
+
+	// Missing file returns os.ErrNotExist.
+	if _, err := ReadRegularFileLimited(filepath.Join(tmp, "missing.txt"), 10); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist, got %v", err)
+	}
+
+	// Oversized file fails with ErrFileTooLarge.
+	if _, err := ReadRegularFileLimited(regPath, 5); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge, got %v", err)
+	}
+
+	// Negative limit fails.
+	if _, err := ReadRegularFileLimited(regPath, -1); err == nil {
+		t.Fatal("expected error for negative maxBytes")
+	}
+
+	// Directory target fails.
+	dirPath := filepath.Join(tmp, "subdir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularFileLimited(dirPath, 10); err == nil {
+		t.Fatal("expected error reading directory")
+	}
+
+	// FIFO target fails without blocking.
+	fifo := filepath.Join(tmp, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularFileLimited(fifo, 10); err == nil {
+		t.Fatal("expected error reading FIFO")
+	}
+}
+
 func TestWriteFileAtomic(t *testing.T) {
 	tmp := t.TempDir()
 	dst := filepath.Join(tmp, "sub", "test.conf")
@@ -305,29 +366,5 @@ func TestWriteAndRemoveFileAsUser(t *testing.T) {
 	}
 	if err := RemoveFileAsUser(context.Background(), runner, nonRoot, fifo); err == nil {
 		t.Fatal("expected RemoveFileAsUser to reject FIFO")
-	}
-}
-
-func TestSHA256Hex(t *testing.T) {
-	cases := []struct {
-		name string
-		in   []byte
-		want string
-	}{
-		{
-			name: "empty",
-			in:   nil,
-			want: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		},
-		{
-			name: "abc vector",
-			in:   []byte("abc"),
-			want: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-		},
-	}
-	for _, tc := range cases {
-		if got := SHA256Hex(tc.in); got != tc.want {
-			t.Errorf("%s: SHA256Hex(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
-		}
 	}
 }

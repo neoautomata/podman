@@ -355,7 +355,7 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 		t.Fatalf("unexpected single-container journalctl call:\ngot:  %s\nwant: %s", got, wantOne)
 	}
 
-	for _, badContainer := range []string{"-u", "--unit=evil", "a/b", "foo bar"} {
+	for _, badContainer := range []string{"-u", "--unit=evil", "a/b", "foo bar", "foo\x00bar"} {
 		if err := m.Logs(context.Background(), st, badContainer, false, 10, "", &out, &errBuf); err == nil {
 			t.Fatalf("expected error for invalid container name %q", badContainer)
 		}
@@ -396,13 +396,13 @@ func TestExecPassesInteractiveFlagWhenStdinProvided(t *testing.T) {
 		t.Fatal("expected error for empty exec command")
 	}
 
-	for _, badContainer := range []string{"", "-u", "--privileged", "a/b", "foo bar"} {
+	for _, badContainer := range []string{"", "-u", "--privileged", "a/b", "foo bar", "foo\x00bar"} {
 		if err := m.Exec(context.Background(), st, badContainer, []string{"id"}, ExecOptions{}, nil, &out, &errBuf); err == nil {
 			t.Fatalf("expected error for invalid container name %q", badContainer)
 		}
 	}
 
-	for _, badUser := range []string{"-u", "--privileged", "root/wheel", "bad user", ":", "1883:", ":1883", "a:b:c"} {
+	for _, badUser := range []string{"-u", "--privileged", "root/wheel", "bad user", "u\x001", ":", "1883:", ":1883", "a:b:c"} {
 		if err := m.Exec(context.Background(), st, "vw-vw", []string{"id"}, ExecOptions{User: badUser}, nil, &out, &errBuf); err == nil {
 			t.Fatalf("expected error for invalid container user %q", badUser)
 		}
@@ -463,7 +463,9 @@ func TestSecretListAndSet(t *testing.T) {
 		r := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
 				if opts.Stdout != nil {
-					_, _ = fmt.Fprintf(opts.Stdout, "[{\"Args\":%q}]\n", strings.Join(args, " "))
+					if _, err := fmt.Fprintf(opts.Stdout, "[{\"Args\":%q}]\n", strings.Join(args, " ")); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			},
@@ -567,7 +569,7 @@ func TestVolumeExportHardening(t *testing.T) {
 		}
 		m := newTestManager(t, &mockFleetRunner{})
 
-		for _, badVol := range []string{"", "-flag", "--output=x", "a/b"} {
+		for _, badVol := range []string{"", "-flag", "--output=x", "a/b", "vol\x00name"} {
 			if err := m.VolumeExport(context.Background(), st, badVol, filepath.Join(dir, "out.tar")); err == nil {
 				t.Fatalf("expected error for volume name %q", badVol)
 			}
@@ -814,4 +816,51 @@ func TestImagePruneAcrossStacks(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
+}
+
+func TestNonRootfulUserValidation(t *testing.T) {
+	cases := []struct {
+		name       string
+		passwdLine string
+		wantSubstr string
+	}{
+		{
+			name:       "UID 0 rejected for non-rootful stack",
+			passwdLine: "evil:x:0:0::/home/evil:/usr/sbin/nologin\n",
+			wantSubstr: "UID 0",
+		},
+		{
+			name:       "relative home rejected for non-rootful stack",
+			passwdLine: "evil:x:1005:1005::home/evil:/usr/sbin/nologin\n",
+			wantSubstr: "home",
+		},
+		{
+			name:       "slash home rejected for non-rootful stack",
+			passwdLine: "evil:x:1005:1005::/:/usr/sbin/nologin\n",
+			wantSubstr: "home",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &mockFleetRunner{
+				runFn: func(_ context.Context, _ execx.RunOptions, name string, _ ...string) (execx.Result, error) {
+					if name == "getent" {
+						return execx.Result{Stdout: tc.passwdLine}, nil
+					}
+					return execx.Result{}, nil
+				},
+			}
+			m := newTestManager(t, r)
+			st := &config.Stack{Name: "evil", User: "evil", PrimaryUnit: "evil.service"}
+			stacks := map[string]*config.Stack{"evil": st}
+
+			if _, err := m.PS(context.Background(), stacks, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSubstr)) {
+				t.Fatalf("resolveTargets via PS error = %v, want substring %q", err, tc.wantSubstr)
+			}
+			if err := m.Control(context.Background(), st, "restart"); err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSubstr)) {
+				t.Fatalf("lookupStackUser via Control error = %v, want substring %q", err, tc.wantSubstr)
+			}
+		})
+	}
 }

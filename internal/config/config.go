@@ -13,10 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
 	"github.com/podctl/podctl/internal/fsutil"
+	"github.com/podctl/podctl/internal/gomod"
 )
 
 const (
@@ -28,6 +30,8 @@ const (
 	DefaultBackupBaseDir = "/var/local/podctl-backups"
 	// MaxMinAgeDays caps update.min_age_days at 100 years to prevent time.Duration overflow.
 	MaxMinAgeDays = 36500
+
+	maxConfigFileBytes = 1 << 20
 )
 
 var (
@@ -36,7 +40,6 @@ var (
 	validSlotRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	validSecretRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	validBuildArgRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	validGoModuleRe  = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
 	validSubsystemRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
@@ -274,13 +277,11 @@ func validateHostConfig(cfg HostConfig) error {
 		{"restic_config_path", cfg.ResticConfigPath},
 	}
 	for _, f := range fields {
-		if strings.ContainsAny(f.value, "\n\r\x00") {
-			return fmt.Errorf("host config %s contains a control character", f.name)
+		if f.value == "" {
+			continue
 		}
-	}
-	if cfg.ResticConfigPath != "" {
-		if err := validateAbsoluteCleanPath(cfg.ResticConfigPath); err != nil {
-			return fmt.Errorf("host config restic_config_path: %w", err)
+		if err := validateAbsoluteCleanPath(f.value); err != nil {
+			return fmt.Errorf("host config %s: %w", f.name, err)
 		}
 	}
 	return nil
@@ -294,7 +295,7 @@ func LoadHostConfig(path string) (HostConfig, error) {
 		BinPath:       DefaultBinPath,
 		ResticConfDir: DefaultResticConfDir,
 	}
-	data, err := os.ReadFile(path)
+	data, err := fsutil.ReadRegularFileLimited(path, maxConfigFileBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return cfg, nil
@@ -319,17 +320,13 @@ func LoadHostConfig(path string) (HostConfig, error) {
 	}
 	if cfg.ResticConfDir == "" {
 		cfg.ResticConfDir = DefaultResticConfDir
-	} else {
-		cfg.ResticConfDir = filepath.Clean(cfg.ResticConfDir)
-	}
-	if cfg.ResticConfigPath != "" {
-		if err := validateAbsoluteCleanPath(cfg.ResticConfigPath); err != nil {
-			return cfg, fmt.Errorf("host config restic_config_path: %w", err)
-		}
-		cfg.ResticConfigPath = filepath.Clean(cfg.ResticConfigPath)
 	}
 	if err := validateHostConfig(cfg); err != nil {
 		return cfg, err
+	}
+	cfg.ResticConfDir = filepath.Clean(cfg.ResticConfDir)
+	if cfg.ResticConfigPath != "" {
+		cfg.ResticConfigPath = filepath.Clean(cfg.ResticConfigPath)
 	}
 	return cfg, nil
 }
@@ -340,12 +337,12 @@ func LoadHostVars(path string) (HostVars, error) {
 		Global: make(map[string]string),
 		Stacks: make(map[string]map[string]string),
 	}
-	data, err := os.ReadFile(path)
+	data, _, exists, err := fsutil.ReadFileNoFollowLimited(path, maxConfigFileBytes)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return hv, nil
-		}
 		return hv, fmt.Errorf("read host vars %s: %w", path, err)
+	}
+	if !exists {
+		return hv, nil
 	}
 	meta, err := toml.Decode(string(data), &hv)
 	if err != nil {
@@ -402,7 +399,7 @@ func (hv *HostVars) Set(stackName, key, val string) {
 // LoadStack reads and validates one stack.toml manifest.
 func LoadStack(stackDir string) (*Stack, error) {
 	manifestPath := filepath.Join(stackDir, "stack.toml")
-	data, err := os.ReadFile(manifestPath)
+	data, err := fsutil.ReadRegularFileLimited(manifestPath, maxConfigFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read stack manifest %s: %w", manifestPath, err)
 	}
@@ -657,6 +654,12 @@ func (s *Stack) Validate() error {
 		if img.Repo == "" || img.LocalImage == "" || img.TagPattern == "" || img.Service == "" {
 			return errors.New("update.images entries require repo, local_image, tag_pattern, and service")
 		}
+		if err := validateImageRef(img.Repo); err != nil {
+			return fmt.Errorf("update.images repo: %w", err)
+		}
+		if err := validateImageRef(img.LocalImage); err != nil {
+			return fmt.Errorf("update.images %s local_image: %w", img.Repo, err)
+		}
 		if err := validateUnitName(img.Service); err != nil {
 			return fmt.Errorf("update.images %s service: %w", img.Repo, err)
 		}
@@ -723,6 +726,9 @@ func (s *Stack) validateUpdateBuilds() error {
 		if b.Containerfile == "" || b.LocalImage == "" || b.Service == "" {
 			return errors.New("update.builds entries require containerfile, local_image, and service")
 		}
+		if err := validateImageRef(b.LocalImage); err != nil {
+			return fmt.Errorf("update.builds local_image: %w", err)
+		}
 		if err := validateUnitName(b.Containerfile); err != nil {
 			return fmt.Errorf("update.builds %s containerfile: %w", b.LocalImage, err)
 		}
@@ -779,6 +785,9 @@ func (s *Stack) validateUpdateBuilds() error {
 			if b.BaseImage.Repo == "" || b.BaseImage.TagPattern == "" || b.BaseImage.BuildArg == "" {
 				return fmt.Errorf("update.builds %s base_image requires repo, tag_pattern, and build_arg", b.LocalImage)
 			}
+			if err := validateImageRef(b.BaseImage.Repo); err != nil {
+				return fmt.Errorf("update.builds %s base_image repo: %w", b.LocalImage, err)
+			}
 			if !validBuildArgRe.MatchString(b.BaseImage.BuildArg) {
 				return fmt.Errorf("update.builds %s invalid build_arg %q", b.LocalImage, b.BaseImage.BuildArg)
 			}
@@ -791,8 +800,8 @@ func (s *Stack) validateUpdateBuilds() error {
 			if m.Module == "" || m.BuildArg == "" {
 				return fmt.Errorf("update.builds %s go_modules entries require module and build_arg", b.LocalImage)
 			}
-			if strings.HasPrefix(m.Module, "/") || strings.HasSuffix(m.Module, "/") || strings.Contains(m.Module, "..") || !strings.Contains(m.Module, "/") || !validGoModuleRe.MatchString(m.Module) {
-				return fmt.Errorf("update.builds %s invalid go module %q", b.LocalImage, m.Module)
+			if err := gomod.ValidateModulePath(m.Module); err != nil {
+				return fmt.Errorf("update.builds %s invalid go module %q: %w", b.LocalImage, m.Module, err)
 			}
 			if !validBuildArgRe.MatchString(m.BuildArg) {
 				return fmt.Errorf("update.builds %s invalid build_arg %q", b.LocalImage, m.BuildArg)
@@ -1307,6 +1316,19 @@ func hasControlChars(s string) bool {
 		}
 	}
 	return false
+}
+
+func validateImageRef(ref string) error {
+	if ref == "" {
+		return errors.New("image reference cannot be empty")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("image reference must not start with '-': %q", ref)
+	}
+	if hasControlChars(ref) || strings.ContainsFunc(ref, unicode.IsSpace) {
+		return fmt.Errorf("image reference must not contain whitespace or control characters: %q", ref)
+	}
+	return nil
 }
 
 func validateAbsoluteCleanPath(p string) error {

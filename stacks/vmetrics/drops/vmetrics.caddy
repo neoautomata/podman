@@ -11,35 +11,38 @@ handle @grafana {
 handle @vlogs {
 	import named_matchers
 
+	@vlogs_ingest {
+		path /insert/* /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
+	}
+
 	handle @external {
-		authorize with google_auth
+		authorize with google_auth_admin
 		reverse_proxy {
 			import ts_upstream vmetrics 9428
 		}
 	}
 
 	handle {
-		reverse_proxy {
-			import ts_upstream vmetrics 9428
+		handle @vlogs_ingest {
+			reverse_proxy {
+				import ts_upstream vmetrics 9428
+			}
+		}
+
+		handle {
+			authorize with google_auth_admin
+			reverse_proxy {
+				import ts_upstream vmetrics 9428
+			}
 		}
 	}
 }
 
 @vmalert host vmalert.{$SITE_DOMAIN}
 handle @vmalert {
-	import named_matchers
-
-	handle @external {
-		authorize with google_auth
-		reverse_proxy {
-			import ts_upstream vmetrics 8880
-		}
-	}
-
-	handle {
-		reverse_proxy {
-			import ts_upstream vmetrics 8880
-		}
+	authorize with google_auth_admin
+	reverse_proxy {
+		import ts_upstream vmetrics 8880
 	}
 }
 
@@ -47,16 +50,29 @@ handle @vmalert {
 handle @vmetrics {
 	import named_matchers
 
+	@vmetrics_ingest {
+		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
+	}
+
 	handle @external {
-		authorize with google_auth
+		authorize with google_auth_admin
 		reverse_proxy {
 			import ts_upstream vmetrics 8428
 		}
 	}
 
 	handle {
-		reverse_proxy {
-			import ts_upstream vmetrics 8428
+		handle @vmetrics_ingest {
+			reverse_proxy {
+				import ts_upstream vmetrics 8428
+			}
+		}
+
+		handle {
+			authorize with google_auth_admin
+			reverse_proxy {
+				import ts_upstream vmetrics 8428
+			}
 		}
 	}
 }

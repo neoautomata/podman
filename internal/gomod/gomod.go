@@ -23,8 +23,9 @@ const (
 )
 
 var (
-	validModuleRe = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
-	stableTagRe   = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+	validModuleRe     = regexp.MustCompile(`^[A-Za-z0-9._~/-]+$`)
+	stableTagRe       = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+	defaultHTTPClient = newDefaultHTTPClient()
 )
 
 // Candidate represents an eligible Go module release.
@@ -49,12 +50,16 @@ type Client struct {
 // NewClient returns a Client configured for proxy.golang.org.
 func NewClient() *Client {
 	return &Client{
-		HTTPClient: &http.Client{
-			Timeout:       30 * time.Second,
-			CheckRedirect: checkProxyRedirect,
-		},
+		HTTPClient:           newDefaultHTTPClient(),
 		BaseURL:              defaultProxyBaseURL,
 		MaxVersionsToInspect: defaultMaxVersionsCheck,
+	}
+}
+
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: checkProxyRedirect,
 	}
 }
 
@@ -182,7 +187,7 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return NewClient().HTTPClient
+	return defaultHTTPClient
 }
 
 func (c *Client) listVersions(ctx context.Context, escapedModule string) ([]string, error) {

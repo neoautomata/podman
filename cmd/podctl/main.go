@@ -12,8 +12,14 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
+	// Restore default signal handling after the first signal so a second signal terminates immediately.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 
 	app := cli.NewDefaultApp()
-	os.Exit(app.Run(ctx, os.Args[1:]))
+	code := app.Run(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
 }

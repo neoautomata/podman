@@ -789,6 +789,9 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 				break
 			}
 		}
+		if a.Prompter == nil {
+			return errors.New("secret set requires an interactive prompter")
+		}
 		val, err := a.Prompter.Prompt(ctx, secretName, sensitive)
 		if err != nil {
 			return err
@@ -915,6 +918,10 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 				errs = append(errs, fmt.Errorf("user %s for stack %s does not exist", st.User, st.Name))
 				continue
 			}
+			if err := sysuser.ValidateNonRootfulUser(user); err != nil {
+				errs = append(errs, fmt.Errorf("stack %s: %w", st.Name, err))
+				continue
+			}
 		}
 		stackVars := make(map[string]string, len(st.HostVars))
 		for _, hv := range st.HostVars {
@@ -935,15 +942,37 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 		}
 	}
 
-	if jsonOut {
-		if err := writeJSON(a.Stdout, allResults); err != nil {
-			return err
-		}
+	if err := a.outputUpdate(allResults, jsonOut); err != nil {
+		return err
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
 	return nil
+}
+
+func (a *App) outputUpdate(results []updater.Result, jsonOut bool) error {
+	if jsonOut {
+		return writeJSON(a.Stdout, results)
+	}
+	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
+	ew := &errWriter{w: tw}
+	ew.println("STACK\tSERVICE\tACTION\tTARGET\tNEWER_MAJOR")
+	for _, r := range results {
+		target := r.TargetTag
+		if target == "" {
+			target = "-"
+		}
+		major := r.NewerMajorTag
+		if major == "" {
+			major = "-"
+		}
+		ew.printf("%s\t%s\t%s\t%s\t%s\n", r.Stack, r.Service, r.Action, target, major)
+	}
+	if ew.err != nil {
+		return ew.err
+	}
+	return tw.Flush()
 }
 
 func (a *App) outputReport(report reconcile.Report, jsonOut bool) error {

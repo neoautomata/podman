@@ -183,6 +183,40 @@ func ReadFileNoFollowLimited(path string, maxBytes int64) ([]byte, fs.FileMode, 
 	return data, info.Mode().Perm(), true, nil
 }
 
+// ReadRegularFileLimited reads a regular file, follows symlinks, and enforces maxBytes.
+func ReadRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("maxBytes must be non-negative: %d", maxBytes)
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		// Ignore close error on a read-only descriptor because the read result is complete.
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("target path must be a regular file: %s", path)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s (%d byte limit): %w", path, maxBytes, ErrFileTooLarge)
+	}
+	return data, nil
+}
+
 // SHA256Hex returns the lowercase hexadecimal SHA-256 digest of data.
 func SHA256Hex(data []byte) string {
 	sum := sha256.Sum256(data)

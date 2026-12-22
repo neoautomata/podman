@@ -198,9 +198,9 @@ _podctl_completions() {
         stacks="$(_podctl_complete_dynamic stacks)"
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
       elif [[ ${#pos[@]} -eq 1 ]]; then
-        local ctrs=""
-        ctrs="$(_podctl_complete_dynamic containers "${pos[0]}")"
-        mapfile -t COMPREPLY < <(compgen -W "$ctrs" -- "$cur")
+        local svcs=""
+        svcs="$(_podctl_complete_dynamic services "${pos[0]}")"
+        mapfile -t COMPREPLY < <(compgen -W "$svcs" -- "$cur")
       fi
       ;;
     exec)
@@ -532,6 +532,15 @@ func (a *App) runDynamicCompleteCmd(args []string, hostCfg config.HostConfig) er
 			return nil
 		}
 		items = stackContainerNames(st)
+	case "services":
+		if len(args) < 2 {
+			return nil
+		}
+		st, ok := stacks[args[1]]
+		if !ok {
+			return nil
+		}
+		items = stackServiceNames(st)
 	case "secrets":
 		if len(args) < 2 {
 			return nil
@@ -563,6 +572,23 @@ func (a *App) runDynamicCompleteCmd(args []string, hostCfg config.HostConfig) er
 		}
 	}
 	return nil
+}
+
+func stackServiceNames(st *config.Stack) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, u := range st.Units {
+		trimmed := strings.TrimSuffix(u, ".tmpl")
+		if !strings.HasSuffix(trimmed, ".container") {
+			continue
+		}
+		name := strings.TrimSuffix(trimmed, ".container")
+		if _, exists := seen[name]; !exists {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func stackContainerNames(st *config.Stack) []string {

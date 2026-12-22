@@ -15,8 +15,8 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `phon
 ## Components
 
 - `pm.pod`: Shared pod namespace for `pm-ts` and `pm-pm`.
-- `pm-ts.container`: Tailscale sidecar (`TS_HOSTNAME=pm`, health check on `127.0.0.1:9002`).
-- `pm-pm.container.tmpl`: PhoneMon server built from `pm-server.containerfile` (`0.0.0.0:8080`, SQLite DB at `/data/phonemon.db`). It sets `PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,<gw_tailscale_ip>/32` from the `gw_tailscale_ip` host variable and runs a `/healthz` SQLite liveness healthcheck (`HealthOnFailure=kill`).
+- `pm-ts.container`: Tailscale sidecar (`TS_HOSTNAME=pm`, `tag:pm`, `TS_AUTH_ONCE=true`, health check on `127.0.0.1:9002`). It reads `pm_ts_authkey` via `TS_AUTHKEY=file:/run/secrets/pm_ts_authkey`.
+- `pm-pm.container.tmpl`: PhoneMon server built from `pm-server.containerfile` (`0.0.0.0:8080`, SQLite DB at `/data/phonemon.db`). The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`. It sets `PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,<gw_tailscale_ip>/32` from `gw_tailscale_ip` and checks `/healthz` (`HealthOnFailure=kill`).
 - `pm-data.volume` and `pm-ts-state.volume`: Persistent storage volumes for SQLite data and Tailscale state.
 - `drops/pm.caddy.tmpl`: Caddy route template for `pm.{$SITE_DOMAIN}`, rendered into `pm.caddy` and dropped into `gw`.
 - `drops/pm-links.caddy`: Portal link for role `authp/parent`.
@@ -61,20 +61,19 @@ Web interface requests require `google_auth_parent` (`authp/parent` or `authp/ad
 Stage the user, host variable, secret, and Quadlet units first:
 
 ```bash
-podctl apply --no-start pm
+sudo podctl apply --no-start pm
 ```
 
 Build the initial `localhost/phonemon-server:latest` image from your local checkout:
 
 ```bash
-podctl update run pm
+sudo podctl update run pm
 ```
 
-Start the pod and reload `gw`:
+Start the pod and reload `gw` automatically:
 
 ```bash
-podctl apply pm
-podctl exec gw gw-caddy -- caddy reload --config /etc/caddy/Caddyfile
+sudo podctl apply pm
 ```
 
 ## Updating PhoneMon
@@ -82,17 +81,20 @@ podctl exec gw gw-caddy -- caddy reload --config /etc/caddy/Caddyfile
 Pull and rebuild immediately when new commits exist in `phone_mon`:
 
 ```bash
-podctl update run pm
+sudo podctl update run pm
 ```
 
-`podctl` pulls the `main` branch, streams the `phone_mon` repository and `pm-server.containerfile` to `podman build` (passing `BUILD_VERSION`, `SOURCE_COMMIT`, and build secrets), builds the server, Linux/Windows desktop binaries, and signed Android APK into `/opt/phonemon/updates`, and restarts `pm-pm.service`.
+`podctl` pulls the `main` branch and streams `phone_mon` and `pm-server.containerfile` to `podman build` with `BUILD_VERSION`, `SOURCE_COMMIT`, and build secrets.
+The build packages the server, desktop binaries, and signed Android APK into `/opt/phonemon/updates`.
+`podctl` then restarts `pm-pm.service`.
 If restart fails, `podctl` restores the previous image tag.
 
 ## Backups
 
 When `restic-ops` is present, `podctl` writes `/etc/restic/conf.d/podctl-pm.toml`.
 The drop-in backs up `pm-data`, `pm-ts-state`, and `/var/local/podctl-backups/pm`, while excluding live `phonemon.db*` files (`phonemon.db`, `phonemon.db-wal`, `phonemon.db-shm`).
-Because `phone_mon` uses SQLite WAL mode, `restic-ops` runs an online `sqlite3 .backup` snapshot to `/var/local/podctl-backups/pm` with 10-day retention and requires symlink-free paths for both `source_db` and `backup_dir`.
+Because `phone_mon` uses SQLite WAL mode, `restic-ops` runs an online `sqlite3 .backup` snapshot to `/var/local/podctl-backups/pm` with 10-day retention.
+Both `source_db` and `backup_dir` require symlink-free paths.
 
 > [!NOTE]
 > `pm-pm.container.tmpl` mounts `pm-data.volume` with `:Z`.

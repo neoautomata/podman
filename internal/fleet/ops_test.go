@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/podctl/podctl/internal/config"
@@ -110,7 +111,9 @@ func TestSystemPruneInfoAndEvents(t *testing.T) {
 				return execx.Result{Stdout: `{"version":{"Version":"5.3.0"},"store":{"graphDriverName":"overlay"},"host":{"cgroupVersion":"v2","security":{"rootless":true}}}`}, nil
 			case "events":
 				if opts.Stdout != nil {
-					_, _ = io.WriteString(opts.Stdout, `{"Type":"container","Status":"start"}`+"\n")
+					if _, err := io.WriteString(opts.Stdout, `{"Type":"container","Status":"start"}`+"\n"); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			}
@@ -191,7 +194,9 @@ func TestImageListOperationsSaveAndLoad(t *testing.T) {
 				switch args[1] {
 				case "save":
 					if opts.Stdout != nil {
-						_, _ = opts.Stdout.Write([]byte("IMAGE-TAR-PAYLOAD"))
+						if _, err := opts.Stdout.Write([]byte("IMAGE-TAR-PAYLOAD")); err != nil {
+							return execx.Result{}, err
+						}
 					}
 				case "load":
 					if opts.Stdin != nil {
@@ -202,11 +207,15 @@ func TestImageListOperationsSaveAndLoad(t *testing.T) {
 						loadedBytes = data
 					}
 					if opts.Stdout != nil {
-						_, _ = io.WriteString(opts.Stdout, "Loaded image: localhost/test:1\n")
+						if _, err := io.WriteString(opts.Stdout, "Loaded image: localhost/test:1\n"); err != nil {
+							return execx.Result{}, err
+						}
 					}
 				case "inspect", "history", "pull", "rm":
 					if opts.Stdout != nil {
-						_, _ = io.WriteString(opts.Stdout, "ok\n")
+						if _, err := io.WriteString(opts.Stdout, "ok\n"); err != nil {
+							return execx.Result{}, err
+						}
 					}
 				}
 			}
@@ -243,7 +252,8 @@ func TestImageListOperationsSaveAndLoad(t *testing.T) {
 		t.Fatalf("ImageTag failed: %v", err)
 	}
 
-	// Save writes atomically with 0600 mode and streams from stdout; Load streams via stdin.
+	// Save writes atomically with 0600 mode and streams from stdout.
+	// Load streams archive bytes over stdin.
 	dir := t.TempDir()
 	tarPath := filepath.Join(dir, "img.tar")
 	if err := m.ImageSave(context.Background(), stacks["vw"], "localhost/app:1", tarPath); err != nil {
@@ -324,7 +334,9 @@ func TestVolumeNetworkPodAndSecretOperations(t *testing.T) {
 				}
 			}
 			if opts.Stdout != nil {
-				_, _ = io.WriteString(opts.Stdout, "ok\n")
+				if _, err := io.WriteString(opts.Stdout, "ok\n"); err != nil {
+					return execx.Result{}, err
+				}
 			}
 			return execx.Result{}, nil
 		},
@@ -415,6 +427,22 @@ func TestVolumeNetworkPodAndSecretOperations(t *testing.T) {
 	if err := m.SecretRemove(context.Background(), stacks["vw"], []string{"../bad"}); err == nil {
 		t.Fatal("expected error for invalid secret name")
 	}
+
+	joinedCalls := strings.Join(r.calls, "\n")
+	for _, want := range []string{
+		"[vw] podman volume inspect -- vw-data",
+		"[vw] podman volume create -- vw-extra",
+		"[vw] podman volume rm --force -- vw-extra",
+		"[vw] podman network inspect -- vw-internal",
+		"[vw] podman pod inspect -- vw-pod",
+		"[vw] podman pod stats",
+		"[vw] podman pod top -- vw-pod -eo pid,comm",
+		"[vw] podman secret rm -- orphan_a orphan_b",
+	} {
+		if !strings.Contains(joinedCalls, want) {
+			t.Fatalf("missing expected call %q in:\n%s", want, joinedCalls)
+		}
+	}
 }
 
 func TestContainerOperations(t *testing.T) {
@@ -428,7 +456,9 @@ func TestContainerOperations(t *testing.T) {
 				return execx.Result{Stdout: `[{"id":"1111222233334444","name":"vw-vw","cpu_percent":"0.42%","mem_usage":"32MiB / 4GiB","mem_percent":"0.8%","net_io":"10kB / 20kB","block_io":"0B / 0B","pids":"8"}]`}, nil
 			}
 			if opts.Stdout != nil {
-				_, _ = io.WriteString(opts.Stdout, "ok\n")
+				if _, err := io.WriteString(opts.Stdout, "ok\n"); err != nil {
+					return execx.Result{}, err
+				}
 			}
 			return execx.Result{}, nil
 		},
@@ -569,7 +599,10 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read tar header: %v", err)
 		}
-		body, _ := io.ReadAll(tr)
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read tar body: %v", err)
+		}
 		if hdr.Name != "custom.conf" || string(body) != "port=8080\n" {
 			t.Fatalf("unexpected tar entry: name=%q body=%q", hdr.Name, body)
 		}
@@ -586,7 +619,9 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		r := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
 				if opts.Stdout != nil {
-					_, _ = opts.Stdout.Write(tarData)
+					if _, err := opts.Stdout.Write(tarData); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			},
@@ -602,6 +637,36 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		}
 	})
 
+	t.Run("multi-entry archive to single file destination returns error", func(t *testing.T) {
+		multiTar := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "first.txt", typeflag: tar.TypeReg, body: "one\n"},
+			{name: "second.txt", typeflag: tar.TypeReg, body: "two\n"},
+		})
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(multiTar); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstFile := filepath.Join(t.TempDir(), "single-target")
+		err := newTestManager(t, r).ContainerCopy(context.Background(), st, "vw-vw:/data", dstFile, nil, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "multi-entry archive requires a directory destination") {
+			t.Fatalf("expected multi-entry destination error, got %v", err)
+		}
+		if _, statErr := os.Lstat(dstFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected destination file to remain absent on error, statErr=%v", statErr)
+		}
+	})
+
 	t.Run("container directory to host rejects path traversal and symlink escape", func(t *testing.T) {
 		badTraversal := makeTestTar(t, []struct {
 			name     string
@@ -613,7 +678,9 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		rBad := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
 				if opts.Stdout != nil {
-					_, _ = opts.Stdout.Write(badTraversal)
+					if _, err := opts.Stdout.Write(badTraversal); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			},
@@ -632,7 +699,9 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		rSym := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
 				if opts.Stdout != nil {
-					_, _ = opts.Stdout.Write(badSymlink)
+					if _, err := opts.Stdout.Write(badSymlink); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			},
@@ -640,9 +709,146 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		if err := newTestManager(t, rSym).ContainerCopy(context.Background(), st, "vw-vw:/data", dstDir+"/", nil, io.Discard, io.Discard); err == nil {
 			t.Fatal("expected error for escaping symlink in tar")
 		}
+
+		// Two-step symlink parent escape: d1/d2 -> . followed by d1/d2/escape -> ../../etc/passwd.
+		twoStepEscape := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "d1/d2", typeflag: tar.TypeSymlink, link: "."},
+			{name: "d1/d2/escape", typeflag: tar.TypeSymlink, link: "../../etc/passwd"},
+		})
+		rTwoStep := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(twoStepEscape); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstTwoStep := filepath.Join(t.TempDir(), "two-step")
+		if err := newTestManager(t, rTwoStep).ContainerCopy(context.Background(), st, "vw-vw:/data", dstTwoStep+"/", nil, io.Discard, io.Discard); err == nil {
+			t.Fatal("expected error for two-step symlink parent escape in tar")
+		}
+
+		// Symlink chain escape: sub/link1 -> .. followed by sub/link2 -> link1/../etc/passwd.
+		chainEscape := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "sub/link1", typeflag: tar.TypeSymlink, link: ".."},
+			{name: "sub/link2", typeflag: tar.TypeSymlink, link: "link1/../etc/passwd"},
+		})
+		rChain := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(chainEscape); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstChain := filepath.Join(t.TempDir(), "chain")
+		if err := newTestManager(t, rChain).ContainerCopy(context.Background(), st, "vw-vw:/data", dstChain+"/", nil, io.Discard, io.Discard); err == nil {
+			t.Fatal("expected error for symlink chain escape in tar")
+		}
+
+		// Reverse-order symlink chain escape: create escape before pivot so second pass catches it.
+		reverseChainEscape := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "a/b/c/d/escape", typeflag: tar.TypeSymlink, link: "pivot/../../../etc/passwd"},
+			{name: "a/b/c/d/pivot", typeflag: tar.TypeSymlink, link: "../../.."},
+		})
+		rReverseChain := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(reverseChainEscape); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstReverseChain := filepath.Join(t.TempDir(), "reverse-chain")
+		if err := newTestManager(t, rReverseChain).ContainerCopy(context.Background(), st, "vw-vw:/data", dstReverseChain+"/", nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "escapes destination") {
+			t.Fatalf("expected reverse-order symlink escape error, got %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dstReverseChain, "a", "b", "c", "d", "escape")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected escaping symlink to be removed, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dstReverseChain, "a", "b", "c", "d", "pivot")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected pivot symlink to be removed, statErr=%v", statErr)
+		}
+
+		// Symlink loop created in two entries must fail post-extraction validation and remove both links.
+		symlinkLoop := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "loop-a", typeflag: tar.TypeSymlink, link: "loop-b"},
+			{name: "loop-b", typeflag: tar.TypeSymlink, link: "loop-a"},
+		})
+		rLoop := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(symlinkLoop); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstLoop := filepath.Join(t.TempDir(), "symlink-loop")
+		if err := newTestManager(t, rLoop).ContainerCopy(context.Background(), st, "vw-vw:/data", dstLoop+"/", nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "too many levels of symbolic links") {
+			t.Fatalf("expected symlink loop error, got %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dstLoop, "loop-a")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected loop-a symlink to be removed, statErr=%v", statErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dstLoop, "loop-b")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected loop-b symlink to be removed, statErr=%v", statErr)
+		}
+
+		// Directory entry traversing an existing symlink ancestor must fail.
+		dirThroughSym := makeTestTar(t, []struct {
+			name     string
+			typeflag byte
+			body     string
+			link     string
+		}{
+			{name: "d1/d2", typeflag: tar.TypeSymlink, link: "."},
+			{name: "d1/d2/sub", typeflag: tar.TypeDir},
+		})
+		rDirSym := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+				if opts.Stdout != nil {
+					if _, err := opts.Stdout.Write(dirThroughSym); err != nil {
+						return execx.Result{}, err
+					}
+				}
+				return execx.Result{}, nil
+			},
+		}
+		dstDirSym := filepath.Join(t.TempDir(), "dir-sym")
+		if err := newTestManager(t, rDirSym).ContainerCopy(context.Background(), st, "vw-vw:/data", dstDirSym+"/", nil, io.Discard, io.Discard); err == nil {
+			t.Fatal("expected error for directory entry through symlink ancestor")
+		}
 	})
 
-	t.Run("rejects invalid endpoints and symlink escape in host source dir", func(t *testing.T) {
+	t.Run("rejects invalid endpoints, symlink escape, and FIFO in host source dir", func(t *testing.T) {
 		m := newTestManager(t, &mockFleetRunner{})
 		if err := m.ContainerCopy(context.Background(), st, "/tmp/a", "/tmp/b", nil, io.Discard, io.Discard); err == nil {
 			t.Fatal("expected error for host-to-host copy")
@@ -658,6 +864,23 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		if err := m.ContainerCopy(context.Background(), st, dir, "vw-vw:/tmp", nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "escapes") {
 			t.Fatalf("expected symlink escape error, got %v", err)
 		}
+
+		fifoDir := t.TempDir()
+		fifoPath := filepath.Join(fifoDir, "named.pipe")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo failed: %v", err)
+		}
+		if err := m.ContainerCopy(context.Background(), st, fifoDir, "vw-vw:/tmp", nil, io.Discard, io.Discard); err == nil {
+			t.Fatal("expected error for FIFO inside host source directory")
+		}
+		var tarBuf bytes.Buffer
+		tw := tar.NewWriter(&tarBuf)
+		if err := writeTarFileEntry(tw, fifoPath, "named.pipe"); err == nil {
+			t.Fatal("expected writeTarFileEntry to reject FIFO without blocking")
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatalf("close tar writer: %v", err)
+		}
 	})
 
 	t.Run("dash streams raw tar directly without touching host filesystem", func(t *testing.T) {
@@ -665,10 +888,14 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		r := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, opts execx.RunOptions, _ string, args ...string) (execx.Result, error) {
 				if opts.Stdout != nil {
-					_, _ = opts.Stdout.Write([]byte("RAW-TAR"))
+					if _, err := opts.Stdout.Write([]byte("RAW-TAR")); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				if opts.Stdin != nil {
-					_, _ = io.ReadAll(opts.Stdin)
+					if _, err := io.ReadAll(opts.Stdin); err != nil {
+						return execx.Result{}, err
+					}
 				}
 				return execx.Result{}, nil
 			},
@@ -693,7 +920,11 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := json.Marshal(imgs); string(b) != "[]" {
+	b, err := json.Marshal(imgs)
+	if err != nil {
+		t.Fatalf("marshal empty ImageList: %v", err)
+	}
+	if string(b) != "[]" {
 		t.Fatalf("expected [] for empty ImageList, got %s", b)
 	}
 }
