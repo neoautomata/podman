@@ -11,7 +11,8 @@ This stack runs VictoriaMetrics, VictoriaLogs, `vmalert`, Grafana, and a Tailsca
 - `vmetrics-alert.container`: `vmalert` alerting engine (`docker.io/victoriametrics/vmalert:latest`, port `8880`).
 - `vmetrics-grafana.container.tmpl`: Grafana dashboard server (`docker.io/grafana/grafana:latest`, port `3000`, proxy authentication on `X-WEBAUTH-USER`). It sets `GF_AUTH_PROXY_WHITELIST` from the `gw_tailscale_ip` host variable.
 - `vmetrics-ts-state.volume`, `vmetrics-metrics-data.volume`, `vmetrics-logs-data.volume`, `vmetrics-rules-data.volume`, and `vmetrics-grafana-data.volume`: Persistent storage volumes for Tailscale, time-series metrics, logs, alert rules, and Grafana.
-- `drops/vmetrics.caddy`: Caddy routes for `grafana`, `vlogs`, `vmalert`, and `vmetrics` dropped into `gw`.
+- `drops/vmetrics.caddy`: Caddy HTTPS routes for `grafana`, `vlogs`, `vmalert`, and `vmetrics` dropped into `gw`.
+- `drops/vmetrics-http.caddy`: LAN-only HTTP ingestion routes for `http://vlogs.{$SITE_DOMAIN}` and `http://vmetrics.{$SITE_DOMAIN}`, dropped into `gw`'s `http_services` slot.
 - `drops/vmetrics-links.caddy`: Portal links for `authp/user` (Grafana) and `authp/admin` (Victoria Logs, Victoria Metrics, and VM Alert).
 
 ## Host Variables, Secrets, and Host-Only Files
@@ -37,6 +38,10 @@ Place one private file outside this repository before starting `vmetrics`:
 | `vmalert.{$SITE_DOMAIN}`                                                                                                             | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                                                                        |
 | `vmetrics.{$SITE_DOMAIN}` (`/api/v1/write`, `/api/v1/import*`, `/write`, `/influx/write`, `/prometheus/api/v1/write`, `/snapshot/*`) | No Caddy auth                             | Google auth (`google_auth_admin`) | None                                                                                                        |
 | `vmetrics.{$SITE_DOMAIN}` (other paths)                                                                                              | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                                                                        |
+| `http://vlogs.{$SITE_DOMAIN}` (`/insert/*`)                                                                                          | No Caddy auth (`@localnet` only)          | Permanent redirect to HTTPS       | None                                                                                                        |
+| `http://vlogs.{$SITE_DOMAIN}` (other paths, including `/snapshot/*`)                                                                 | Permanent redirect to HTTPS               | Permanent redirect to HTTPS       | None                                                                                                        |
+| `http://vmetrics.{$SITE_DOMAIN}` (`/api/v1/write`, `/api/v1/import*`, `/write`, `/influx/write`, `/prometheus/api/v1/write`)         | No Caddy auth (`@localnet` only)          | Permanent redirect to HTTPS       | None                                                                                                        |
+| `http://vmetrics.{$SITE_DOMAIN}` (other paths, including `/snapshot/*`)                                                              | Permanent redirect to HTTPS               | Permanent redirect to HTTPS       | None                                                                                                        |
 
 > [!IMPORTANT]
 > `vmetrics-ts.container` advertises `tag:vmetrics`.

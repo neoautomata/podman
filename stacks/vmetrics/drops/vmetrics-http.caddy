@@ -1,0 +1,47 @@
+http://vlogs.{$SITE_DOMAIN} {
+	import named_matchers
+
+	@vlogs_http_write {
+		path /insert/*
+	}
+
+	handle @localnet {
+		handle @vlogs_http_write {
+			reverse_proxy {
+				import ts_upstream vmetrics 9428
+			}
+		}
+
+		handle {
+			redir https://{host}{uri} permanent
+		}
+	}
+
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
+
+http://vmetrics.{$SITE_DOMAIN} {
+	import named_matchers
+
+	@vmetrics_http_write {
+		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write
+	}
+
+	handle @localnet {
+		handle @vmetrics_http_write {
+			reverse_proxy {
+				import ts_upstream vmetrics 8428
+			}
+		}
+
+		handle {
+			redir https://{host}{uri} permanent
+		}
+	}
+
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}

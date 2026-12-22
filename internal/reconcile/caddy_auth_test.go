@@ -244,6 +244,7 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot-links.caddy"), filepath.Join(dir, "portal-links", "iot.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics.caddy"), filepath.Join(dir, "services", "vmetrics.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics-http.caddy"), filepath.Join(dir, "http-services", "vmetrics.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "vmetrics", "drops", "vmetrics-links.caddy"), filepath.Join(dir, "portal-links", "vmetrics.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd.caddy"), filepath.Join(dir, "services", "brd.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd-http.caddy"), filepath.Join(dir, "http-services", "brd.caddy"), false},
@@ -392,18 +393,30 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		t.Fatalf("read staged Caddyfile: %v", err)
 	}
 
-	// Bind staged HTTP drop to the reserved loopback port.
-	brdHTTPPath := filepath.Join(stagedDir, "http-services", "brd.caddy")
-	rawBrdHTTP, err := os.ReadFile(brdHTTPPath)
-	if err != nil {
-		t.Fatalf("read staged brd-http.caddy: %v", err)
+	// Bind staged HTTP drops to the reserved loopback port.
+	for _, item := range []struct {
+		file  string
+		hosts []string
+	}{
+		{"brd.caddy", []string{"brd"}},
+		{"vmetrics.caddy", []string{"vlogs", "vmetrics"}},
+	} {
+		dropPath := filepath.Join(stagedDir, "http-services", item.file)
+		rawDrop, err := os.ReadFile(dropPath)
+		if err != nil {
+			t.Fatalf("read staged %s: %v", item.file, err)
+		}
+		updated := string(rawDrop)
+		for _, h := range item.hosts {
+			oldHeader := fmt.Sprintf("http://%s.{$SITE_DOMAIN} {", h)
+			newHeader := fmt.Sprintf("http://%s.{$SITE_DOMAIN}:%d {\n\tbind 127.0.0.1", h, httpPort)
+			if !strings.Contains(updated, oldHeader) {
+				t.Fatalf("could not locate %s HTTP site header in %s", h, item.file)
+			}
+			updated = strings.Replace(updated, oldHeader, newHeader, 1)
+		}
+		writeBackupTestFile(t, dropPath, updated)
 	}
-	oldBrdHTTPHeader := "http://brd.{$SITE_DOMAIN} {"
-	newBrdHTTPHeader := fmt.Sprintf("http://brd.{$SITE_DOMAIN}:%d {\n\tbind 127.0.0.1", httpPort)
-	if !strings.Contains(string(rawBrdHTTP), oldBrdHTTPHeader) {
-		t.Fatalf("could not locate brd HTTP site header in brd-http.caddy")
-	}
-	writeBackupTestFile(t, brdHTTPPath, strings.Replace(string(rawBrdHTTP), oldBrdHTTPHeader, newBrdHTTPHeader, 1))
 
 	// Replace only Cloudflare ACME TLS, Tailscale dynamic DNS, and listen address for loopback testing.
 	text := string(raw)
@@ -1056,6 +1069,131 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			loc := resp.Header.Get("Location")
 			if resp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://brd."+testSiteDomain) {
 				t.Fatalf("xff=%s: got %d Location=%q, want 301 to https://brd.%s", xff, resp.StatusCode, loc, testSiteDomain)
+			}
+		}
+	})
+
+	// --- vlogs & vmetrics HTTP LAN-only write drops ---
+	t.Run("vlogs_http_lan_allows_write_paths_only", func(t *testing.T) {
+		url := fmt.Sprintf("http://vlogs.%s:%d/insert/jsonline", testSiteDomain, httpPort)
+		req, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("X-Forwarded-For", testLANIP)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("http request failed: %v", err)
+		}
+		// Ignore discard error because only the HTTP status code is checked.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		// Ignore close error after draining the test response body.
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("vlogs HTTP LAN /insert/jsonline: got %d, want 200", resp.StatusCode)
+		}
+
+		for _, path := range []string{"/snapshot/create", "/snapshot/delete", "/select/vmui", "/"} {
+			rURL := fmt.Sprintf("http://vlogs.%s:%d%s", testSiteDomain, httpPort, path)
+			rReq, err := http.NewRequest(http.MethodGet, rURL, nil)
+			if err != nil {
+				t.Fatalf("path=%s: new request: %v", path, err)
+			}
+			rReq.Header.Set("X-Forwarded-For", testLANIP)
+			rResp, err := httpClient.Do(rReq)
+			if err != nil {
+				t.Fatalf("path=%s: http request failed: %v", path, err)
+			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, rResp.Body)
+			// Ignore close error after draining the test response body.
+			_ = rResp.Body.Close()
+			loc := rResp.Header.Get("Location")
+			if rResp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://vlogs."+testSiteDomain) {
+				t.Fatalf("vlogs HTTP LAN path=%s: got %d Location=%q, want 301 to https://vlogs.%s", path, rResp.StatusCode, loc, testSiteDomain)
+			}
+		}
+
+		for _, xff := range []string{testTailnetIP, testExternalIP} {
+			rReq, err := http.NewRequest(http.MethodPost, url, nil)
+			if err != nil {
+				t.Fatalf("xff=%s: new request: %v", xff, err)
+			}
+			rReq.Header.Set("X-Forwarded-For", xff)
+			rResp, err := httpClient.Do(rReq)
+			if err != nil {
+				t.Fatalf("xff=%s: http request failed: %v", xff, err)
+			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, rResp.Body)
+			// Ignore close error after draining the test response body.
+			_ = rResp.Body.Close()
+			loc := rResp.Header.Get("Location")
+			if rResp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://vlogs."+testSiteDomain) {
+				t.Fatalf("vlogs HTTP non-LAN xff=%s: got %d Location=%q, want 301 to https://vlogs.%s", xff, rResp.StatusCode, loc, testSiteDomain)
+			}
+		}
+	})
+	t.Run("vmetrics_http_lan_allows_write_paths_only", func(t *testing.T) {
+		for _, path := range []string{"/api/v1/write", "/api/v1/import", "/write", "/influx/write", "/prometheus/api/v1/write"} {
+			url := fmt.Sprintf("http://vmetrics.%s:%d%s", testSiteDomain, httpPort, path)
+			req, err := http.NewRequest(http.MethodPost, url, nil)
+			if err != nil {
+				t.Fatalf("path=%s: new request: %v", path, err)
+			}
+			req.Header.Set("X-Forwarded-For", testLANIP)
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("path=%s: http request failed: %v", path, err)
+			}
+			// Ignore discard error because only the HTTP status code is checked.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			// Ignore close error after draining the test response body.
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("vmetrics HTTP LAN path=%s: got %d, want 200", path, resp.StatusCode)
+			}
+		}
+
+		for _, path := range []string{"/snapshot/create", "/snapshot/delete", "/vmui", "/api/v1/query"} {
+			rURL := fmt.Sprintf("http://vmetrics.%s:%d%s", testSiteDomain, httpPort, path)
+			rReq, err := http.NewRequest(http.MethodGet, rURL, nil)
+			if err != nil {
+				t.Fatalf("path=%s: new request: %v", path, err)
+			}
+			rReq.Header.Set("X-Forwarded-For", testLANIP)
+			rResp, err := httpClient.Do(rReq)
+			if err != nil {
+				t.Fatalf("path=%s: http request failed: %v", path, err)
+			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, rResp.Body)
+			// Ignore close error after draining the test response body.
+			_ = rResp.Body.Close()
+			loc := rResp.Header.Get("Location")
+			if rResp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://vmetrics."+testSiteDomain) {
+				t.Fatalf("vmetrics HTTP LAN path=%s: got %d Location=%q, want 301 to https://vmetrics.%s", path, rResp.StatusCode, loc, testSiteDomain)
+			}
+		}
+
+		for _, xff := range []string{testTailnetIP, testExternalIP} {
+			rURL := fmt.Sprintf("http://vmetrics.%s:%d/api/v1/write", testSiteDomain, httpPort)
+			rReq, err := http.NewRequest(http.MethodPost, rURL, nil)
+			if err != nil {
+				t.Fatalf("xff=%s: new request: %v", xff, err)
+			}
+			rReq.Header.Set("X-Forwarded-For", xff)
+			rResp, err := httpClient.Do(rReq)
+			if err != nil {
+				t.Fatalf("xff=%s: http request failed: %v", xff, err)
+			}
+			// Ignore discard error because only status and Location header are checked.
+			_, _ = io.Copy(io.Discard, rResp.Body)
+			// Ignore close error after draining the test response body.
+			_ = rResp.Body.Close()
+			loc := rResp.Header.Get("Location")
+			if rResp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://vmetrics."+testSiteDomain) {
+				t.Fatalf("vmetrics HTTP non-LAN xff=%s: got %d Location=%q, want 301 to https://vmetrics.%s", xff, rResp.StatusCode, loc, testSiteDomain)
 			}
 		}
 	})

@@ -43,6 +43,12 @@ src = "drops/vmetrics.caddy"
 
 [[drops]]
 target_stack = "gw"
+slot = "http_services"
+filename = "vmetrics.caddy"
+src = "drops/vmetrics-http.caddy"
+
+[[drops]]
+target_stack = "gw"
 slot = "portal_links"
 filename = "vmetrics.caddy"
 src = "drops/vmetrics-links.caddy"
