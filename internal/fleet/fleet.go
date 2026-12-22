@@ -7,13 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
@@ -46,26 +44,13 @@ type UnitStatus struct {
 	Timer     string `json:"timer_state,omitempty"`
 }
 
-// SecretStatus reports whether a required Podman secret exists.
+// SecretStatus reports whether a Podman secret exists and whether stack.toml declares it.
 type SecretStatus struct {
-	Stack  string `json:"stack"`
-	User   string `json:"user"`
-	Name   string `json:"name"`
-	Exists bool   `json:"exists"`
-}
-
-// ImagePruneOptions configures podman image prune across stacks.
-type ImagePruneOptions struct {
-	All   bool
-	Force bool
-}
-
-// ImagePruneResult reports pruned images for one managed stack.
-type ImagePruneResult struct {
-	Stack       string   `json:"stack"`
-	User        string   `json:"user"`
-	Removed     []string `json:"removed"`
-	ErrorDetail string   `json:"error,omitempty"`
+	Stack    string `json:"stack"`
+	User     string `json:"user"`
+	Name     string `json:"name"`
+	Exists   bool   `json:"exists"`
+	Declared *bool  `json:"declared,omitempty"`
 }
 
 // DoctorCheck represents one host prerequisite check.
@@ -404,180 +389,93 @@ func (m *Manager) SecretSet(ctx context.Context, st *config.Stack, secretName, v
 	return nil
 }
 
-// VolumeExport exports a Podman volume under the stack's user to outputPath.
-func (m *Manager) VolumeExport(ctx context.Context, st *config.Stack, volumeName, outputPath string) error {
-	if err := validateVolumeName(volumeName); err != nil {
-		return err
-	}
-	absPath, err := resolveSafeFilePath(outputPath)
-	if err != nil {
-		return err
-	}
-	if info, statErr := os.Lstat(absPath); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("export target must be a regular file: %s", absPath)
-		}
-	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		return fmt.Errorf("inspect export target %s: %w", absPath, statErr)
-	}
-
-	user, err := m.lookupStackUser(ctx, st)
-	if err != nil {
-		return err
-	}
-
-	outDir := filepath.Dir(absPath)
-	tmpFile, err := os.CreateTemp(outDir, "."+filepath.Base(absPath)+".tmp.*")
-	if err != nil {
-		return fmt.Errorf("create export temp file in %s: %w", outDir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			// Ignore temp removal errors during failure cleanup because the function returns the primary error.
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmpFile.Chmod(0o600); err != nil {
-		// Ignore close error on chmod failure because the chmod error is primary.
-		_ = tmpFile.Close()
-		return fmt.Errorf("chmod export temp file %s: %w", tmpPath, err)
-	}
-	if _, err := m.Runner.RunAsUser(ctx, user, execx.RunOptions{Stdout: tmpFile}, "podman", "volume", "export", "--", volumeName); err != nil {
-		// Ignore close error on export failure because the export error is primary.
-		_ = tmpFile.Close()
-		return fmt.Errorf("export volume %s for %s: %w", volumeName, st.Name, err)
-	}
-	if err := tmpFile.Chmod(0o600); err != nil {
-		// Ignore close error on chmod failure because the chmod error is primary.
-		_ = tmpFile.Close()
-		return fmt.Errorf("chmod export temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		// Ignore close error on sync failure because the sync error is primary.
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync export temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close export temp file %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, absPath); err != nil {
-		return fmt.Errorf("rename export file to %s: %w", absPath, err)
-	}
-	cleanupTmp = false
-
-	dirFile, err := os.Open(outDir)
-	if err != nil {
-		return fmt.Errorf("open export directory %s: %w", outDir, err)
-	}
-	if err := dirFile.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
-		// Ignore close error on directory sync failure because the sync error is primary.
-		_ = dirFile.Close()
-		return fmt.Errorf("sync export directory %s: %w", outDir, err)
-	}
-	if err := dirFile.Close(); err != nil {
-		return fmt.Errorf("close export directory %s: %w", outDir, err)
-	}
-	return nil
+type podmanSecretLSItem struct {
+	Spec struct {
+		Name string `json:"Name"`
+	} `json:"Spec"`
+	Name string `json:"Name"`
 }
 
-// VolumeImport imports a tar archive from inputPath into a Podman volume under the stack's user.
-func (m *Manager) VolumeImport(ctx context.Context, st *config.Stack, volumeName, inputPath string) error {
-	if err := validateVolumeName(volumeName); err != nil {
-		return err
-	}
-	absPath, err := resolveSafeFilePath(inputPath)
-	if err != nil {
-		return err
-	}
-	user, err := m.lookupStackUser(ctx, st)
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(absPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return fmt.Errorf("import file must not be a symlink: %s", absPath)
-		}
-		return fmt.Errorf("open import file %s: %w", absPath, err)
-	}
-	defer func() {
-		// Ignore close error on read-only input file.
-		_ = f.Close()
-	}()
-
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("inspect import file %s: %w", absPath, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("import file must be a regular file: %s", absPath)
-	}
-	if err := syscall.SetNonblock(int(f.Fd()), false); err != nil {
-		return fmt.Errorf("clear non-blocking mode on %s: %w", absPath, err)
-	}
-
-	if _, err := m.Runner.RunAsUser(ctx, user, execx.RunOptions{Stdin: f}, "podman", "volume", "import", "--", volumeName, "-"); err != nil {
-		return fmt.Errorf("import volume %s for %s: %w", volumeName, st.Name, err)
-	}
-	return nil
-}
-
-// ImagePrune runs podman image prune across selected stacks.
-func (m *Manager) ImagePrune(ctx context.Context, allStacks map[string]*config.Stack, filter []string, opts ImagePruneOptions) ([]ImagePruneResult, error) {
+// SecretListAll reports all declared secrets plus any undeclared secrets in the user's Podman store.
+func (m *Manager) SecretListAll(ctx context.Context, st *config.Stack) ([]SecretStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	targets, err := m.resolveTargets(ctx, allStacks, filter)
+	user, err := m.lookupStackUser(ctx, st)
 	if err != nil {
 		return nil, err
 	}
+	res, runErr := m.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "secret", "ls", "--format", "json")
+	if runErr != nil {
+		return nil, fmt.Errorf("podman secret ls for stack %s (user %s): %w", st.Name, user.Name, runErr)
+	}
+	existing := make(map[string]bool)
+	trimmed := strings.TrimSpace(res.Stdout)
+	if trimmed != "" && trimmed != "[]" && trimmed != "null" {
+		var items []podmanSecretLSItem
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, fmt.Errorf("parse podman secret ls JSON for %s: %w", st.Name, err)
+		}
+		for _, item := range items {
+			name := firstNonEmpty(item.Spec.Name, item.Name)
+			if name != "" {
+				existing[name] = true
+			}
+		}
+	}
 
-	args := []string{"image", "prune"}
-	if opts.All {
-		args = append(args, "--all")
+	declaredSet := make(map[string]bool, len(st.Secrets))
+	out := make([]SecretStatus, 0, len(st.Secrets)+len(existing))
+	for _, sec := range st.Secrets {
+		declaredSet[sec.Name] = true
+		decl := true
+		out = append(out, SecretStatus{
+			Stack:    st.Name,
+			User:     user.Name,
+			Name:     sec.Name,
+			Exists:   existing[sec.Name],
+			Declared: &decl,
+		})
 	}
-	if opts.Force {
-		args = append(args, "--force")
-	}
-
-	results := make([]ImagePruneResult, 0, len(targets))
-	var errs []error
-	for _, t := range targets {
-		if err := ctx.Err(); err != nil {
-			return results, err
+	var undeclared []string
+	for name := range existing {
+		if !declaredSet[name] {
+			undeclared = append(undeclared, name)
 		}
-		res, runErr := m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{}, "podman", args...)
-		item := ImagePruneResult{
-			Stack:   t.stack.Name,
-			User:    t.user.Name,
-			Removed: parsePrunedImageIDs(res.Stdout),
-		}
-		if runErr != nil {
-			wrapped := fmt.Errorf("podman image prune for stack %s (user %s): %w", t.stack.Name, t.user.Name, runErr)
-			item.ErrorDetail = runErr.Error()
-			errs = append(errs, wrapped)
-		}
-		results = append(results, item)
 	}
-	if len(errs) > 0 {
-		return results, errors.Join(errs...)
+	sort.Strings(undeclared)
+	for _, name := range undeclared {
+		decl := false
+		out = append(out, SecretStatus{
+			Stack:    st.Name,
+			User:     user.Name,
+			Name:     name,
+			Exists:   true,
+			Declared: &decl,
+		})
 	}
-	return results, nil
+	return out, nil
 }
 
-func parsePrunedImageIDs(stdout string) []string {
-	removed := make([]string, 0)
-	for _, line := range strings.Split(stdout, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		removed = append(removed, trimmed)
+// SecretRemove deletes one or more secrets from the stack user's Podman store.
+func (m *Manager) SecretRemove(ctx context.Context, st *config.Stack, names []string) error {
+	if len(names) == 0 {
+		return errors.New("secret rm requires at least one secret name")
 	}
-	return removed
+	for _, n := range names {
+		if err := config.ValidateSecretName(n); err != nil {
+			return err
+		}
+	}
+	user, err := m.lookupStackUser(ctx, st)
+	if err != nil {
+		return err
+	}
+	args := append([]string{"secret", "rm", "--"}, names...)
+	if _, err := m.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", args...); err != nil {
+		return fmt.Errorf("remove secrets for %s: %w", st.Name, err)
+	}
+	return nil
 }
 
 // Doctor checks host prerequisites for podctl.

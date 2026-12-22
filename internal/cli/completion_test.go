@@ -96,6 +96,41 @@ func TestCompletionBashCommand(t *testing.T) {
 				invoke: `COMP_WORDS=(podctl image prune -a -f ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
 				want:   "vw",
 			},
+			{
+				name:   "system completes df and prune subcommands",
+				invoke: `COMP_WORDS=(podctl system ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "prune",
+			},
+			{
+				name:   "system prune flag completion includes --volumes",
+				invoke: `COMP_WORDS=(podctl system prune --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--volumes",
+			},
+			{
+				name:   "secret list flag completion includes --all",
+				invoke: `COMP_WORDS=(podctl secret list --); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "--all",
+			},
+			{
+				name:   "network completes ls inspect prune",
+				invoke: `COMP_WORDS=(podctl network ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "inspect",
+			},
+			{
+				name:   "pod completes ps stats top",
+				invoke: `COMP_WORDS=(podctl pod ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "stats",
+			},
+			{
+				name:   "container completes kill and diff",
+				invoke: `COMP_WORDS=(podctl container ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "diff",
+			},
+			{
+				name:   "healthcheck completes run",
+				invoke: `COMP_WORDS=(podctl healthcheck ""); COMP_CWORD=2; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "run",
+			},
 		}
 		for _, tc := range bashCases {
 			t.Run(tc.name, func(t *testing.T) {

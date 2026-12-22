@@ -393,6 +393,46 @@ case "${1:-}" in
     fi
     exit 0
     ;;
+  images)
+    printf '[{"Id":"sha256:aaaa1111bbbb2222","Names":["docker.io/example/%s:1.0"],"Size":1048576,"CreatedSince":"1 day ago"}]\n' "${MOCK_ACTIVE_USER:-root}"
+    exit 0
+    ;;
+  system)
+    if [[ "${2:-}" == "df" ]]; then
+      printf '{"ImagesSize":1048576,"Images":[{"Size":1048576,"Containers":1}],"Containers":[{"Size":4096}],"Volumes":[{"Size":8192,"ReclaimableSize":0}]}\n'
+    elif [[ "${2:-}" == "info" ]]; then
+      printf '{"version":{"Version":"5.3.0"},"store":{"graphDriverName":"overlay"},"host":{"cgroupVersion":"v2","security":{"rootless":true}}}\n'
+    fi
+    exit 0
+    ;;
+  volume)
+    if [[ "${2:-}" == "ls" ]]; then
+      printf '[{"Name":"%s-data","Driver":"local","Mountpoint":"/home/%s/vol"}]\n' "${MOCK_ACTIVE_USER:-root}" "${MOCK_ACTIVE_USER:-root}"
+    fi
+    exit 0
+    ;;
+  network)
+    if [[ "${2:-}" == "ls" ]]; then
+      printf '[{"id":"112233445566","name":"%s-net","driver":"bridge","internal":false,"subnets":[{"subnet":"10.89.0.0/24"}]}]\n' "${MOCK_ACTIVE_USER:-root}"
+    fi
+    exit 0
+    ;;
+  pod)
+    if [[ "${2:-}" == "ps" ]]; then
+      printf '[{"Id":"aabbccddeeff","Name":"%s-pod","Status":"Running","InfraId":"112233445566","Containers":[{}]}]\n' "${MOCK_ACTIVE_USER:-root}"
+    fi
+    exit 0
+    ;;
+  stats)
+    printf '[{"id":"111122223333","name":"%s","cpu_percent":"0.5%%","mem_usage":"16MiB","mem_percent":"0.5%%","net_io":"1B / 2B","block_io":"0B / 0B","pids":"3"}]\n' "${MOCK_ACTIVE_USER:-root}"
+    exit 0
+    ;;
+  secret)
+    if [[ "${2:-}" == "ls" ]]; then
+      printf '[{"Spec":{"Name":"vw_domain"}},{"Spec":{"Name":"orphan_secret"}}]\n'
+    fi
+    exit 0
+    ;;
 esac
 EOF
 
@@ -504,6 +544,29 @@ assert len(by_stack["vw"].get("removed", [])) == 2, f"unexpected vw prune: {by_s
   assert_contains "$(cat "$mock_state/calls.log")" "podman[vw] image prune --all --force" "image prune ran for vw"
   pass "e2e_image_prune_cross_user"
 
+  # 3c. Cross-user operational commands (system df, images, volume ls, network ls, pod ps, stats, secret list --all)
+  local ops_df=""
+  ops_df="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json system df)"
+  local ops_imgs=""
+  ops_imgs="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json images)"
+  local ops_vols=""
+  ops_vols="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json volume ls)"
+  local ops_nets=""
+  ops_nets="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json network ls)"
+  local ops_pods=""
+  ops_pods="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json pod ps)"
+  local ops_stats=""
+  ops_stats="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json stats --no-stream)"
+  local ops_secs=""
+  ops_secs="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json secret list --all vw)"
+  python3 -c '
+import json, sys
+df, imgs, vols, nets, pods, stats, secs = [json.loads(a) for a in sys.argv[1:]]
+assert len(df) == 2 and len(imgs) == 2 and len(vols) == 2 and len(nets) == 2 and len(pods) == 2 and len(stats) == 2
+assert any(s.get("name") == "orphan_secret" and s.get("declared") is False for s in secs), f"missing orphan secret: {secs}"
+' "$ops_df" "$ops_imgs" "$ops_vols" "$ops_nets" "$ops_pods" "$ops_stats" "$ops_secs"
+  pass "e2e_cross_user_podman_ops"
+
   # 4. podctl status
   local status_out=""
   status_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" status)"
@@ -582,7 +645,7 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
     COMP_WORDS=("$bin" "--config" "$cfg" "secret" "")
     COMP_CWORD=4
     _podctl_completions
-    [[ "${COMPREPLY[*]}" == "list inspect set" ]]
+    [[ "${COMPREPLY[*]}" == "list inspect set rm" ]]
   ' _ "$comp_path" "$bin_path" "$host_cfg"
   pass "e2e_bash_completion"
 

@@ -16,7 +16,7 @@ This document describes the architecture, conventions, and verification steps fo
 - `internal/updater/`: Delayed image and Containerfile build updater with immutable `@sha256:...` pulls, `--build-arg` builds, local retagging, state tracking, rollback on restart failure, and post-update image pruning.
 - `internal/vcs/`: `git` and `jj` detection, clean-tree check, pull/fetch, Go source diff detection, and `self-build`.
 - `internal/reconcile/`: Full stack `Apply`, `Diff`, and `Remove` engine (secrets, host vars, units, templates, cross-stack drop checks, reverts, reloads, orphan pruning, and timers).
-- `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `secret`, `volume`, `image`, and `doctor`.
+- `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `container` (`inspect`, `stats`, `top`, `port`, `cp`, `diff`, `healthcheck`, single-container control), `secret`, `volume`, `image`, `network`, `pod`, `system`, and `doctor`.
 - `internal/cli/`: Flag parsing, subcommand routing, TTY-safe secret prompting, and table/JSON output.
 - `stacks/brd/`: E-paper wall display server stack (`stack.toml`, `brd.container.tmpl`, `brd-data.volume`, `brd.containerfile`, `drops/brd.caddy`, `drops/brd-http.caddy`, and `drops/brd-links.caddy`) using embedded Tailscale `tsnet`.
 - `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.build.tmpl`, `caddy-custom.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`).

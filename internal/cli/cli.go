@@ -396,12 +396,34 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string, hostCfg c
 		return a.runLogsCmd(ctx, args, hostCfg, flt)
 	case "exec":
 		return a.runExecCmd(ctx, args, hostCfg, flt)
+	case "inspect":
+		return a.runInspectCmd(ctx, args, hostCfg, flt)
+	case "stats":
+		return a.runStatsCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
+	case "top":
+		return a.runTopCmd(ctx, args, hostCfg, flt)
+	case "port":
+		return a.runPortCmd(ctx, args, hostCfg, flt)
+	case "cp":
+		return a.runCopyCmd(ctx, args, hostCfg, flt)
+	case "healthcheck":
+		return a.runHealthcheckCmd(ctx, args, hostCfg, flt)
+	case "container":
+		return a.runContainerCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "secret":
 		return a.runSecretCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "volume":
-		return a.runVolumeCmd(ctx, args, hostCfg, flt)
+		return a.runVolumeCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "image":
 		return a.runImageCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
+	case "images":
+		return a.runImageCmd(ctx, append([]string{"ls"}, args...), hostCfg, flt, gopts.jsonOut)
+	case "network":
+		return a.runNetworkCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
+	case "pod":
+		return a.runPodCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
+	case "system":
+		return a.runSystemCmd(ctx, args, hostCfg, flt, gopts.jsonOut)
 	case "update":
 		return a.runUpdateCmd(ctx, args, hostCfg, prov, store, gopts.jsonOut)
 	case "doctor":
@@ -671,35 +693,39 @@ func (a *App) runDoctorCmd(ctx context.Context, args []string, flt *fleet.Manage
 }
 
 func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
-	fs := a.newFlagSet("secret", "podctl secret <list|inspect|set> <stack> [name]")
+	fs := a.newFlagSet("secret", "podctl secret <list|inspect|set|rm> <stack> [name...]")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	pos := fs.Args()
 	if len(pos) < 1 {
-		return errors.New("usage: podctl secret <list|inspect|set> <stack> [name]")
+		return errors.New("usage: podctl secret <list|inspect|set|rm> <stack> [name...]")
 	}
 	sub := pos[0]
 	subArgs := pos[1:]
 
 	switch sub {
-	case "list":
-		subFS := a.newFlagSet("secret list", "podctl secret list <stack>")
+	case "list", "ls":
+		subFS := a.newFlagSet("secret list", "podctl secret list [-a|--all] <stack>")
+		var includeAll bool
+		subFS.BoolVar(&includeAll, "a", false, "Include undeclared secrets from the Podman store")
+		subFS.BoolVar(&includeAll, "all", false, "Include undeclared secrets from the Podman store")
 		if err := subFS.Parse(subArgs); err != nil {
 			return err
 		}
 		if subFS.NArg() != 1 {
-			return errors.New("usage: podctl secret list <stack>")
+			return errors.New("usage: podctl secret list [-a|--all] <stack>")
 		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		st, err := lookupStackArg(hostCfg.RepoPath, subFS.Arg(0))
 		if err != nil {
 			return err
 		}
-		st, ok := stacks[subFS.Arg(0)]
-		if !ok {
-			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
+		var items []fleet.SecretStatus
+		if includeAll {
+			items, err = flt.SecretListAll(ctx, st)
+		} else {
+			items, err = flt.SecretList(ctx, st)
 		}
-		items, err := flt.SecretList(ctx, st)
 		if err != nil {
 			return err
 		}
@@ -708,9 +734,20 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 		}
 		tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 		ew := &errWriter{w: tw}
-		ew.println("STACK\tUSER\tSECRET\tEXISTS")
-		for _, item := range items {
-			ew.printf("%s\t%s\t%s\t%t\n", item.Stack, item.User, item.Name, item.Exists)
+		if includeAll {
+			ew.println("STACK\tUSER\tSECRET\tEXISTS\tDECLARED")
+			for _, item := range items {
+				decl := false
+				if item.Declared != nil {
+					decl = *item.Declared
+				}
+				ew.printf("%s\t%s\t%s\t%t\t%t\n", item.Stack, item.User, item.Name, item.Exists, decl)
+			}
+		} else {
+			ew.println("STACK\tUSER\tSECRET\tEXISTS")
+			for _, item := range items {
+				ew.printf("%s\t%s\t%s\t%t\n", item.Stack, item.User, item.Name, item.Exists)
+			}
 		}
 		if ew.err != nil {
 			return ew.err
@@ -725,13 +762,9 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 		if subFS.NArg() != 2 {
 			return errors.New("usage: podctl secret inspect [--showsecret] <stack> <name>")
 		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		st, err := lookupStackArg(hostCfg.RepoPath, subFS.Arg(0))
 		if err != nil {
 			return err
-		}
-		st, ok := stacks[subFS.Arg(0)]
-		if !ok {
-			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
 		}
 		return flt.SecretInspect(ctx, st, subFS.Arg(1), *showSecret, a.Stdout, a.Stderr)
 	case "set":
@@ -742,13 +775,9 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 		if subFS.NArg() != 2 {
 			return errors.New("usage: podctl secret set <stack> <name>")
 		}
-		stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
+		st, err := lookupStackArg(hostCfg.RepoPath, subFS.Arg(0))
 		if err != nil {
 			return err
-		}
-		st, ok := stacks[subFS.Arg(0)]
-		if !ok {
-			return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
 		}
 		secretName := subFS.Arg(1)
 		sensitive := true
@@ -777,109 +806,22 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 			}
 		}
 		return flt.SecretSet(ctx, st, secretName, val)
+	case "rm":
+		subFS := a.newFlagSet("secret rm", "podctl secret rm <stack> <name...>")
+		if err := subFS.Parse(subArgs); err != nil {
+			return err
+		}
+		if subFS.NArg() < 2 {
+			return errors.New("usage: podctl secret rm <stack> <name...>")
+		}
+		st, err := lookupStackArg(hostCfg.RepoPath, subFS.Arg(0))
+		if err != nil {
+			return err
+		}
+		return flt.SecretRemove(ctx, st, subFS.Args()[1:])
 	default:
 		return fmt.Errorf("unknown secret subcommand: %s", sub)
 	}
-}
-
-func (a *App) runVolumeCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager) error {
-	fs := a.newFlagSet("volume", "podctl volume <export|import> <stack> <volume> <file>")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	pos := fs.Args()
-	if len(pos) < 1 {
-		return errors.New("usage: podctl volume <export|import> <stack> <volume> <file>")
-	}
-	sub := pos[0]
-	if sub != "export" && sub != "import" {
-		return fmt.Errorf("unknown volume subcommand: %s", sub)
-	}
-	subFS := a.newFlagSet("volume "+sub, fmt.Sprintf("podctl volume %s <stack> <volume> <file>", sub))
-	if err := subFS.Parse(pos[1:]); err != nil {
-		return err
-	}
-	if subFS.NArg() != 3 {
-		return fmt.Errorf("usage: podctl volume %s <stack> <volume> <file>", sub)
-	}
-	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-	if err != nil {
-		return err
-	}
-	st, ok := stacks[subFS.Arg(0)]
-	if !ok {
-		return fmt.Errorf("unknown stack: %s", subFS.Arg(0))
-	}
-	if sub == "export" {
-		return flt.VolumeExport(ctx, st, subFS.Arg(1), subFS.Arg(2))
-	}
-	return flt.VolumeImport(ctx, st, subFS.Arg(1), subFS.Arg(2))
-}
-
-func (a *App) runImageCmd(ctx context.Context, args []string, hostCfg config.HostConfig, flt *fleet.Manager, jsonOut bool) error {
-	fs := a.newFlagSet("image", "podctl image <prune> [FLAGS] [stack...]")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	pos := fs.Args()
-	if len(pos) < 1 {
-		return errors.New("usage: podctl image <prune> [FLAGS] [stack...]")
-	}
-	sub := pos[0]
-	if sub != "prune" {
-		return fmt.Errorf("unknown image subcommand: %s", sub)
-	}
-	subFS := a.newFlagSet("image prune", "podctl image prune [-a|--all] [-f|--force] [stack...]")
-	var all, force bool
-	subFS.BoolVar(&all, "a", false, "Remove all unused images, not only dangling images")
-	subFS.BoolVar(&all, "all", false, "Remove all unused images, not only dangling images")
-	subFS.BoolVar(&force, "f", false, "Do not prompt for confirmation")
-	subFS.BoolVar(&force, "force", false, "Do not prompt for confirmation")
-	if err := subFS.Parse(pos[1:]); err != nil {
-		return err
-	}
-
-	stacks, err := config.DiscoverStacks(hostCfg.RepoPath)
-	if err != nil {
-		return err
-	}
-	for _, name := range subFS.Args() {
-		if _, ok := stacks[name]; !ok {
-			return fmt.Errorf("unknown stack: %s", name)
-		}
-	}
-
-	if !force {
-		if a.Prompter == nil {
-			return errors.New("image prune requires -f or interactive confirmation")
-		}
-		answer, promptErr := a.Prompter.Prompt(ctx, "confirm image prune (y/N)", false)
-		if promptErr != nil {
-			return promptErr
-		}
-		reply := strings.ToLower(strings.TrimSpace(answer))
-		if reply != "y" && reply != "yes" {
-			a.writeStderr("[INFO] Image prune canceled.\n")
-			if jsonOut {
-				return a.outputImagePrune(make([]fleet.ImagePruneResult, 0), true)
-			}
-			return nil
-		}
-	}
-
-	results, pruneErr := flt.ImagePrune(ctx, stacks, subFS.Args(), fleet.ImagePruneOptions{
-		All:   all,
-		Force: true,
-	})
-	if results != nil {
-		if outErr := a.outputImagePrune(results, jsonOut); outErr != nil {
-			if pruneErr != nil {
-				return errors.Join(pruneErr, outErr)
-			}
-			return outErr
-		}
-	}
-	return pruneErr
 }
 
 func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, store *state.Store, jsonOut bool) error {
@@ -1157,9 +1099,20 @@ Commands:
   logs <stack> [ctr]      Show journalctl logs for a stack or container
   start|stop|restart <s>  Control stack systemd units
   exec [-u user] <stack> <ctr> --  Run a command inside a container
-  secret <list|inspect|set>        List, inspect, or set Podman secrets for a stack
-  volume <export|import>  Export or import a stack volume archive
-  image prune [-a] [-f]   Prune unused Podman images across stacks
+  inspect <stack> <ctr...>         Inspect container metadata
+  stats [--no-stream] [stack...]   Show container resource usage across stacks
+  top <stack> <ctr> [ps-opts...]   Show running processes in a container
+  port <stack> [ctr]               Show container port mappings
+  cp <stack> <src> <dst>           Copy files between host and container
+  healthcheck run <stack> <ctr>    Run a container healthcheck
+  container <subcmd> [ARGS]        Container ops (diff, start, stop, restart, kill, pause, unpause)
+  secret <list|inspect|set|rm>     Manage Podman secrets for a stack
+  volume <ls|inspect|create|rm|prune|export|import>  Manage stack volumes
+  image <ls|inspect|rm|history|pull|tag|save|load|prune>  Manage stack images
+  images [stack...]                List images across stacks (alias for image ls)
+  network <ls|inspect|prune>       Manage stack networks
+  pod <ps|inspect|stats|top>       Inspect and monitor stack pods
+  system <df|prune|info|events>    Inspect disk usage, system info, events, or prune
   update <check|run>      Check or apply delayed SemVer image updates
   doctor                  Check host prerequisites
   completion bash         Print bash tab-completion script
