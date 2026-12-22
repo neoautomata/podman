@@ -56,7 +56,7 @@ ACL intent:
 Adjust these fields for containerized execution:
 
 - `"data_dir": "/data"`
-- `"local_addr": "127.0.0.1:1234"` (required by the container health check on `/ckengine5.css`)
+- `"local_addr": "127.0.0.1:1234"` (required by the container health check on `/healthz`)
 - `"chrome_path": ""` (auto-detects Chromium inside the container)
 - `"chrome_no_sandbox": true` (required inside a rootless container with `DropCapability=ALL`)
 - `"trust_webauth_header": true`
