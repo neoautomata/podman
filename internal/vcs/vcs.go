@@ -211,6 +211,55 @@ func FormatVersion(t time.Time, commit string) string {
 	return ts + "-" + strings.ToLower(trimmed)
 }
 
+// ExtractVersionCommit returns the lowercase commit hash suffix embedded by FormatVersion,
+// or an empty string when version carries no valid commit hash.
+func ExtractVersionCommit(version string) string {
+	_, suffix, ok := strings.Cut(strings.TrimSpace(version), "-")
+	if !ok || !validCommitHashRe.MatchString(suffix) {
+		return ""
+	}
+	return strings.ToLower(suffix)
+}
+
+// SameCommitPrefix reports whether two valid hexadecimal commit hashes refer to the same prefix.
+func SameCommitPrefix(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if !validCommitHashRe.MatchString(a) || !validCommitHashRe.MatchString(b) {
+		return false
+	}
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+// HasGoSourceChangeBetween reports whether Go source files changed between fromRev and toRev.
+func HasGoSourceChangeBetween(ctx context.Context, runner execx.Runner, repoPath string, kind Kind, fromRev, toRev string) (bool, error) {
+	fromRev = strings.ToLower(strings.TrimSpace(fromRev))
+	toRev = strings.ToLower(strings.TrimSpace(toRev))
+	if !validCommitHashRe.MatchString(fromRev) || !validCommitHashRe.MatchString(toRev) {
+		return false, fmt.Errorf("invalid commit revision range %q..%q", fromRev, toRev)
+	}
+	if SameCommitPrefix(fromRev, toRev) {
+		return false, nil
+	}
+	opts := execx.RunOptions{Dir: repoPath}
+	switch kind {
+	case KindGit:
+		diff, err := runner.Run(ctx, opts, "git", "diff", "--name-only", fromRev, toRev)
+		if err != nil {
+			return false, fmt.Errorf("inspect changed files: %w", err)
+		}
+		return hasGoSourceChange(diff.Stdout), nil
+	case KindJJ:
+		diff, err := runner.Run(ctx, opts, "jj", "diff", "--from", fromRev, "--to", toRev, "--summary")
+		if err != nil {
+			return false, fmt.Errorf("inspect jj changed files: %w", err)
+		}
+		return hasGoSourceChange(diff.Stdout), nil
+	default:
+		return false, fmt.Errorf("unsupported VCS kind: %s", kind)
+	}
+}
+
 // BuildVersion resolves the current repository commit hash when available and
 // returns the formatted build version string for now.
 func BuildVersion(ctx context.Context, runner execx.Runner, repoPath string, now time.Time) string {

@@ -488,3 +488,45 @@ func TestFormatAndBuildVersion(t *testing.T) {
 		t.Fatalf("BuildVersion jj repo = %q, want 2026.12.20_1334-0123456789ab", got)
 	}
 }
+
+func TestExtractVersionCommitAndSameCommitPrefix(t *testing.T) {
+	if got := ExtractVersionCommit("2026.12.22_1200-1a59a2d34e0c"); got != "1a59a2d34e0c" {
+		t.Fatalf("ExtractVersionCommit got %q", got)
+	}
+	if got := ExtractVersionCommit("dev"); got != "" {
+		t.Fatalf("ExtractVersionCommit(dev) = %q, want empty", got)
+	}
+	if got := ExtractVersionCommit("2026.12.22_1200"); got != "" {
+		t.Fatalf("ExtractVersionCommit(timestamp only) = %q, want empty", got)
+	}
+	if !SameCommitPrefix("1a59a2d34e0c", "1a59a2d34e0c9999") {
+		t.Fatal("expected matching commit prefix")
+	}
+	if SameCommitPrefix("1a59a2d34e0c", "deadbeef1234") {
+		t.Fatal("expected non-matching commit prefixes")
+	}
+	if SameCommitPrefix("not-hex", "not-hex") {
+		t.Fatal("expected invalid hex to return false")
+	}
+}
+
+func TestHasGoSourceChangeBetween(t *testing.T) {
+	dir := t.TempDir()
+	r := &mockVCSRunner{diffOut: "M internal/cli/cli.go\n"}
+
+	changed, err := HasGoSourceChangeBetween(context.Background(), r, dir, KindGit, "000000000000", "1a59a2d34e0c")
+	if err != nil || !changed {
+		t.Fatalf("git Go change: changed=%v err=%v", changed, err)
+	}
+	changed, err = HasGoSourceChangeBetween(context.Background(), r, dir, KindJJ, "000000000000", "1a59a2d34e0c")
+	if err != nil || !changed {
+		t.Fatalf("jj Go change: changed=%v err=%v", changed, err)
+	}
+	changed, err = HasGoSourceChangeBetween(context.Background(), r, dir, KindJJ, "1a59a2d34e0c", "1a59a2d34e0c9999")
+	if err != nil || changed {
+		t.Fatalf("same prefix: changed=%v err=%v", changed, err)
+	}
+	if _, err := HasGoSourceChangeBetween(context.Background(), r, dir, KindJJ, "bad", "1a59a2d34e0c"); err == nil {
+		t.Fatal("expected error for invalid revision")
+	}
+}

@@ -600,6 +600,100 @@ func TestSyncReexecsRebuiltBinaryAndCleanJSON(t *testing.T) {
 			t.Fatalf("re-exec sync --json invalid JSON: %v\n%s", err, stdout.String())
 		}
 	})
+
+	t.Run("stale running binary rebuilds even when repo rev is unchanged", func(t *testing.T) {
+		origVersion := Version
+		Version = "2026.12.22_1200-000000000000"
+		t.Cleanup(func() { Version = origVersion })
+
+		var reexecCall string
+		base := &cliMockRunner{homeDir: homeDir, goChanged: false}
+		runner := &cliMockRunner{
+			homeDir:   homeDir,
+			goChanged: false,
+			runFn: func(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+					return execx.Result{Stdout: "1a59a2d34e0c1111111111111111111111111111\n"}, nil
+				}
+				if name == "git" && len(args) >= 4 && args[0] == "diff" && args[1] == "--name-only" && args[2] == "000000000000" {
+					return execx.Result{Stdout: "internal/reconcile/reconcile.go\n"}, nil
+				}
+				if name == binPath {
+					reexecCall = name + " " + strings.Join(args, " ")
+					if _, err := opts.Stdout.Write([]byte(`{"changes":[]}`)); err != nil {
+						return execx.Result{}, err
+					}
+					return execx.Result{}, nil
+				}
+				return base.Run(ctx, opts, name, args...)
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Stdin:    strings.NewReader(""),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		code := app.Run(context.Background(), []string{"--config", cfgPath, "--json", "sync", "--skip-tests"})
+		if code != 0 {
+			t.Fatalf("stale-binary sync failed: code=%d stderr=%q", code, stderr.String())
+		}
+		if reexecCall == "" {
+			t.Fatalf("expected stale binary to rebuild and re-exec, stderr=%q", stderr.String())
+		}
+	})
+
+	t.Run("bare sync only reconciles installed stacks and skips uninstalled stacks", func(t *testing.T) {
+		fjDir := filepath.Join(repo, "stacks", "fj")
+		if err := os.MkdirAll(fjDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fjToml := `name = "fj"
+user = "fj"
+primary_unit = "fj.service"
+units = ["fj.container"]
+
+[[secrets]]
+name = "fj_ts_authkey"
+prompt = "Tailscale auth key for fj"
+sensitive = true
+`
+		if err := os.WriteFile(filepath.Join(fjDir, "stack.toml"), []byte(fjToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fjDir, "fj.container"), []byte("[Container]\nImage=example/fj:1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Install only vw first so stateDir contains vw.json but not fj.json.
+		runner := &cliMockRunner{homeDir: homeDir, goChanged: false}
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Runner:   runner,
+			Selector: stubSelector{},
+			Prompter: &staticPrompter{val: "vault.example.test"},
+			Stdin:    strings.NewReader(""),
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		}
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "apply", "vw"}); code != 0 {
+			t.Fatalf("initial apply vw failed: code=%d stderr=%q", code, stderr.String())
+		}
+
+		// Fail the test if bare sync prompts for fj_ts_authkey.
+		stdout.Reset()
+		stderr.Reset()
+		app.Prompter = nil
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "--json", "sync"}); code != 0 {
+			t.Fatalf("bare sync failed: code=%d stderr=%q", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "fj.json")); !os.IsNotExist(err) {
+			t.Fatalf("bare sync must not install uninstalled stack fj (stat err=%v)", err)
+		}
+	})
 }
 
 func TestTTYPrompterRejectsDevNull(t *testing.T) {

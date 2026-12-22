@@ -494,7 +494,18 @@ func (a *App) runSyncCmd(ctx context.Context, args []string, hostCfg config.Host
 		return err
 	}
 	a.writeStderr("[INFO] Synced %s (%s -> %s)\n", syncRes.VCS, shortRev(syncRes.BeforeRev), shortRev(syncRes.AfterRev))
-	if syncRes.GoChanged {
+	needRebuild := syncRes.GoChanged
+	if !needRebuild {
+		if builtRev := vcs.ExtractVersionCommit(resolveVersion(Version, debug.ReadBuildInfo)); builtRev != "" && !vcs.SameCommitPrefix(builtRev, syncRes.AfterRev) {
+			goChanged, diffErr := vcs.HasGoSourceChangeBetween(ctx, a.Runner, hostCfg.RepoPath, syncRes.VCS, builtRev, syncRes.AfterRev)
+			if diffErr != nil {
+				a.writeStderr("[WARN] Cannot compare running binary commit %s against %s (%v). Skipping automatic rebuild.\n", shortRev(builtRev), shortRev(syncRes.AfterRev), diffErr)
+			} else if goChanged {
+				needRebuild = true
+			}
+		}
+	}
+	if needRebuild {
 		a.writeStderr("[INFO] Go source changed. Rebuilding podctl.\n")
 		if err := vcs.SelfBuild(ctx, a.Runner, hostCfg.RepoPath, hostCfg.BinPath, *skipTests); err != nil {
 			return err
