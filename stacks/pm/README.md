@@ -85,7 +85,7 @@ sudo podctl update run pm
 ```
 
 `podctl` pulls the `main` branch and streams `phone_mon` and `pm-server.containerfile` to `podman build` with `BUILD_VERSION`, `SOURCE_COMMIT`, and build secrets.
-The build packages the server, desktop binaries, and signed Android APK into `/opt/phonemon/updates`.
+The build packages the server, desktop binaries, desktop install bundles, and signed Android APK into `/opt/phonemon/updates`.
 `podctl` then restarts `pm-pm.service`.
 If restart fails, `podctl` restores the previous image tag.
 

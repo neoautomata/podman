@@ -2,6 +2,9 @@ FROM docker.io/library/golang:1.27-alpine AS go-builder
 ARG BUILD_VERSION=""
 WORKDIR /src
 
+# Install zip for Windows client bundles.
+RUN apk add --no-cache zip
+
 # Download Go modules first to maximize layer cache reuse.
 COPY server/go.mod server/go.sum ./server/
 RUN cd /src/server && go mod download
@@ -10,6 +13,8 @@ RUN cd /src/desktop && go mod download
 
 COPY server ./server
 COPY desktop ./desktop
+COPY install-linux.sh ./install-linux.sh
+COPY windows/install-windows.ps1 ./windows/install-windows.ps1
 
 RUN set -eu; \
     VER="${BUILD_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
@@ -27,12 +32,22 @@ RUN set -eu; \
       CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
         -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${VER}" \
         -o "/out/updates/${target}/phonemonctl" ./cmd/phonemonctl; \
+      stage="/tmp/stage-${target}"; \
+      rm -rf "${stage}"; \
+      mkdir -p "${stage}"; \
+      cp "/out/updates/${target}/phonemon-agentd" "/out/updates/${target}/phonemonctl" /src/install-linux.sh "${stage}/"; \
+      chmod 0755 "${stage}/phonemon-agentd" "${stage}/phonemonctl" "${stage}/install-linux.sh"; \
+      bundle="phonemon-${target}-${VER}.tar.gz"; \
+      tar -czf "/out/updates/${target}/${bundle}" -C "${stage}" phonemon-agentd phonemonctl install-linux.sh; \
+      rm -rf "${stage}"; \
       h_agent_line="$(sha256sum "/out/updates/${target}/phonemon-agentd")"; \
       h_agent="${h_agent_line%% *}"; \
       h_ctl_line="$(sha256sum "/out/updates/${target}/phonemonctl")"; \
       h_ctl="${h_ctl_line%% *}"; \
-      printf '{"version":"%s","target":"%s","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd","sha256":"%s"},{"name":"phonemonctl","filename":"phonemonctl","sha256":"%s"}]}\n' \
-        "${VER}" "${target}" "${h_agent}" "${h_ctl}" > "/out/updates/${target}/latest.json"; \
+      h_bundle_line="$(sha256sum "/out/updates/${target}/${bundle}")"; \
+      h_bundle="${h_bundle_line%% *}"; \
+      printf '{"version":"%s","target":"%s","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd","sha256":"%s"},{"name":"phonemonctl","filename":"phonemonctl","sha256":"%s"}],"bundle":{"filename":"%s","sha256":"%s"}}\n' \
+        "${VER}" "${target}" "${h_agent}" "${h_ctl}" "${bundle}" "${h_bundle}" > "/out/updates/${target}/latest.json"; \
     done; \
     for arch in amd64 arm64; do \
       target="windows-${arch}"; \
@@ -40,10 +55,24 @@ RUN set -eu; \
       CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -trimpath \
         -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${VER}" \
         -o "/out/updates/${target}/phonemon-winservice.exe" ./cmd/phonemon-winservice; \
+      stage="/tmp/stage-${target}"; \
+      rm -rf "${stage}"; \
+      mkdir -p "${stage}"; \
+      cp "/out/updates/${target}/phonemon-winservice.exe" /src/windows/install-windows.ps1 "${stage}/"; \
+      bundle="phonemon-${target}-${VER}.zip"; \
+      if [ -f "/out/updates/${target}/phonemon-session-helper.exe" ]; then \
+        cp "/out/updates/${target}/phonemon-session-helper.exe" "${stage}/"; \
+        (cd "${stage}" && zip -q "/out/updates/${target}/${bundle}" phonemon-winservice.exe phonemon-session-helper.exe install-windows.ps1); \
+      else \
+        (cd "${stage}" && zip -q "/out/updates/${target}/${bundle}" phonemon-winservice.exe install-windows.ps1); \
+      fi; \
+      rm -rf "${stage}"; \
       h_win_line="$(sha256sum "/out/updates/${target}/phonemon-winservice.exe")"; \
       h_win="${h_win_line%% *}"; \
-      printf '{"version":"%s","target":"%s","artifacts":[{"name":"phonemon-winservice.exe","filename":"phonemon-winservice.exe","sha256":"%s"}]}\n' \
-        "${VER}" "${target}" "${h_win}" > "/out/updates/${target}/latest.json"; \
+      h_bundle_line="$(sha256sum "/out/updates/${target}/${bundle}")"; \
+      h_bundle="${h_bundle_line%% *}"; \
+      printf '{"version":"%s","target":"%s","artifacts":[{"name":"phonemon-winservice.exe","filename":"phonemon-winservice.exe","sha256":"%s"}],"bundle":{"filename":"%s","sha256":"%s"}}\n' \
+        "${VER}" "${target}" "${h_win}" "${bundle}" "${h_bundle}" > "/out/updates/${target}/latest.json"; \
     done
 
 FROM docker.io/library/eclipse-temurin:17-jdk-jammy AS android-builder
