@@ -57,8 +57,7 @@ sudo podctl exec -u 1883 iot iot-mqtt -- mosquitto_passwd /mosquitto/data/passwd
 sudo podctl restart iot
 ```
 
-When migrating from a legacy host directory, remove any hardcoded `mqtt.password` and `frontend.auth_token` fields from `/app/data/configuration.yaml`.
-`iot-z2m` injects `ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD` from the `iot_z2m_mqtt_password` Podman secret.
+`iot-z2m` injects `ZIGBEE2MQTT_CONFIG_MQTT_PASSWORD` from the `iot_z2m_mqtt_password` Podman secret. Do not hardcode `mqtt.password` or `frontend.auth_token` in `/app/data/configuration.yaml`.
 
 ## Updates
 

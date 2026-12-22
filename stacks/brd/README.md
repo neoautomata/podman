@@ -27,7 +27,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 `podctl apply brd` prompts for:
 
 - `brd_repo` (host variable in `/etc/podctl/vars.toml`): Absolute path to the local `brd` repository checkout.
-- `brd_ts_authkey` (Podman secret): Tailscale auth key passed as `TS_AUTHKEY` for initial `tsnet` enrollment. When migrated `tsnet` state already exists in `/data/tailscale`, `tsnet` reuses the existing node identity.
+- `brd_ts_authkey` (Podman secret): Tailscale auth key passed as `TS_AUTHKEY` for initial `tsnet` enrollment. When `tsnet` state already exists in `/data/tailscale`, `tsnet` reuses the existing node identity.
 
 ## Authentication and Network Isolation
 
@@ -55,49 +55,34 @@ Adjust these fields for containerized execution:
 - `"trust_webauth_header": true`
 - `"trusted_proxy_tags": ["tag:gw"]`
 
-## Migrating from `/root/brd`
+## Initial Deployment
 
-Complete these steps on the host to migrate an existing `/root/brd` installation to `podctl`:
-
-1. Stop and disable the legacy `/root/brd` service so it does not conflict with the `tsnet` node name.
-1. Apply `gw` first if it is not installed yet.
-1. Stage the `brd` user, secret, host variable, Quadlet units, and `gw` drops without starting the container:
+Apply `gw` first. Next, stage the `brd` user, secret, host variable, Quadlet units, and `gw` drops without starting the container:
 
 ```bash
 sudo podctl apply --no-start brd
 ```
 
-1. Build the initial `localhost/brd:latest` image from your local checkout:
+Build the initial `localhost/brd:latest` image from your local repository:
 
 ```bash
 sudo podctl update run brd
 ```
 
-1. Copy `/root/brd/config.json` into `~brd/config/config.json`, fix ownership and permissions, and update the container fields listed above:
+Create `~brd/config/config.json` with mode `0600` and owner `brd:brd` using the container settings listed above:
 
 ```bash
 sudo install -d -m 0700 -o brd -g brd ~brd/config
-sudo install -m 0600 -o brd -g brd /root/brd/config.json ~brd/config/config.json
+sudo install -m 0600 -o brd -g brd /dev/null ~brd/config/config.json
 sudo "$EDITOR" ~brd/config/config.json
 ```
 
-1. Archive your existing `brd` data directory (the `data_dir` path from your legacy `/root/brd/config.json`) and import it into `brd-data.volume`:
-
-```bash
-sudo tar -C /path/to/legacy-data-dir -cf /tmp/brd-data.tar .
-sudo podctl volume import brd brd-data /tmp/brd-data.tar
-sudo rm -f /tmp/brd-data.tar
-```
-
-1. Start the `brd` container and verify its status and logs:
+Start the stack and check its status:
 
 ```bash
 sudo podctl apply brd
 sudo podctl status brd
-sudo podctl logs -f brd brd
 ```
-
-`brd` sets mode `0700` on `/data` and its subdirectories on startup.
 
 ## Updating `brd`
 

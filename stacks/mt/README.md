@@ -26,7 +26,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `mone
 `podctl apply mt` prompts for:
 
 - `moneytracker_repo` (host variable in `/etc/podctl/vars.toml`): Absolute path to the local `moneytracker` repository.
-- `mt_ts_authkey` (Podman secret): Tailscale auth key passed as `TS_AUTHKEY` for initial `tsnet` enrollment. When migrated `tsnet` state already exists in `/data/tailscale`, `tsnet` reuses the existing node identity.
+- `mt_ts_authkey` (Podman secret): Tailscale auth key passed as `TS_AUTHKEY` for initial `tsnet` enrollment. When `tsnet` state already exists in `/data/tailscale`, `tsnet` reuses the existing node identity.
 
 ## Authentication and Network Isolation
 
@@ -41,41 +41,28 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `mone
 > `mt.container` sets `MONEYTRACKER_TRUSTED_PROXY_TAGS=tag:gw` so `moneytracker` accepts `X-WEBAUTH-USER` only from `gw`.
 > Restrict `tag:mt:80` in your Tailscale ACL policy so only `tag:gw` and authorized tailnet peers can reach `mt`.
 
-## Migrating from `/root/moneytracker`
+## Initial Deployment
 
-Complete these steps on the host to migrate an existing `/root/moneytracker` Docker instance to `podctl`:
-
-1. Stop and disable the legacy `moneytracker` container so SQLite finishes pending writes and the `tsnet` node name does not conflict.
-1. Apply `gw` first if it is not installed yet.
-1. Stage the `mt` user, secret, host variable, Quadlet units, and `gw` drops without starting the container:
+Apply `gw` first. Next, stage the `mt` user, secret, host variable, Quadlet units, and `gw` drops without starting the container:
 
 ```bash
 sudo podctl apply --no-start mt
 ```
 
-1. Build the initial `localhost/moneytracker:latest` image from your local repository:
+Build the initial `localhost/moneytracker:latest` image from your local repository:
 
 ```bash
 sudo podctl update run mt
 ```
 
-1. Archive the SQLite database files and `tailscale/` state from `/root/moneytracker`, excluding the legacy binary and `.bak` file, and import them into `mt-data.volume`:
-
-```bash
-sudo tar -C /root/moneytracker --exclude='./moneytracker' --exclude='./moneytracker.sqlite.bak' -cf /tmp/mt-data.tar .
-sudo podctl volume import mt mt-data /tmp/mt-data.tar
-sudo rm -f /tmp/mt-data.tar
-```
-
-1. Start the `mt` container and check its status and logs:
+Start the stack and check its status:
 
 ```bash
 sudo podctl apply mt
 sudo podctl status mt
-sudo podctl logs -f mt mt
 ```
 
-`moneytracker` preserves permissions on the existing `moneytracker.sqlite` file and reuses the `tsnet` node state in `/data/tailscale`.
+Open `https://mt.<SITE_DOMAIN>/admin` to complete first-administrator setup.
 
 ## Updating `mt`
 
