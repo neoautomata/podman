@@ -1,0 +1,85 @@
+name = "immich"
+description = "Immich photo and video management server with Tailscale sidecar in a shared Podman pod"
+user = "immich"
+rootful = false
+primary_unit = "immich-pod.service"
+
+units = [
+  "immich.pod",
+  "immich-ts-state.volume",
+  "immich-db-data.volume",
+  "immich-ml-cache.volume",
+  "immich-ts.container",
+  "immich-db.container",
+  "immich-valkey.container",
+  "immich-ml.container",
+  "immich-server.container.tmpl",
+]
+
+[[secrets]]
+name = "immich_ts_authkey"
+prompt = "Tailscale auth key for immich"
+sensitive = true
+
+[[secrets]]
+name = "immich_db_password"
+prompt = "PostgreSQL password for immich (alphanumeric only)"
+sensitive = true
+pattern = '^[A-Za-z0-9]+$'
+
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+pattern = '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+
+[[host_vars]]
+name = "data_dir"
+prompt = "Host path for Immich /data media storage (for example /mnt/immich-data)"
+sensitive = false
+pattern = '^/([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$'
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "immich.caddy"
+src = "drops/immich.caddy.tmpl"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "immich.caddy"
+src = "drops/immich-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "immich-ts.service"
+
+[[update.images]]
+repo = "ghcr.io/immich-app/immich-server"
+local_image = "ghcr.io/immich-app/immich-server:v4"
+tag_pattern = '^v4\.[0-9]+\.[0-9]+$'
+service = "immich-server.service"
+
+[[update.images]]
+repo = "ghcr.io/immich-app/immich-machine-learning"
+local_image = "ghcr.io/immich-app/immich-machine-learning:v4"
+tag_pattern = '^v4\.[0-9]+\.[0-9]+$'
+service = "immich-ml.service"
+
+[[update.images]]
+repo = "docker.io/valkey/valkey"
+local_image = "docker.io/valkey/valkey:9"
+tag_pattern = '^9\.[0-9]+\.[0-9]+$'
+service = "immich-valkey.service"
+
+[backup]
+enabled = true
+volumes = ["immich-ts-state"]
+include_config = false

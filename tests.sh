@@ -714,6 +714,7 @@ with open(dst, "w", encoding="utf-8") as fh:
     # Validate with vw, pm, iot route, portal-link, and sample http-service drops installed.
     for tmpl_pair in \
       "$REPO_DIR/stacks/vw/drops/vw.caddy.tmpl:$caddy_dir/services/vw.caddy" \
+      "$REPO_DIR/stacks/immich/drops/immich.caddy.tmpl:$caddy_dir/services/immich.caddy" \
       "$REPO_DIR/stacks/pm/drops/pm.caddy.tmpl:$caddy_dir/services/pm.caddy"; do
       python3 -c '
 import sys
@@ -726,6 +727,7 @@ with open(dst, "w", encoding="utf-8") as fh:
 ' "${tmpl_pair%%:*}" "${tmpl_pair#*:}" "home.example.test"
     done
     cp "$REPO_DIR/stacks/vw/drops/vw-links.caddy" "$caddy_dir/portal-links/vw.caddy"
+    cp "$REPO_DIR/stacks/immich/drops/immich-links.caddy" "$caddy_dir/portal-links/immich.caddy"
     cp "$REPO_DIR/stacks/pm/drops/pm-links.caddy" "$caddy_dir/portal-links/pm.caddy"
     cp "$REPO_DIR/stacks/brd/drops/brd.caddy" "$caddy_dir/services/brd.caddy"
     cp "$REPO_DIR/stacks/brd/drops/brd-http.caddy" "$caddy_dir/http-services/brd.caddy"

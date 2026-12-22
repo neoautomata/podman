@@ -1,0 +1,53 @@
+[Unit]
+Description=PostgreSQL with VectorChord for Immich
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=immich-db
+# Pin Postgres and VectorChord explicitly because major upgrades require manual migration.
+Image=ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+Pull=missing
+Pod=immich.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+# Grant minimal capabilities for the Postgres entrypoint to initialize ownership and drop privileges.
+AddCapability=CHOWN
+AddCapability=DAC_OVERRIDE
+AddCapability=FOWNER
+AddCapability=SETGID
+AddCapability=SETUID
+
+# Shared memory for parallel queries and index builds
+ShmSize=256m
+
+# Storage (local disk only; never place live PostgreSQL files on network storage)
+Volume=immich-db-data.volume:/var/lib/postgresql/data:Z
+
+# Secrets
+Secret=immich_db_password
+
+# Environment
+Environment=POSTGRES_USER=postgres
+Environment=POSTGRES_DB=immich
+Environment=POSTGRES_PASSWORD_FILE=/run/secrets/immich_db_password
+Environment=POSTGRES_INITDB_ARGS=--data-checksums
+Environment=DB_STORAGE_TYPE=SSD
+
+# Health
+HealthCmd=pg_isready -U postgres -d immich || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target default.target

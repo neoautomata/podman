@@ -101,7 +101,7 @@ Run the full unit and integration test suite:
 
 - [User Guide](docs/USER_GUIDE.md): Full CLI reference, `stack.toml` schema, templates, cross-stack drops, mixed networks, secrets, and troubleshooting.
 - [Agent Guide](AGENTS.md): Repository map, package boundaries, testing commands, and engineering rules for AI coding agents.
-- Stack Guides: [Gateway (`gw`)](stacks/gw/README.md), [Board (`brd`)](stacks/brd/README.md), [Forgejo (`fj`)](stacks/fj/README.md), [IoT (`iot`)](stacks/iot/README.md), [Money Tracker (`mt`)](stacks/mt/README.md), [PhoneMon (`pm`)](stacks/pm/README.md), [VictoriaMetrics (`vmetrics`)](stacks/vmetrics/README.md), and [VaultWarden (`vw`)](stacks/vw/README.md).
+- Stack Guides: [Gateway (`gw`)](stacks/gw/README.md), [Board (`brd`)](stacks/brd/README.md), [Forgejo (`fj`)](stacks/fj/README.md), [Immich (`immich`)](stacks/immich/README.md), [IoT (`iot`)](stacks/iot/README.md), [Money Tracker (`mt`)](stacks/mt/README.md), [PhoneMon (`pm`)](stacks/pm/README.md), [VictoriaMetrics (`vmetrics`)](stacks/vmetrics/README.md), and [VaultWarden (`vw`)](stacks/vw/README.md).
 
 ## Gateway Authentication Options
 

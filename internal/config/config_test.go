@@ -82,6 +82,26 @@ func TestLoadRealFJStack(t *testing.T) {
 	}
 }
 
+func TestLoadRealImmichStack(t *testing.T) {
+	immichDir := filepath.Join("..", "..", "stacks", "immich")
+	st, err := LoadStack(immichDir)
+	if err != nil {
+		t.Fatalf("LoadStack(stacks/immich) failed: %v", err)
+	}
+	if st.Name != "immich" || st.User != "immich" || st.Rootful || st.PrimaryUnit != "immich-pod.service" {
+		t.Fatalf("unexpected immich stack metadata: %+v", st)
+	}
+	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
+		t.Fatalf("unexpected immich update config: %+v", st.Update)
+	}
+	if len(st.Drops) != 2 {
+		t.Fatalf("expected 2 immich drops, got %d", len(st.Drops))
+	}
+	if !st.Backup.Enabled || len(st.Backup.Volumes) != 1 || st.Backup.Volumes[0] != "immich-ts-state" {
+		t.Fatalf("unexpected immich backup config: %+v", st.Backup)
+	}
+}
+
 func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	stacks, err := DiscoverStacks(filepath.Join("..", ".."))
 	if err != nil {
@@ -95,6 +115,9 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	}
 	if _, ok := stacks["fj"]; !ok {
 		t.Fatal("expected fj stack in repo")
+	}
+	if _, ok := stacks["immich"]; !ok {
+		t.Fatal("expected immich stack in repo")
 	}
 	if _, ok := stacks["mt"]; !ok {
 		t.Fatal("expected mt stack in repo")

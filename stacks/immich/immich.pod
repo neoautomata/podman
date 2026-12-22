@@ -1,0 +1,8 @@
+[Unit]
+Description=Pod for Immich
+
+[Pod]
+PodName=immich
+
+[Install]
+WantedBy=multi-user.target default.target

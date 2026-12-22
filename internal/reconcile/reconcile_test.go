@@ -707,6 +707,9 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"zigbee_device":            "/dev/serial/by-id/usb-test-zigbee",
 			"vmetrics_ts_authkey":      "tskey-vmetrics",
 			"fj_ts_authkey":            "tskey-fj",
+			"immich_ts_authkey":        "tskey-immich",
+			"immich_db_password":       "immichdbpass123",
+			"data_dir":                 "/mnt/immich-data",
 		}},
 		Out: &out,
 	}
@@ -728,7 +731,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-brd.toml", "podctl-fj.toml", "podctl-gw.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-brd.toml", "podctl-fj.toml", "podctl-gw.toml", "podctl-immich.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
@@ -812,6 +815,20 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	fjPodDrop, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "gw.pod.d", "fj.conf"))
 	if err != nil || !strings.Contains(string(fjPodDrop), "PublishPort=3522:3522") {
 		t.Fatalf("unexpected fj gw.pod.d drop:\n%s\nerr=%v", string(fjPodDrop), err)
+	}
+
+	// Verify immich rendered container and dropped service and portal-link snippets.
+	immichCtr, err := os.ReadFile(filepath.Join(homes, "immich", ".config", "containers", "systemd", "immich-server.container"))
+	if err != nil || !strings.Contains(string(immichCtr), "Volume=/mnt/immich-data:/data") {
+		t.Fatalf("unexpected immich-server.container:\n%s\nerr=%v", string(immichCtr), err)
+	}
+	immichDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "immich.caddy"))
+	if err != nil || !strings.Contains(string(immichDrop), `^CN=immich\.home\.example\.test(,|$)`) {
+		t.Fatalf("unexpected immich.caddy drop:\n%s\nerr=%v", string(immichDrop), err)
+	}
+	immichLinksDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "portal-links", "immich.caddy"))
+	if err != nil || !strings.Contains(string(immichLinksDrop), `ui link "Immich"`) {
+		t.Fatalf("unexpected immich portal-links drop:\n%s\nerr=%v", string(immichLinksDrop), err)
 	}
 
 	// Verify vw dropped into gw/config/services/vw.caddy and gw/config/portal-links/vw.caddy.

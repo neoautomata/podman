@@ -58,17 +58,19 @@ const (
 )
 
 type testPKI struct {
-	serverCAPEM        []byte
-	serverCertPath     string
-	serverKeyPath      string
-	clientCAPath       string
-	vwClientCert       tls.Certificate
-	vwLookalikeCert    tls.Certificate
-	pmClientCert       tls.Certificate
-	pmLookalikeCert    tls.Certificate
-	pmLegacyKidCert    tls.Certificate
-	untrustedCert      tls.Certificate
-	serverRootCertPool *x509.CertPool
+	serverCAPEM         []byte
+	serverCertPath      string
+	serverKeyPath       string
+	clientCAPath        string
+	vwClientCert        tls.Certificate
+	vwLookalikeCert     tls.Certificate
+	immichClientCert    tls.Certificate
+	immichLookalikeCert tls.Certificate
+	pmClientCert        tls.Certificate
+	pmLookalikeCert     tls.Certificate
+	pmLegacyKidCert     tls.Certificate
+	untrustedCert       tls.Certificate
+	serverRootCertPool  *x509.CertPool
 }
 
 func buildTestPKI(t *testing.T, dir string) testPKI {
@@ -145,6 +147,8 @@ func buildTestPKI(t *testing.T, dir string) testPKI {
 
 	_, _, vwCert := issueCert(clientCA, clientCAKey, 3, "vw."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
 	_, _, vwLookalikeCert := issueCert(clientCA, clientCAKey, 4, "vw.homeXexampleYtest", nil, x509.ExtKeyUsageClientAuth)
+	_, _, immichCert := issueCert(clientCA, clientCAKey, 9, "immich."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
+	_, _, immichLookalikeCert := issueCert(clientCA, clientCAKey, 10, "immich.homeXexampleYtest", nil, x509.ExtKeyUsageClientAuth)
 	_, _, pmCert := issueCert(clientCA, clientCAKey, 5, "pm."+testSiteDomain, nil, x509.ExtKeyUsageClientAuth)
 	_, _, pmLookalikeCert := issueCert(clientCA, clientCAKey, 6, "pm.homeXexampleYtest", nil, x509.ExtKeyUsageClientAuth)
 	_, _, pmLegacyKidCert := issueCert(clientCA, clientCAKey, 7, "pm-kid1", nil, x509.ExtKeyUsageClientAuth)
@@ -158,17 +162,19 @@ func buildTestPKI(t *testing.T, dir string) testPKI {
 	}
 
 	return testPKI{
-		serverCAPEM:        srvCAPEM,
-		serverCertPath:     srvCertPath,
-		serverKeyPath:      srvKeyPath,
-		clientCAPath:       clientCAPath,
-		vwClientCert:       vwCert,
-		vwLookalikeCert:    vwLookalikeCert,
-		pmClientCert:       pmCert,
-		pmLookalikeCert:    pmLookalikeCert,
-		pmLegacyKidCert:    pmLegacyKidCert,
-		untrustedCert:      untrustedCert,
-		serverRootCertPool: pool,
+		serverCAPEM:         srvCAPEM,
+		serverCertPath:      srvCertPath,
+		serverKeyPath:       srvKeyPath,
+		clientCAPath:        clientCAPath,
+		vwClientCert:        vwCert,
+		vwLookalikeCert:     vwLookalikeCert,
+		immichClientCert:    immichCert,
+		immichLookalikeCert: immichLookalikeCert,
+		pmClientCert:        pmCert,
+		pmLookalikeCert:     pmLookalikeCert,
+		pmLegacyKidCert:     pmLegacyKidCert,
+		untrustedCert:       untrustedCert,
+		serverRootCertPool:  pool,
 	}
 }
 
@@ -239,6 +245,8 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 	}{
 		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw.caddy.tmpl"), filepath.Join(dir, "services", "vw.caddy"), true},
 		{filepath.Join(repoRoot, "stacks", "vw", "drops", "vw-links.caddy"), filepath.Join(dir, "portal-links", "vw.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "immich", "drops", "immich.caddy.tmpl"), filepath.Join(dir, "services", "immich.caddy"), true},
+		{filepath.Join(repoRoot, "stacks", "immich", "drops", "immich-links.caddy"), filepath.Join(dir, "portal-links", "immich.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm.caddy.tmpl"), filepath.Join(dir, "services", "pm.caddy"), true},
 		{filepath.Join(repoRoot, "stacks", "pm", "drops", "pm-links.caddy"), filepath.Join(dir, "portal-links", "pm.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "iot", "drops", "iot.caddy"), filepath.Join(dir, "services", "iot.caddy"), false},
@@ -546,6 +554,8 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 	noCertClient := newClient(nil, false)
 	vwCertClient := newClient(&pki.vwClientCert, false)
 	vwLookalikeClient := newClient(&pki.vwLookalikeCert, false)
+	immichCertClient := newClient(&pki.immichClientCert, false)
+	immichLookalikeClient := newClient(&pki.immichLookalikeCert, false)
 	pmCertClient := newClient(&pki.pmClientCert, false)
 	pmLookalikeClient := newClient(&pki.pmLookalikeCert, false)
 	pmLegacyKidClient := newClient(&pki.pmLegacyKidCert, false)
@@ -620,6 +630,53 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 	})
 	t.Run("vw_external_valid_jwt_allowed", func(t *testing.T) {
 		resp, _ := doReq(t, noCertClient, "vw."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+
+	// --- immich.home.example.test ---
+	t.Run("immich_lan_no_auth", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "immich."+testSiteDomain, "/", testLANIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+	t.Run("immich_tailnet_no_auth", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "immich."+testSiteDomain, "/", testTailnetIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+	})
+	t.Run("immich_external_unauth_redirects", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "immich."+testSiteDomain, "/", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		}
+	})
+	t.Run("immich_external_matching_client_cert_bypasses_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, immichCertClient, "immich."+testSiteDomain, "/api/server/ping", testExternalIP, "", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200 for CN=immich.%s cert", resp.StatusCode, testSiteDomain)
+		}
+	})
+	t.Run("immich_external_wrong_cn_cert_requires_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, vwCertClient, "immich."+testSiteDomain, "/api/server/ping", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 for wrong CN cert", resp.StatusCode, loc)
+		}
+	})
+	t.Run("immich_external_lookalike_cn_cert_requires_google_auth", func(t *testing.T) {
+		resp, _ := doReq(t, immichLookalikeClient, "immich."+testSiteDomain, "/api/server/ping", testExternalIP, "", "")
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+			t.Fatalf("got %d Location=%q, want 302 for lookalike CN cert", resp.StatusCode, loc)
+		}
+	})
+	t.Run("immich_external_valid_jwt_allowed", func(t *testing.T) {
+		resp, _ := doReq(t, noCertClient, "immich."+testSiteDomain, "/", testExternalIP, kidJWT, "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("got %d, want 200", resp.StatusCode)
 		}

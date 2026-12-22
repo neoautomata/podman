@@ -1,0 +1,32 @@
+[Unit]
+Description=Immich Machine Learning (CPU)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=immich-ml
+Image=ghcr.io/immich-app/immich-machine-learning:v4
+Pull=missing
+Pod=immich.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=immich-ml-cache.volume:/cache:Z
+
+# Health
+HealthCmd=python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3003/ping')" || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

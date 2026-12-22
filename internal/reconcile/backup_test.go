@@ -165,6 +165,33 @@ func TestRenderResticDropInForRealStacks(t *testing.T) {
 			t.Fatalf("iot drop-in missing %q:\n%s", want, iotText)
 		}
 	}
+
+	immich := stacks["immich"]
+	if immich == nil || !immich.Backup.Enabled {
+		t.Fatal("expected immich stack with backup.enabled = true")
+	}
+	immichRaw, immichDirs := RenderResticDropIn(immich, execx.TargetUser{Name: "immich", UID: 1005, GID: 1005, Home: "/home/immich"}, "")
+	if len(immichDirs) != 0 {
+		t.Fatalf("expected no sqlite backup dirs for immich, got %v", immichDirs)
+	}
+	var immichDrop resticDropInSchema
+	md, err = toml.Decode(string(immichRaw), &immichDrop)
+	if err != nil {
+		t.Fatalf("decode immich drop-in TOML: %v\n%s", err, immichRaw)
+	}
+	if len(md.Undecoded()) > 0 {
+		t.Fatalf("immich drop-in has unknown keys for restic-ops: %v", md.Undecoded())
+	}
+	immichText := string(immichRaw)
+	for _, want := range []string{
+		"/home/immich/.local/share/containers/storage/volumes/immich-ts-state/_data",
+		"/home/immich/.local/share/containers/storage/volumes/immich-db-data/**",
+		"/home/immich/.local/share/containers/storage/volumes/immich-ml-cache/**",
+	} {
+		if !strings.Contains(immichText, want) {
+			t.Fatalf("immich drop-in missing %q:\n%s", want, immichText)
+		}
+	}
 }
 
 func TestApplyAndRemoveBackupDropIn(t *testing.T) {

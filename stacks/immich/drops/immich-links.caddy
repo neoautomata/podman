@@ -1,0 +1,4 @@
+transform user {
+	match role authp/user
+	ui link "Immich" "https://immich.{$SITE_DOMAIN}" icon "las la-images"
+}

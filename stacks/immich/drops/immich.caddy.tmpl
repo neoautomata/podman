@@ -1,0 +1,25 @@
+@immich host immich.{$SITE_DOMAIN}
+handle @immich {
+	import named_matchers
+
+	route {
+		@has_cert vars_regexp {http.request.tls.client.subject} ^CN=immich\.{{replace .HostVars.site_domain "." "\\."}}(,|$)
+
+		handle @has_cert {
+			reverse_proxy {
+				import ts_upstream immich 2283
+			}
+		}
+
+		handle @external {
+			authorize with google_auth
+			reverse_proxy {
+				import ts_upstream immich 2283
+			}
+		}
+
+		reverse_proxy {
+			import ts_upstream immich 2283
+		}
+	}
+}
