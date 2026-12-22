@@ -40,6 +40,12 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 | `http://brd.{$SITE_DOMAIN}/img`, `/img.sha`, `/img2`, `/img2.sha`           | No Caddy auth (`@localnet` only)   | Permanent redirect to HTTPS        | Strips `X-WEBAUTH-USER`                                                                           |
 | `http://brd.{$SITE_DOMAIN}` (other paths)                                   | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        | None                                                                                              |
 
+ACL intent:
+
+- Plaintext HTTP serves only the four e-paper display image and hash endpoints on `@localnet`. All other paths and non-LAN traffic redirect to HTTPS.
+- Editing and token endpoints (`/edit*`, `/update*`, `/newtoken*`, `/savetoken*`) require `google_auth_parent` on every network to prevent unauthorized changes.
+- Unauthenticated LAN and Tailscale routes strip `X-WEBAUTH-USER` so clients cannot spoof gateway identity headers.
+
 > [!IMPORTANT]
 > In `~brd/config/config.json`, set `"trust_webauth_header": true` and `"trusted_proxy_tags": ["tag:gw"]`.
 > Restrict `tag:brd:80` in your Tailscale ACL policy so only `tag:gw` and authorized tailnet peers can reach `brd`.

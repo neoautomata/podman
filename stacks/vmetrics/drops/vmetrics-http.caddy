@@ -1,6 +1,8 @@
+# Plaintext HTTP exists only for constrained LAN devices (such as ESPHome nodes) that push logs without TLS.
 http://vlogs.{$SITE_DOMAIN} {
 	import named_matchers
 
+	# Allow log write paths only. Exclude /snapshot/* and UI routes from plaintext HTTP.
 	@vlogs_http_write {
 		path /insert/*
 	}
@@ -22,9 +24,11 @@ http://vlogs.{$SITE_DOMAIN} {
 	}
 }
 
+# Plaintext HTTP exists only for constrained LAN devices (such as ESPHome nodes) that push metrics without TLS.
 http://vmetrics.{$SITE_DOMAIN} {
 	import named_matchers
 
+	# Allow metric write paths only. Exclude /snapshot/*, query, and UI routes from plaintext HTTP.
 	@vmetrics_http_write {
 		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write
 	}

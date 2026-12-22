@@ -2,6 +2,7 @@
 handle @mt {
 	import named_matchers
 
+	# Restrict administrative and mutation endpoints to parents on all networks.
 	@mt_restricted_paths {
 		path /admin* /update*
 	}
@@ -13,6 +14,7 @@ handle @mt {
 		}
 	}
 
+	# Require Google auth for all external read-only access.
 	handle @external {
 		authorize with google_auth
 		reverse_proxy {
@@ -21,6 +23,7 @@ handle @mt {
 		}
 	}
 
+	# Allow unauthenticated read-only viewing on LAN and Tailscale, stripping spoofed auth headers.
 	handle {
 		reverse_proxy {
 			import ts_upstream mt 80

@@ -1,3 +1,4 @@
+# Require Google auth for Grafana on all networks and forward the verified email to auth proxy.
 @grafana host grafana.{$SITE_DOMAIN}
 handle @grafana {
 	authorize with google_auth
@@ -11,10 +12,12 @@ handle @grafana {
 handle @vlogs {
 	import named_matchers
 
+	# Allow unauthenticated internal log ingestion and host backup snapshot calls.
 	@vlogs_ingest {
 		path /insert/* /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
 	}
 
+	# Require admin auth for all external VictoriaLogs traffic because upstream has no auth.
 	handle @external {
 		authorize with google_auth_admin
 		reverse_proxy {
@@ -29,6 +32,7 @@ handle @vlogs {
 			}
 		}
 
+		# Require admin auth for UI, query, and admin paths even on LAN and Tailscale.
 		handle {
 			authorize with google_auth_admin
 			reverse_proxy {
@@ -38,6 +42,7 @@ handle @vlogs {
 	}
 }
 
+# Require admin auth for vmalert on all networks (no unauthenticated internal endpoints needed).
 @vmalert host vmalert.{$SITE_DOMAIN}
 handle @vmalert {
 	authorize with google_auth_admin
@@ -50,10 +55,12 @@ handle @vmalert {
 handle @vmetrics {
 	import named_matchers
 
+	# Allow unauthenticated internal metric writes, read-only PromQL queries (such as brd battery checks), and host backup snapshots.
 	@vmetrics_ingest {
 		path /api/v1/write /api/v1/import* /write /influx/write /prometheus/api/v1/write /api/v1/query /api/v1/query_range /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
 	}
 
+	# Require admin auth for all external VictoriaMetrics traffic because upstream has no auth.
 	handle @external {
 		authorize with google_auth_admin
 		reverse_proxy {
@@ -68,6 +75,7 @@ handle @vmetrics {
 			}
 		}
 
+		# Require admin auth for UI and destructive admin endpoints even on LAN and Tailscale.
 		handle {
 			authorize with google_auth_admin
 			reverse_proxy {

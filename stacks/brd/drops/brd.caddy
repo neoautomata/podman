@@ -2,6 +2,7 @@
 handle @brd {
 	import named_matchers
 
+	# Restrict display editing and token management to parents on all networks.
 	@brd_restricted_paths {
 		path /edit* /update* /newtoken* /savetoken*
 	}
@@ -13,6 +14,7 @@ handle @brd {
 		}
 	}
 
+	# Require Google auth for all external read-only display access.
 	handle @external {
 		authorize with google_auth
 		reverse_proxy {
@@ -21,6 +23,7 @@ handle @brd {
 		}
 	}
 
+	# Allow unauthenticated read-only viewing on LAN and Tailscale, stripping spoofed auth headers.
 	handle {
 		reverse_proxy {
 			import ts_upstream brd 80

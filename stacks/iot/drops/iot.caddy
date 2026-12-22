@@ -2,6 +2,7 @@
 handle @mqtt {
 	import named_matchers
 
+	# Require admin auth for external MQTT WebSocket access.
 	handle @external {
 		authorize with google_auth_admin
 		reverse_proxy {
@@ -9,6 +10,7 @@ handle @mqtt {
 		}
 	}
 
+	# Allow local IoT clients on LAN and Tailscale to connect without Google auth.
 	handle {
 		reverse_proxy {
 			import ts_upstream iot 9001
@@ -16,6 +18,7 @@ handle @mqtt {
 	}
 }
 
+# Require admin auth for Zigbee2MQTT UI on all networks because upstream has no auth.
 @z2m host z2m.{$SITE_DOMAIN}
 handle @z2m {
 	authorize with google_auth_admin

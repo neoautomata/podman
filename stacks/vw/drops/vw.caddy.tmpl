@@ -3,6 +3,7 @@ handle @vw {
 	import named_matchers
 
 	route {
+		# Allow Bitwarden mobile and desktop sync clients with a trusted mTLS client certificate.
 		@has_cert vars_regexp {http.request.tls.client.subject} ^CN=vw\.{{replace .HostVars.site_domain "." "\\."}}(,|$)
 
 		handle @has_cert {
@@ -11,6 +12,7 @@ handle @vw {
 			}
 		}
 
+		# Require Google auth for external browser clients without a client certificate.
 		handle @external {
 			authorize with google_auth
 			reverse_proxy {
@@ -18,6 +20,7 @@ handle @vw {
 			}
 		}
 
+		# Allow LAN and Tailscale clients directly because Vaultwarden enforces vault auth.
 		reverse_proxy {
 			import ts_upstream vw 80
 		}

@@ -1,5 +1,6 @@
 @pm host pm.{$SITE_DOMAIN}
 handle @pm {
+	# Authenticate mobile telemetry ingestion via mutual TLS client certificate CN.
 	@pm_ingest path /ingest/v1 /ingest/v1/*
 	handle @pm_ingest {
 		@pm_has_cert vars_regexp pm_cert {http.request.tls.client.subject} (^|,)CN=pm\.{{replace .HostVars.site_domain "." "\\."}}(,|$)
@@ -14,6 +15,7 @@ handle @pm {
 		}
 	}
 
+	# Restrict web dashboard and admin routes to parents, stripping X-Client-Cert-CN.
 	handle {
 		authorize with google_auth_parent
 		reverse_proxy {

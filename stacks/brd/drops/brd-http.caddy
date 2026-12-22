@@ -1,6 +1,8 @@
+# Plaintext HTTP exists only for ESPHome e-paper displays on the local LAN.
 http://brd.{$SITE_DOMAIN} {
 	import named_matchers
 
+	# Allow only the image and hash paths fetched by e-paper displays.
 	@brd_epaper_paths {
 		path /img /img.sha /img2 /img2.sha
 	}
@@ -9,15 +11,18 @@ http://brd.{$SITE_DOMAIN} {
 		handle @brd_epaper_paths {
 			reverse_proxy {
 				import ts_upstream brd 80
+				# Strip X-WEBAUTH-USER so unauthenticated LAN clients cannot spoof identity.
 				header_up -X-WEBAUTH-USER
 			}
 		}
 
+		# Redirect all other paths (including /edit* and token routes) to HTTPS auth.
 		handle {
 			redir https://{host}{uri} permanent
 		}
 	}
 
+	# Redirect all non-LAN (Tailscale and Internet) HTTP traffic to HTTPS.
 	handle {
 		redir https://{host}{uri} permanent
 	}

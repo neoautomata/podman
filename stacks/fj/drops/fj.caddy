@@ -2,6 +2,7 @@
 handle @fj {
 	import named_matchers
 
+	# Require Google auth for external web access before reaching Forgejo login.
 	handle @external {
 		authorize with google_auth
 		reverse_proxy {
@@ -9,6 +10,7 @@ handle @fj {
 		}
 	}
 
+	# Allow LAN and Tailscale clients directly because Forgejo enforces its own account auth.
 	handle {
 		reverse_proxy {
 			import ts_upstream fj 3000
