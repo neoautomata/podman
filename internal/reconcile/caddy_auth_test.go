@@ -248,6 +248,8 @@ func stageTestCaddyDir(t *testing.T, pki testPKI) (string, string) {
 		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd.caddy"), filepath.Join(dir, "services", "brd.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd-http.caddy"), filepath.Join(dir, "http-services", "brd.caddy"), false},
 		{filepath.Join(repoRoot, "stacks", "brd", "drops", "brd-links.caddy"), filepath.Join(dir, "portal-links", "brd.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "mt", "drops", "mt.caddy"), filepath.Join(dir, "services", "mt.caddy"), false},
+		{filepath.Join(repoRoot, "stacks", "mt", "drops", "mt-links.caddy"), filepath.Join(dir, "portal-links", "mt.caddy"), false},
 	} {
 		raw, err := os.ReadFile(cp.src)
 		if err != nil {
@@ -957,6 +959,93 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			loc := resp.Header.Get("Location")
 			if resp.StatusCode != http.StatusMovedPermanently || !strings.HasPrefix(loc, "https://brd."+testSiteDomain) {
 				t.Fatalf("xff=%s: got %d Location=%q, want 301 to https://brd.%s", xff, resp.StatusCode, loc, testSiteDomain)
+			}
+		}
+	})
+
+	// --- mt.home.example.test (HTTPS) ---
+	t.Run("mt_readonly_lan_and_tailnet_no_auth_and_no_spoofed_webauth_user", func(t *testing.T) {
+		for _, path := range []string{"/", "/rates"} {
+			for _, xff := range []string{testLANIP, testTailnetIP} {
+				url := fmt.Sprintf("https://mt.%s:%d%s", testSiteDomain, httpsPort, path)
+				req, err := http.NewRequest(http.MethodGet, url, nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				req.Header.Set("X-Forwarded-For", xff)
+				req.Header.Set("X-WEBAUTH-USER", "spoofed@example.test")
+				req.Header.Set("X-Token-User-Email", "spoofed-token@example.test")
+				resp, err := noCertClient.Do(req)
+				if err != nil {
+					t.Fatalf("path=%s xff=%s: request failed: %v", path, xff, err)
+				}
+				bodyBytes, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					t.Fatalf("read body: %v", readErr)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("path=%s xff=%s: got %d, want 200", path, xff, resp.StatusCode)
+				}
+				var echo map[string]string
+				if err := json.Unmarshal(bodyBytes, &echo); err != nil {
+					t.Fatalf("path=%s xff=%s: unmarshal echo: %v", path, xff, err)
+				}
+				if echo["webauth_user"] != "" {
+					t.Fatalf("path=%s xff=%s: expected empty X-WEBAUTH-USER on unauthenticated route, got %q", path, xff, echo["webauth_user"])
+				}
+			}
+		}
+	})
+	t.Run("mt_readonly_external_requires_google_auth", func(t *testing.T) {
+		for _, path := range []string{"/", "/rates"} {
+			resp, _ := doReq(t, noCertClient, "mt."+testSiteDomain, path, testExternalIP, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("path=%s: got %d Location=%q, want 302 to auth", path, resp.StatusCode, loc)
+			}
+		}
+	})
+	t.Run("mt_readonly_external_allows_kid_jwt_and_sets_webauth_user", func(t *testing.T) {
+		resp, body := doReq(t, noCertClient, "mt."+testSiteDomain, "/", testExternalIP, kidJWT, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d, want 200", resp.StatusCode)
+		}
+		var echo map[string]string
+		if err := json.Unmarshal([]byte(body), &echo); err != nil {
+			t.Fatalf("unmarshal echo: %v", err)
+		}
+		if echo["webauth_user"] != "test@example.test" {
+			t.Fatalf("expected X-WEBAUTH-USER=test@example.test, got %q", echo["webauth_user"])
+		}
+	})
+	t.Run("mt_restricted_paths_require_google_auth_parent_on_all_networks", func(t *testing.T) {
+		for _, path := range []string{"/admin", "/admin/settings", "/update"} {
+			for _, xff := range []string{testLANIP, testTailnetIP, testExternalIP} {
+				resp, _ := doReq(t, noCertClient, "mt."+testSiteDomain, path, xff, "", "")
+				loc := resp.Header.Get("Location")
+				if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+					t.Fatalf("path=%s xff=%s: unauth got %d Location=%q, want 302 to auth", path, xff, resp.StatusCode, loc)
+				}
+
+				respKid, _ := doReq(t, noCertClient, "mt."+testSiteDomain, path, xff, kidJWT, "")
+				if respKid.StatusCode != http.StatusForbidden {
+					t.Fatalf("path=%s xff=%s: kid JWT got %d, want 403", path, xff, respKid.StatusCode)
+				}
+
+				for _, jwt := range []string{parentJWT, adminJWT} {
+					respOK, body := doReq(t, noCertClient, "mt."+testSiteDomain, path, xff, jwt, "")
+					if respOK.StatusCode != http.StatusOK {
+						t.Fatalf("path=%s xff=%s: parent/admin JWT got %d, want 200", path, xff, respOK.StatusCode)
+					}
+					var echo map[string]string
+					if err := json.Unmarshal([]byte(body), &echo); err != nil {
+						t.Fatalf("path=%s xff=%s: unmarshal echo: %v", path, xff, err)
+					}
+					if echo["webauth_user"] != "test@example.test" {
+						t.Fatalf("path=%s xff=%s: expected X-WEBAUTH-USER=test@example.test, got %q", path, xff, echo["webauth_user"])
+					}
+				}
 			}
 		}
 	})

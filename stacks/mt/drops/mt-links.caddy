@@ -1,0 +1,4 @@
+transform user {
+	match role authp/user
+	ui link "Money Tracker" "https://mt.{$SITE_DOMAIN}" icon "las la-piggy-bank"
+}

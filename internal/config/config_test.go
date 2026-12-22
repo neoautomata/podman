@@ -38,6 +38,26 @@ func TestLoadRealBRDStack(t *testing.T) {
 	}
 }
 
+func TestLoadRealMTStack(t *testing.T) {
+	mtDir := filepath.Join("..", "..", "stacks", "mt")
+	st, err := LoadStack(mtDir)
+	if err != nil {
+		t.Fatalf("LoadStack(stacks/mt) failed: %v", err)
+	}
+	if st.Name != "mt" || st.User != "mt" || st.Rootful || st.PrimaryUnit != "mt.service" {
+		t.Fatalf("unexpected mt stack metadata: %+v", st)
+	}
+	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Builds) != 1 || len(st.Update.Images) != 0 {
+		t.Fatalf("unexpected mt update config: %+v", st.Update)
+	}
+	if len(st.Drops) != 2 {
+		t.Fatalf("expected 2 mt drops, got %d", len(st.Drops))
+	}
+	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "moneytracker" {
+		t.Fatalf("unexpected mt backup config: %+v", st.Backup)
+	}
+}
+
 func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	stacks, err := DiscoverStacks(filepath.Join("..", ".."))
 	if err != nil {
@@ -49,6 +69,9 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if _, ok := stacks["brd"]; !ok {
 		t.Fatal("expected brd stack in repo")
 	}
+	if _, ok := stacks["mt"]; !ok {
+		t.Fatal("expected mt stack in repo")
+	}
 	if _, ok := stacks["vw"]; !ok {
 		t.Fatal("expected vw stack in repo")
 	}
@@ -59,8 +82,8 @@ func TestDiscoverRealGWAndVWStacksOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TopologicalOrder failed: %v", err)
 	}
-	if len(ordered) < 6 || ordered[0].Name != "gw" || ordered[1].Name != "brd" || ordered[2].Name != "iot" || ordered[3].Name != "pm" || ordered[4].Name != "vmetrics" || ordered[5].Name != "vw" {
-		t.Fatalf("expected gw before brd, iot, pm, vmetrics, and vw, got %v", ordered)
+	if len(ordered) < 7 || ordered[0].Name != "gw" || ordered[1].Name != "brd" || ordered[2].Name != "iot" || ordered[3].Name != "mt" || ordered[4].Name != "pm" || ordered[5].Name != "vmetrics" || ordered[6].Name != "vw" {
+		t.Fatalf("expected gw before brd, iot, mt, pm, vmetrics, and vw, got %v", ordered)
 	}
 }
 

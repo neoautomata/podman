@@ -1,0 +1,35 @@
+[Unit]
+Description=Money Tracker Server (mt)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=mt
+Image=localhost/moneytracker:latest
+AutoUpdate=local
+Pull=never
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=mt-data.volume:/data:Z
+
+# Secrets
+Secret=mt_ts_authkey,type=env,target=TS_AUTHKEY
+
+# Environment
+Environment=MONEYTRACKER_DB_PATH=/data/moneytracker.sqlite
+Environment=MONEYTRACKER_TAILSCALE_DIR=/data/tailscale
+Environment=MONEYTRACKER_TAILSCALE_HOSTNAME=mt
+Environment=MONEYTRACKER_TRUSTED_PROXY_TAGS=tag:gw
+
+# tsnet mode exposes no localhost TCP listener for a local health probe.
+
+[Service]
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target default.target

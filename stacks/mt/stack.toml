@@ -1,0 +1,61 @@
+name = "mt"
+description = "Money Tracker server with embedded Tailscale tsnet"
+user = "mt"
+rootful = false
+primary_unit = "mt.service"
+
+units = [
+  "mt-data.volume",
+  "mt.container",
+]
+
+[[secrets]]
+name = "mt_ts_authkey"
+prompt = "Tailscale auth key for mt"
+sensitive = true
+
+[[host_vars]]
+name = "moneytracker_repo"
+prompt = "Absolute path to local moneytracker repository"
+sensitive = false
+pattern = '^/[^[:cntrl:]]+$'
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "mt.caddy"
+src = "drops/mt.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "mt.caddy"
+src = "drops/mt-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.builds]]
+containerfile = "mt.containerfile"
+local_image = "localhost/moneytracker:latest"
+service = "mt.service"
+source_repo_var = "moneytracker_repo"
+source_branch = "main"
+source_pull = true
+
+[backup]
+enabled = true
+volumes = ["mt-data"]
+include_config = false
+excludes = [
+  "mt-data:moneytracker.sqlite*",
+]
+
+[[backup.sqlite]]
+name = "moneytracker"
+volume = "mt-data"
+db_path = "moneytracker.sqlite"
+file_prefix = "backup-"
+file_suffix = ".sqlite3"
+retention_days = 10

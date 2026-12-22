@@ -1,0 +1,30 @@
+@mt host mt.{$SITE_DOMAIN}
+handle @mt {
+	import named_matchers
+
+	@mt_restricted_paths {
+		path /admin* /update*
+	}
+	handle @mt_restricted_paths {
+		authorize with google_auth_parent
+		reverse_proxy {
+			import ts_upstream mt 80
+			header_up X-WEBAUTH-USER {header.X-Token-User-Email}
+		}
+	}
+
+	handle @external {
+		authorize with google_auth
+		reverse_proxy {
+			import ts_upstream mt 80
+			header_up X-WEBAUTH-USER {header.X-Token-User-Email}
+		}
+	}
+
+	handle {
+		reverse_proxy {
+			import ts_upstream mt 80
+			header_up -X-WEBAUTH-USER
+		}
+	}
+}
