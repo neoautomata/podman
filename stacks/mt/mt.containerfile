@@ -14,7 +14,7 @@ RUN set -eu; \
       -ldflags="-s -w -extldflags '-static' -X github.com/neoautomata/moneytracker/internal/version.buildVersion=${VER}" \
       -o /out/moneytracker ./cmd/moneytracker
 
-FROM docker.io/library/alpine:3.21
+FROM docker.io/library/alpine:3.25
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S app \
     && adduser -u 10001 -S -G app -h /data -D app \

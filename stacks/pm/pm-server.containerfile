@@ -1,4 +1,4 @@
-FROM docker.io/library/golang:1.26-alpine AS go-builder
+FROM docker.io/library/golang:1.27-alpine AS go-builder
 ARG BUILD_VERSION=""
 WORKDIR /src
 
@@ -90,7 +90,7 @@ RUN --mount=type=secret,id=android_keystore \
     printf '{"version":"%s","filename":"%s","sha256":"%s"}\n' \
       "${VER}" "${APK_NAME}" "${APK_SHA}" > /out/updates/android/latest.json
 
-FROM docker.io/library/alpine:3.21
+FROM docker.io/library/alpine:3.25
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S app \
     && adduser -u 10001 -S -G app -h /data -D app \

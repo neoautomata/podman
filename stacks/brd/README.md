@@ -16,7 +16,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 ## Components
 
 - `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It mounts `~brd/config/config.json` read-only at `/config/config.json` and mounts `brd-data.volume` at `/data`. It sets `ShmSize=256m` for headless Chromium and injects `TS_AUTHKEY` from the `brd_ts_authkey` secret.
-- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.21` with Chromium and fonts. The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`.
+- `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.25` with Chromium and fonts. The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`.
 - `brd-data.volume`: Persistent storage volume for notes (`contents/`), Google OAuth2 files (`client_secret.json`, `token.json`), Tailscale `tsnet` state (`tailscale/`), and rendered display files (`screenshots/`, `imgs/`).
 - `drops/brd.caddy`: HTTPS Caddy route for `brd.{$SITE_DOMAIN}`, dropped into `gw`'s `services` slot.
 - `drops/brd-http.caddy`: LAN-only HTTP Caddy route for `http://brd.{$SITE_DOMAIN}`, dropped into `gw`'s `http_services` slot. On `@localnet`, it serves only `/img`, `/img.sha`, `/img2`, and `/img2.sha` and redirects all other paths to HTTPS.

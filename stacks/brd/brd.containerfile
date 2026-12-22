@@ -7,7 +7,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/brd ./cmd/brd
 
-FROM docker.io/library/alpine:3.21
+FROM docker.io/library/alpine:3.25
 RUN apk add --no-cache ca-certificates chromium font-dejavu font-noto font-noto-emoji tzdata \
     && addgroup -g 10001 -S app \
     && adduser -u 10001 -S -G app -h /data -D app \
