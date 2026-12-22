@@ -230,7 +230,7 @@ retention_days = 7
 	}
 
 	// Dry-run must preview the restic drop-in without writing it or creating backupOutDir.
-	diffRep, err := eng.Apply(context.Background(), stacks, nil, Options{
+	diffRep, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		DryRun:        true,
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      varsPath,
@@ -255,7 +255,7 @@ retention_days = 7
 	}
 
 	// Real Apply writes the drop-in and creates the SQLite backup directory.
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      varsPath,
 		SystemdDir:    systemdDir,
@@ -340,7 +340,7 @@ file_prefix = "backup-"
 		t.Fatalf("DiscoverStacks: %v", err)
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      varsPath,
 		SystemdDir:    systemdDir,
@@ -430,7 +430,7 @@ func TestValidateResticDropInSuccessWithTrailingSlash(t *testing.T) {
 		Out:        &bytes.Buffer{},
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      filepath.Join(tmp, "vars.toml"),
 		SystemdDir:    filepath.Join(tmp, "systemd"),
@@ -476,7 +476,7 @@ func TestValidateResticDropInFailureReverts(t *testing.T) {
 			Out:        &bytes.Buffer{},
 		}
 
-		_, err := eng.Apply(context.Background(), stacks, nil, Options{
+		_, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 			BinPath:       "/usr/local/bin/podctl",
 			VarsPath:      filepath.Join(tmp, "vars.toml"),
 			SystemdDir:    filepath.Join(tmp, "systemd"),
@@ -523,7 +523,7 @@ func TestValidateResticDropInFailureReverts(t *testing.T) {
 			Out:        &bytes.Buffer{},
 		}
 
-		_, err := eng.Apply(context.Background(), stacks, nil, Options{
+		_, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 			BinPath:       "/usr/local/bin/podctl",
 			VarsPath:      filepath.Join(tmp, "vars.toml"),
 			SystemdDir:    filepath.Join(tmp, "systemd"),
@@ -576,7 +576,7 @@ func TestDisableBackupPrunesManagedDropIn(t *testing.T) {
 		ResticConfDir: resticDir,
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, opts); err != nil {
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), opts); err != nil {
 		t.Fatalf("initial Apply: %v", err)
 	}
 	dropInPath := filepath.Join(resticDir, "podctl-app.toml")
@@ -693,7 +693,7 @@ func TestApplyBackupRejectsSymlinkBackupDir(t *testing.T) {
 		Out:        &bytes.Buffer{},
 	}
 
-	_, err := eng.Apply(context.Background(), stacks, nil, Options{
+	_, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      filepath.Join(tmp, "vars.toml"),
 		SystemdDir:    filepath.Join(tmp, "systemd"),
@@ -730,7 +730,7 @@ func TestValidateResticDropInUsesCustomConfigPath(t *testing.T) {
 		Out:        &bytes.Buffer{},
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:          "/usr/local/bin/podctl",
 		VarsPath:         filepath.Join(tmp, "vars.toml"),
 		SystemdDir:       filepath.Join(tmp, "systemd"),
@@ -774,7 +774,7 @@ func TestValidateResticDropInWarnsWhenConfigMissing(t *testing.T) {
 		Out:        &out,
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      filepath.Join(tmp, "vars.toml"),
 		SystemdDir:    filepath.Join(tmp, "systemd"),

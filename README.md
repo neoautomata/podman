@@ -44,13 +44,15 @@ sudo ./install.sh
 `install.sh` runs `go test -race ./...`, compiles `./cmd/podctl`, installs `/usr/local/bin/podctl`, and writes `/etc/podctl/config.toml` pointing to this repository.
 Re-running `install.sh` rebuilds the binary and preserves an existing `/etc/podctl/config.toml`.
 
-Check host prerequisites. Next, apply the `gw`, `brd`, `fj`, `iot`, `mt`, `pm`, `vmetrics`, and `vw` stacks:
+Check host prerequisites. Next, explicitly apply the stacks you want on this host (for example `gw` and `vw`):
 
 ```bash
 sudo podctl doctor
-sudo podctl diff
-sudo podctl apply
+sudo podctl diff gw vw
+sudo podctl apply gw vw
 ```
+
+After initial installation, `sudo podctl apply` and `sudo podctl diff` with no stack names reconcile only stacks already installed on the host.
 
 ## Common Commands
 

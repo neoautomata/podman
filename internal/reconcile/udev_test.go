@@ -190,7 +190,7 @@ mode = "none"
 	}
 
 	// First apply writes udev rule and reloads/triggers/settles udev.
-	if _, err := eng.Apply(context.Background(), allStacks, nil, opts); err != nil {
+	if _, err := eng.Apply(context.Background(), allStacks, []string{"iot"}, opts); err != nil {
 		t.Fatalf("first Apply failed: %v", err)
 	}
 	rulePath := filepath.Join(udevDir, "90-podctl-iot.rules")

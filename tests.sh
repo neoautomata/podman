@@ -444,12 +444,24 @@ EOF
   assert_contains "$help_out" "Usage: podctl" "podctl --help prints usage"
   pass "e2e_help_exit_zero"
 
-  # 1. podctl --json diff validates planned adds via JSON
-  local diff_out=""
+  # 1. podctl --json diff with no installed stacks emits empty changes; explicit names preview adds
+  local empty_diff_out=""
   local diff_err="$TEST_ROOT/diff.stderr"
-  if ! diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json diff 2>"$diff_err")"; then
+  if ! empty_diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json diff 2>"$diff_err")"; then
     cat "$diff_err" >&2
-    fail "podctl --json diff exited non-zero"
+    fail "bare podctl --json diff exited non-zero"
+  fi
+  python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+changes = data.get("changes")
+assert isinstance(changes, list) and len(changes) == 0, f"expected empty changes on fresh host: {data}"
+' <<<"$empty_diff_out"
+
+  local diff_out=""
+  if ! diff_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" --json diff caddy vw 2>"$diff_err")"; then
+    cat "$diff_err" >&2
+    fail "podctl --json diff caddy vw exited non-zero"
   fi
   python3 -c '
 import json, sys
@@ -466,8 +478,8 @@ for suffix in ("caddy.container", "Caddyfile", "vw-vw.container", "10-vw.caddy")
 ' <<<"$diff_out"
   pass "e2e_diff"
 
-  # 2. podctl apply (provisions caddy + vw, drops 10-vw.caddy into caddy, validates & reloads caddy)
-  PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" apply >/dev/null
+  # 2. podctl apply requires explicit stack names on first instantiation
+  PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" apply caddy vw >/dev/null
   for expected_file in \
     "$mock_state/homes/caddy/.config/containers/systemd/caddy.container" \
     "$mock_state/homes/vw/.config/containers/systemd/vw-internal.network" \

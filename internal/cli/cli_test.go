@@ -356,7 +356,7 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 		return code, stdout.String(), stderr.String()
 	}
 
-	// diff --json
+	// diff --json with no installed stacks emits empty changes
 	code, out, errOut := runCLI("--json", "diff")
 	if code != 0 {
 		t.Fatalf("diff --json failed: code=%d stderr=%q", code, errOut)
@@ -365,10 +365,16 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &report); err != nil {
 		t.Fatalf("diff --json emitted invalid JSON: %v\n%s", err, out)
 	}
+	if changes, ok := report["changes"].([]any); !ok || len(changes) != 0 {
+		t.Fatalf("expected empty changes for bare diff on fresh host, got: %s", out)
+	}
 
-	// apply
+	// apply requires explicit stack name on first install, then bare apply reconciles installed stacks
+	if code, _, errOut = runCLI("apply", "vw"); code != 0 {
+		t.Fatalf("apply vw failed: code=%d stderr=%q", code, errOut)
+	}
 	if code, _, errOut = runCLI("apply"); code != 0 {
-		t.Fatalf("apply failed: code=%d stderr=%q", code, errOut)
+		t.Fatalf("bare apply failed: code=%d stderr=%q", code, errOut)
 	}
 
 	// ps --json

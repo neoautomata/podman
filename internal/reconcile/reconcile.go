@@ -128,9 +128,29 @@ type Engine struct {
 	SystemdDir  string
 }
 
-// Apply reconciles selected stacks (or all stacks when filter is empty).
+// Apply reconciles selected stacks, or only already-installed stacks when filter is empty.
 func (e *Engine) Apply(ctx context.Context, allStacks map[string]*config.Stack, filter []string, opts Options) (Report, error) {
-	ordered, err := config.TopologicalOrder(allStacks, filter)
+	effectiveFilter := filter
+	if len(effectiveFilter) == 0 {
+		installed, err := e.StateStore.ListAll()
+		if err != nil {
+			return Report{}, fmt.Errorf("list installed stacks: %w", err)
+		}
+		effectiveFilter = make([]string, 0, len(installed))
+		for _, st := range installed {
+			if _, ok := allStacks[st.Stack]; !ok {
+				e.logf("[WARN] Installed stack %s is missing from the repository. Skipping.\n", st.Stack)
+				continue
+			}
+			effectiveFilter = append(effectiveFilter, st.Stack)
+		}
+		if len(effectiveFilter) == 0 {
+			e.logf("[INFO] No installed stacks found. Specify stack names to install them.\n")
+			return Report{Changes: []FileChange{}}, nil
+		}
+	}
+
+	ordered, err := config.TopologicalOrder(allStacks, effectiveFilter)
 	if err != nil {
 		return Report{}, err
 	}

@@ -302,7 +302,7 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 	}
 
 	// 1. Dry-run diff must not create files.
-	diffRep, err := eng.Apply(context.Background(), stacks, nil, Options{
+	diffRep, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		DryRun:     true,
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
@@ -316,7 +316,7 @@ func TestApplyCrossStackDropsRollbackPruneAndRemove(t *testing.T) {
 	}
 
 	// 2. Real apply provisions caddy + vw, renders template + cross-stack drop, validates & reloads caddy.
-	rep, err := eng.Apply(context.Background(), stacks, nil, Options{
+	rep, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -456,7 +456,7 @@ func TestOrphanDropPruneReceiverLookupStateStagingAndModePreserve(t *testing.T) 
 	}
 
 	// Initial apply of both caddy and vw.
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -717,7 +717,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}
 	udevDir := filepath.Join(tmp, "udev", "rules.d")
 	backupBase := filepath.Join(tmp, "podctl-backups")
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:       "/usr/local/bin/podctl",
 		VarsPath:      varsPath,
 		SystemdDir:    sysDir,
@@ -921,7 +921,7 @@ func TestMultiSlotValidationFailureRevertsAllReceivers(t *testing.T) {
 		t.Fatalf("DiscoverStacks: %v", err)
 	}
 
-	_, err = eng.Apply(context.Background(), stacks, nil, Options{
+	_, err = eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -998,7 +998,7 @@ func TestReloadFailureRevertsAllDrops(t *testing.T) {
 		t.Fatalf("DiscoverStacks: %v", err)
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -1047,7 +1047,7 @@ func TestApplyNoStartSkipsDropValidationAndReload(t *testing.T) {
 		t.Fatalf("DiscoverStacks: %v", err)
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -1119,7 +1119,7 @@ func TestMidApplyFailureRevertsDropsAndPreservesEarlierState(t *testing.T) {
 				t.Fatalf("DiscoverStacks: %v", err)
 			}
 
-			if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+			if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 				BinPath:    "/usr/local/bin/podctl",
 				VarsPath:   varsPath,
 				SystemdDir: systemdDir,
@@ -1341,7 +1341,7 @@ func TestRemoveReturnsReceiverLookupError(t *testing.T) {
 		t.Fatalf("DiscoverStacks: %v", err)
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -1550,7 +1550,7 @@ service = "%s.service"
 		SystemdDir:  systemdDir,
 	}
 
-	if _, err := eng.Apply(context.Background(), stacks, nil, Options{
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
 		BinPath:    "/usr/local/bin/podctl",
 		VarsPath:   varsPath,
 		SystemdDir: systemdDir,
@@ -1788,4 +1788,108 @@ func TestEnsureSecretsReturnsOperationalError(t *testing.T) {
 			t.Fatalf("expected 1 prompt and created secret, prompts=%d created=%v", prompter.calls, runner.created)
 		}
 	})
+}
+
+func allStackNames(stacks map[string]*config.Stack) []string {
+	names := make([]string, 0, len(stacks))
+	for name := range stacks {
+		names = append(names, name)
+	}
+	return names
+}
+
+func TestApplyEmptyFilterOnlyUpdatesInstalledStacks(t *testing.T) {
+	tmp := t.TempDir()
+	repo := buildTestRepo(t)
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	var out bytes.Buffer
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+		Prompter: mapPrompter{values: map[string]string{
+			"vw_admin_token": "super-secret-token",
+			"public_host":    "vault.example.test",
+		}},
+		Out: &out,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	opts := Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}
+
+	// 1. Fresh host: bare Apply must not instantiate any stack.
+	rep, err := eng.Apply(context.Background(), stacks, nil, opts)
+	if err != nil {
+		t.Fatalf("bare Apply on fresh host failed: %v", err)
+	}
+	if len(rep.Changes) != 0 {
+		t.Fatalf("expected 0 changes on fresh host, got %+v", rep.Changes)
+	}
+	if _, err := os.Stat(homes); err == nil {
+		t.Fatal("bare Apply on fresh host must not create user home directories")
+	}
+
+	// 2. Explicitly install only caddy; bare Apply must reconcile caddy and never install vw.
+	if _, err := eng.Apply(context.Background(), stacks, []string{"caddy"}, opts); err != nil {
+		t.Fatalf("explicit Apply caddy failed: %v", err)
+	}
+	mustWrite(t, filepath.Join(repo, "stacks", "caddy", "templates", "Caddyfile.tmpl"), "import /etc/caddy/sites.d/*.caddy\n# updated\n")
+
+	rep, err = eng.Apply(context.Background(), stacks, nil, opts)
+	if err != nil {
+		t.Fatalf("bare Apply after caddy install failed: %v", err)
+	}
+	for _, ch := range rep.Changes {
+		if ch.Stack == "vw" {
+			t.Fatalf("bare Apply must not touch uninstalled stack vw: %+v", rep.Changes)
+		}
+	}
+	if st, err := eng.StateStore.Load("vw"); err != nil || st != nil {
+		t.Fatalf("expected vw to remain uninstalled, state=%+v err=%v", st, err)
+	}
+
+	// 3. Installed state missing from repo logs warning and still updates remaining installed stacks.
+	if err := eng.StateStore.Save(state.StackState{Stack: "deleted", User: "deleted"}); err != nil {
+		t.Fatalf("save deleted stack state: %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Apply(context.Background(), stacks, nil, opts); err != nil {
+		t.Fatalf("bare Apply with stale installed stack failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Installed stack deleted is missing from the repository") {
+		t.Fatalf("expected warning for missing repo stack, got:\n%s", out.String())
+	}
+
+	// 4. Explicitly install vw; bare Apply now reconciles both caddy and vw.
+	if _, err := eng.Apply(context.Background(), stacks, []string{"vw"}, opts); err != nil {
+		t.Fatalf("explicit Apply vw failed: %v", err)
+	}
+	rep, err = eng.Apply(context.Background(), stacks, nil, opts)
+	if err != nil {
+		t.Fatalf("bare Apply after vw install failed: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, ch := range rep.Changes {
+		seen[ch.Stack] = true
+	}
+	if !seen["caddy"] || !seen["vw"] {
+		t.Fatalf("expected bare Apply to include both caddy and vw, saw %+v", seen)
+	}
 }

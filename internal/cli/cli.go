@@ -1089,10 +1089,10 @@ Global Flags:
   --json              Emit JSON output
 
 Commands:
-  apply [stack...]        Provision users, install units/templates/drops, and start stacks
-  diff [stack...]         Preview pending changes without modifying the host
+  apply [stack...]        Reconcile installed stacks, or install and reconcile named stacks
+  diff [stack...]         Preview pending changes for installed or named stacks
   remove [--purge-user] <stack>  Stop a stack and remove its managed files and drops
-  sync [stack...]         Pull git/jj updates, rebuild podctl if needed, and apply
+  sync [stack...]         Pull git/jj updates, rebuild podctl if needed, and apply installed or named stacks
   self-build              Test, build, and install podctl from the repository
   ps [stack...]           List containers across all managed rootless users
   status [stack...]       Show systemd unit and timer status across stacks
