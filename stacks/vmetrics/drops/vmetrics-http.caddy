@@ -2,7 +2,7 @@
 http://vlogs.{$SITE_DOMAIN} {
 	import named_matchers
 
-	# Allow log write paths only. Exclude /snapshot/* and UI routes from plaintext HTTP.
+	# Allow log write paths only. Exclude /internal/partition/snapshot/* and UI routes from plaintext HTTP.
 	@vlogs_http_write {
 		path /insert/*
 	}

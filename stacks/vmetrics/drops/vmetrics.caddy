@@ -14,7 +14,7 @@ handle @vlogs {
 
 	# Allow unauthenticated internal log ingestion and host backup snapshot calls.
 	@vlogs_ingest {
-		path /insert/* /snapshot/create /snapshot/delete /snapshot/delete_all /snapshot/list
+		path /insert/* /internal/partition/snapshot/create /internal/partition/snapshot/list /internal/partition/snapshot/delete /internal/partition/snapshot/delete_stale
 	}
 
 	# Require admin auth for all external VictoriaLogs traffic because upstream has no auth.

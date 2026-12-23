@@ -903,7 +903,13 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 
 	// --- vlogs.home.example.test ---
 	t.Run("vlogs_ingest_lan_and_tailnet_no_auth", func(t *testing.T) {
-		for _, path := range []string{"/insert/jsonline", "/snapshot/create"} {
+		for _, path := range []string{
+			"/insert/jsonline",
+			"/internal/partition/snapshot/create",
+			"/internal/partition/snapshot/list",
+			"/internal/partition/snapshot/delete",
+			"/internal/partition/snapshot/delete_stale",
+		} {
 			for _, xff := range []string{testLANIP, testTailnetIP} {
 				resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, path, xff, "", "")
 				if resp.StatusCode != http.StatusOK {
@@ -913,10 +919,12 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 		}
 	})
 	t.Run("vlogs_ingest_external_unauth_redirects", func(t *testing.T) {
-		resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, "/insert/jsonline", testExternalIP, "", "")
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
-			t.Fatalf("vlogs external /insert/jsonline: got %d Location=%q, want 302 to auth", resp.StatusCode, loc)
+		for _, path := range []string{"/insert/jsonline", "/internal/partition/snapshot/create", "/internal/partition/snapshot/list"} {
+			resp, _ := doReq(t, noCertClient, "vlogs."+testSiteDomain, path, testExternalIP, "", "")
+			loc := resp.Header.Get("Location")
+			if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://auth."+testSiteDomain+"/oauth2/google") {
+				t.Fatalf("vlogs external %s: got %d Location=%q, want 302 to auth", path, resp.StatusCode, loc)
+			}
 		}
 	})
 	t.Run("vlogs_ui_requires_google_auth_admin_on_all_networks", func(t *testing.T) {
@@ -1152,7 +1160,7 @@ func TestCaddyLiveAuthMatrix(t *testing.T) {
 			t.Fatalf("vlogs HTTP LAN /insert/jsonline: got %d, want 200", resp.StatusCode)
 		}
 
-		for _, path := range []string{"/snapshot/create", "/snapshot/delete", "/select/vmui", "/"} {
+		for _, path := range []string{"/internal/partition/snapshot/create", "/internal/partition/snapshot/list", "/internal/partition/snapshot/delete", "/select/vmui", "/"} {
 			rURL := fmt.Sprintf("http://vlogs.%s:%d%s", testSiteDomain, httpPort, path)
 			rReq, err := http.NewRequest(http.MethodGet, rURL, nil)
 			if err != nil {
