@@ -7,7 +7,8 @@ This stack runs the central Caddy reverse proxy, CoreDNS, Tailscale, and WireGua
 - `gw.pod`: Shared pod publishing ports `8080:80` and `8443:443`.
 - `caddy-custom.build.tmpl` and `caddy-custom.containerfile`: Builds `localhost/caddy-cloudflare:latest` with Cloudflare DNS, `caddy-security`, and `caddy-l4`.
 - `gw-caddy.container.tmpl`: Reverse proxy serving a single wildcard certificate for `*.{$SITE_DOMAIN}` with Google OAuth2 and optional mTLS client authentication.
-- `gw-dns.container.tmpl`: CoreDNS server resolving `*.{$SITE_DOMAIN}` to the gateway Tailscale IP. It also forwards loopback-only queries for `gw-caddy` (`*.{$TAILNET_DOMAIN}` to `100.100.100.100`, public queries to `/etc/resolv.conf`).
+- `gw-dns.build.tmpl` and `gw-dns.containerfile`: Builds `localhost/gw-dns:latest` by wrapping the official CoreDNS binary in Alpine so Podman can probe `127.0.0.1:8088/health`.
+- `gw-dns.container.tmpl`: CoreDNS server resolving `*.{$SITE_DOMAIN}` to the gateway Tailscale IP. It also forwards loopback-only queries for `gw-caddy` (`*.{$TAILNET_DOMAIN}` to `100.100.100.100`, public queries to `/etc/resolv.conf`) and exposes `/health` on `127.0.0.1:8088`.
 - `gw-ts.container`: Tailscale sidecar (`TS_HOSTNAME=gw`).
 - `gw-wg.container.tmpl`: WireGuard client connecting to the public VPS tunnel.
 - `gw-caddy-data.volume`, `gw-caddy-config.volume`, and `gw-ts-state.volume`: Persistent storage volumes.

@@ -1,14 +1,14 @@
 [Unit]
 Description=CoreDNS server for gateway
-Wants=gw-ts.service gw-wg.service
-After=gw-ts.service gw-wg.service
+Wants=gw-dns-build.service gw-ts.service gw-wg.service
+After=gw-dns-build.service gw-ts.service gw-wg.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Container]
 ContainerName=gw-dns
-Image=docker.io/coredns/coredns:latest
-Pull=missing
+Image=localhost/gw-dns:latest
+AutoUpdate=local
 Pod=gw.pod
 Exec=-conf /Corefile
 
@@ -20,7 +20,13 @@ AddCapability=NET_BIND_SERVICE
 # Storage
 Volume={{.Home}}/config/Corefile:/Corefile:ro,Z
 
-# CoreDNS runs from a minimal image without a shell or probe tools.
+# Health
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8088/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
 
 [Service]
 Restart=on-failure

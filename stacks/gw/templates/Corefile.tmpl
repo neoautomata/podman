@@ -32,5 +32,6 @@
         allow net 127.0.0.0/8 ::1/128
         block net *
     }
+    health 127.0.0.1:8088
     forward . /etc/resolv.conf
 }

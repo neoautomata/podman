@@ -1,0 +1,11 @@
+[Unit]
+Description=Build CoreDNS wrapper image with health probe tools
+
+[Build]
+File={{.Home}}/.config/containers/systemd/gw-dns.containerfile
+ImageTag=localhost/gw-dns:latest
+# Pull pinned upstream images only when missing locally.
+Pull=missing
+
+[Service]
+TimeoutStartSec=5min
