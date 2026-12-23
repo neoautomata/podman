@@ -72,7 +72,6 @@ RUN set -eu; \
     done
 
 FROM docker.io/library/eclipse-temurin:17-jdk-jammy AS android-builder
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG BUILD_VERSION=""
 ENV ANDROID_HOME=/opt/android-sdk
 ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
@@ -82,11 +81,15 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p "${ANDROID_HOME}/cmdline-tools"; \
     curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip; \
-    printf '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip\n' | sha256sum -c -; \
+    printf '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip\n' > /tmp/cmdline-tools.sha256; \
+    sha256sum -c /tmp/cmdline-tools.sha256; \
+    rm -f /tmp/cmdline-tools.sha256; \
     unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools"; \
     mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest"; \
     rm -f /tmp/cmdline-tools.zip; \
-    sdkmanager --licenses >/dev/null <<< "$(printf 'y\n%.0s' {1..50})"; \
+    i=0; while [ "$i" -lt 50 ]; do printf 'y\n'; i=$((i + 1)); done > /tmp/yes.txt; \
+    sdkmanager --licenses < /tmp/yes.txt >/dev/null; \
+    rm -f /tmp/yes.txt; \
     sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
 WORKDIR /src/android
