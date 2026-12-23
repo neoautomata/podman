@@ -1385,3 +1385,77 @@ func TestUpdateMajorUpgradeVisibility(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIStatusAndPSMissingContainers(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	stackDir := filepath.Join(repo, "stacks", "gw")
+	if err := os.MkdirAll(stackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, "gw.pod"), []byte("[Pod]\nPodName=gw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, "gw-ts.container"), []byte("[Container]\nContainerName=gw-ts\nImage=ghcr.io/tailscale/tailscale:stable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, "gw-caddy.container"), []byte("[Container]\nContainerName=gw-caddy\nImage=localhost/caddy-cloudflare:latest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `name = "gw"
+user = "gw"
+primary_unit = "gw-pod.service"
+units = ["gw.pod", "gw-ts.container", "gw-caddy.container"]
+
+[update]
+mode = "none"
+`
+	if err := os.WriteFile(filepath.Join(stackDir, "stack.toml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.toml")
+	cfgData := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, filepath.Join(tmp, "state"), filepath.Join(tmp, "vars.toml"))
+	if err := os.WriteFile(cfgPath, []byte(cfgData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &cliMockRunner{
+		runFn: func(_ context.Context, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "getent" && len(args) >= 2 && args[len(args)-1] == "gw" {
+				return execx.Result{Stdout: fmt.Sprintf("gw:x:1001:1001::%s:/usr/sbin/nologin\n", filepath.Join(tmp, "homes", "gw"))}, nil
+			}
+			return execx.Result{ExitCode: 2}, errors.New("exit status 2")
+		},
+		runAsUsrFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+			if name == "podman" && len(args) > 0 && args[0] == "ps" {
+				return execx.Result{Stdout: `[{"Id":"111111111111aaaa","Names":["gw-ts"],"State":"running","Status":"Up 2h","Image":"ghcr.io/tailscale/tailscale:stable"}]`}, nil
+			}
+			if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
+				return execx.Result{Stdout: "active\nrunning\n"}, nil
+			}
+			return execx.Result{}, nil
+		},
+	}
+
+	var statusOut, statusErr bytes.Buffer
+	app := &App{Runner: r, Stdout: &statusOut, Stderr: &statusErr}
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status"}); code != 0 {
+		t.Fatalf("status failed: code=%d stderr=%q", code, statusErr.String())
+	}
+	for _, want := range []string{"CONTAINERS", "gw-pod.service", "1/2"} {
+		if !strings.Contains(statusOut.String(), want) {
+			t.Fatalf("expected %q in status output:\n%s", want, statusOut.String())
+		}
+	}
+
+	var psOut, psErr bytes.Buffer
+	app = &App{Runner: r, Stdout: &psOut, Stderr: &psErr}
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "ps"}); code != 0 {
+		t.Fatalf("ps failed: code=%d stderr=%q", code, psErr.String())
+	}
+	for _, want := range []string{"gw-ts", "running", "gw-caddy", "missing", "not running", "localhost/caddy-cloudflare:latest"} {
+		if !strings.Contains(psOut.String(), want) {
+			t.Fatalf("expected %q in ps output:\n%s", want, psOut.String())
+		}
+	}
+}

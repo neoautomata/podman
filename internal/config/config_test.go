@@ -1223,6 +1223,40 @@ func TestDeclaredVolumesDefaultPrefix(t *testing.T) {
 	}
 }
 
+func TestDeclaredContainers(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "explicit.container"), []byte("[Container]\nContainerName=custom-app\nImage=docker.io/library/nginx:1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "implicit.container.tmpl"), []byte("[Container]\nImage={{.Vars.img}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &Stack{
+		Dir:   dir,
+		Units: []string{"app.pod", "data.volume", "explicit.container", "implicit.container.tmpl"},
+	}
+	got := st.DeclaredContainers()
+	want := []DeclaredContainer{
+		{Name: "custom-app", Unit: "explicit.service", Image: "docker.io/library/nginx:1"},
+		{Name: "implicit", Unit: "implicit.service", Image: ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("DeclaredContainers() = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("DeclaredContainers()[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// Empty Dir falls back to unit stem names without reading disk.
+	noDir := &Stack{Units: []string{"b.container", "a.container.tmpl"}}
+	gotNoDir := noDir.DeclaredContainers()
+	if len(gotNoDir) != 2 || gotNoDir[0].Name != "a" || gotNoDir[1].Name != "b" {
+		t.Fatalf("DeclaredContainers() without Dir = %+v", gotNoDir)
+	}
+}
+
 func TestLoadHostConfigCleansResticConfDir(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")

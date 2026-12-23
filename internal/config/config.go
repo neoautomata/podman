@@ -1078,6 +1078,47 @@ func TopologicalOrder(stacks map[string]*Stack, filter []string) ([]*Stack, erro
 	return order, nil
 }
 
+// DeclaredContainer describes one container declared by a stack's .container unit.
+type DeclaredContainer struct {
+	Name  string
+	Unit  string
+	Image string
+}
+
+// DeclaredContainers returns the sorted containers declared by this stack's .container units.
+func (s *Stack) DeclaredContainers() []DeclaredContainer {
+	seen := make(map[string]struct{})
+	var out []DeclaredContainer
+	for _, u := range s.Units {
+		trimmed := strings.TrimSuffix(u, ".tmpl")
+		if !strings.HasSuffix(trimmed, ".container") {
+			continue
+		}
+		stem := strings.TrimSuffix(trimmed, ".container")
+		name := stem
+		image := ""
+		if s.Dir != "" {
+			path := filepath.Join(s.Dir, u)
+			if parsed := readQuadletKey(path, "ContainerName"); parsed != "" {
+				name = parsed
+			}
+			image = readQuadletKey(path, "Image")
+		}
+		if _, dup := seen[name]; !dup {
+			seen[name] = struct{}{}
+			out = append(out, DeclaredContainer{
+				Name:  name,
+				Unit:  stem + ".service",
+				Image: image,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 // DeclaredVolumes returns the sorted Podman volume names declared by this stack's .volume units.
 func (s *Stack) DeclaredVolumes() []string {
 	seen := make(map[string]struct{})
@@ -1088,8 +1129,10 @@ func (s *Stack) DeclaredVolumes() []string {
 			continue
 		}
 		name := "systemd-" + strings.TrimSuffix(trimmed, ".volume")
-		if parsed := readVolumeName(filepath.Join(s.Dir, u)); parsed != "" {
-			name = parsed
+		if s.Dir != "" {
+			if parsed := readQuadletKey(filepath.Join(s.Dir, u), "VolumeName"); parsed != "" {
+				name = parsed
+			}
 		}
 		if _, dup := seen[name]; !dup {
 			seen[name] = struct{}{}
@@ -1100,14 +1143,15 @@ func (s *Stack) DeclaredVolumes() []string {
 	return out
 }
 
-func readVolumeName(path string) string {
+func readQuadletKey(path, key string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
+	prefix := key + "="
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
-		if val, ok := strings.CutPrefix(line, "VolumeName="); ok {
+		if val, ok := strings.CutPrefix(line, prefix); ok {
 			val = strings.TrimSpace(val)
 			if val != "" && !strings.Contains(val, "{{") {
 				return val

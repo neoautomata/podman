@@ -3,8 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -592,40 +590,10 @@ func stackServiceNames(st *config.Stack) []string {
 }
 
 func stackContainerNames(st *config.Stack) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, u := range st.Units {
-		trimmed := strings.TrimSuffix(u, ".tmpl")
-		if !strings.HasSuffix(trimmed, ".container") {
-			continue
-		}
-		name := strings.TrimSuffix(trimmed, ".container")
-		if parsed := readQuadletKey(filepath.Join(st.Dir, u), "ContainerName"); parsed != "" {
-			name = parsed
-		}
-		if _, exists := seen[name]; !exists {
-			seen[name] = struct{}{}
-			out = append(out, name)
-		}
+	declared := st.DeclaredContainers()
+	out := make([]string, 0, len(declared))
+	for _, c := range declared {
+		out = append(out, c.Name)
 	}
 	return out
-}
-
-func readQuadletKey(path, key string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	prefix := key + "="
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		val := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-		if val != "" && !strings.Contains(val, "{{") {
-			return val
-		}
-	}
-	return ""
 }

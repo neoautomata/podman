@@ -329,6 +329,183 @@ func TestPSErrorPaths(t *testing.T) {
 	})
 }
 
+func TestPSReportsMissingDeclaredContainers(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vw-ts.container"), []byte("[Container]\nContainerName=vw-ts\nImage=ghcr.io/tailscale/tailscale:stable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vw-vw.container"), []byte("[Container]\nContainerName=vw-vw\nImage=docker.io/vaultwarden/server:latest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stacks := map[string]*config.Stack{
+		"vw": {
+			Name:        "vw",
+			User:        "vw",
+			PrimaryUnit: "vw-pod.service",
+			Units:       []string{"vw.pod", "vw-ts.container", "vw-vw.container"},
+			Dir:         dir,
+		},
+	}
+
+	t.Run("one running and one missing", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{Stdout: `[{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running","Status":"Up 2h","Image":"ghcr.io/tailscale/tailscale:stable"}]`}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		rows, err := m.PS(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("PS failed: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 rows (1 running + 1 missing), got %+v", rows)
+		}
+		if rows[0].Name != "vw-ts" || rows[0].State != "running" {
+			t.Fatalf("unexpected first row: %+v", rows[0])
+		}
+		if rows[1].Name != "vw-vw" || rows[1].State != "missing" || rows[1].Status != "not running" || rows[1].Image != "docker.io/vaultwarden/server:latest" {
+			t.Fatalf("unexpected missing row: %+v", rows[1])
+		}
+	})
+
+	t.Run("all containers missing when podman ps returns empty list", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{Stdout: `[]`}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		rows, err := m.PS(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("PS failed: %v", err)
+		}
+		if len(rows) != 2 || rows[0].Name != "vw-ts" || rows[0].State != "missing" || rows[1].Name != "vw-vw" || rows[1].State != "missing" {
+			t.Fatalf("expected both containers as missing, got %+v", rows)
+		}
+	})
+
+	t.Run("exited container in podman ps is not duplicated as missing", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{Stdout: `[{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running","Status":"Up 2h","Image":"ghcr.io/tailscale/tailscale:stable"},{"Id":"333333333333cccc","Names":["vw-vw"],"State":"exited","Status":"Exited (1) 5m ago","Image":"docker.io/vaultwarden/server:latest"}]`}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		rows, err := m.PS(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("PS failed: %v", err)
+		}
+		if len(rows) != 2 || rows[1].Name != "vw-vw" || rows[1].State != "exited" {
+			t.Fatalf("expected 2 rows with exited vw-vw, got %+v", rows)
+		}
+	})
+}
+
+func TestStatusReportsContainerCounts(t *testing.T) {
+	t.Run("pod unit counts running declared containers and ignores infra and exited", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{Stdout: `[{"Id":"000000000000aaaa","Names":["vw-infra"],"State":"running","IsInfra":true},{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running"},{"Id":"333333333333cccc","Names":["vw-vw"],"State":"exited"}]`}, nil
+				}
+				if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
+					return execx.Result{Stdout: "active\nrunning\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw-pod.service",
+				Units:       []string{"vw.pod", "vw-ts.container", "vw-vw.container"},
+				Update:      config.UpdateSpec{Mode: "none"},
+			},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 2 {
+			t.Fatalf("expected 1/2 containers on pod unit, got %+v", got)
+		}
+	})
+
+	t.Run("multi-unit stack reports per-unit container count", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{Stdout: `[{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running"}]`}, nil
+				}
+				if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
+					return execx.Result{Stdout: "active\nrunning\n"}, nil
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:       "vw",
+				User:       "vw",
+				StartUnits: []string{"vw-ts.service", "vw-vw.service"},
+				Units:      []string{"vw-ts.container", "vw-vw.container"},
+				Update:     config.UpdateSpec{Mode: "none"},
+			},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("expected 2 unit rows, got %+v", got)
+		}
+		if got[0].Unit != "vw-ts.service" || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 1 {
+			t.Fatalf("expected vw-ts.service 1/1, got %+v", got[0])
+		}
+		if got[1].Unit != "vw-vw.service" || got[1].RunningContainers != 0 || got[1].ExpectedContainers != 1 {
+			t.Fatalf("expected vw-vw.service 0/1, got %+v", got[1])
+		}
+	})
+
+	t.Run("podman ps error propagates in status", func(t *testing.T) {
+		r := &mockFleetRunner{
+			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
+				if name == "podman" && len(args) > 0 && args[0] == "ps" {
+					return execx.Result{ExitCode: 125}, errors.New("podman failed")
+				}
+				return execx.Result{}, nil
+			},
+		}
+		m := newTestManager(t, r)
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw-pod.service",
+				Units:       []string{"vw-vw.container"},
+				Update:      config.UpdateSpec{Mode: "none"},
+			},
+		}
+		if _, err := m.Status(context.Background(), stacks, nil); err == nil {
+			t.Fatal("expected podman ps error to propagate in Status")
+		}
+	})
+}
+
 func TestLogsBuildsJournalctlArgs(t *testing.T) {
 	r := &mockFleetRunner{}
 	m := newTestManager(t, r)

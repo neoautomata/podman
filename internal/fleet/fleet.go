@@ -35,13 +35,15 @@ type ContainerRow struct {
 
 // UnitStatus represents one systemd unit's status for a stack.
 type UnitStatus struct {
-	Stack     string `json:"stack"`
-	User      string `json:"user"`
-	Unit      string `json:"unit"`
-	Active    string `json:"active"`
-	SubState  string `json:"sub_state"`
-	TimerUnit string `json:"timer_unit,omitempty"`
-	Timer     string `json:"timer_state,omitempty"`
+	Stack              string `json:"stack"`
+	User               string `json:"user"`
+	Unit               string `json:"unit"`
+	Active             string `json:"active"`
+	SubState           string `json:"sub_state"`
+	RunningContainers  int    `json:"running_containers"`
+	ExpectedContainers int    `json:"expected_containers"`
+	TimerUnit          string `json:"timer_unit,omitempty"`
+	Timer              string `json:"timer_state,omitempty"`
 }
 
 // SecretStatus reports whether a Podman secret exists and whether stack.toml declares it.
@@ -75,9 +77,26 @@ type podmanPSItem struct {
 	Image   string   `json:"Image"`
 	PodName string   `json:"PodName"`
 	Health  string   `json:"Health"`
+	IsInfra bool     `json:"IsInfra"`
 }
 
-// PS aggregates podman ps --all across all managed stack users.
+func (m *Manager) queryPodmanPS(ctx context.Context, t stackTarget) ([]podmanPSItem, error) {
+	res, err := m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{}, "podman", "ps", "--all", "--format", "json")
+	if err != nil {
+		return nil, fmt.Errorf("podman ps for stack %s (user %s): %w", t.stack.Name, t.user.Name, err)
+	}
+	trimmed := strings.TrimSpace(res.Stdout)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil, nil
+	}
+	var items []podmanPSItem
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, fmt.Errorf("parse podman ps JSON for %s: %w", t.stack.Name, err)
+	}
+	return items, nil
+}
+
+// PS aggregates podman ps --all across all managed stack users and appends missing declared containers.
 func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, filter []string) ([]ContainerRow, error) {
 	targets, err := m.resolveTargets(ctx, allStacks, filter)
 	if err != nil {
@@ -86,22 +105,18 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 
 	rows := make([]ContainerRow, 0)
 	for _, t := range targets {
-		res, err := m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{}, "podman", "ps", "--all", "--format", "json")
+		items, err := m.queryPodmanPS(ctx, t)
 		if err != nil {
-			return nil, fmt.Errorf("podman ps for stack %s (user %s): %w", t.stack.Name, t.user.Name, err)
+			return nil, err
 		}
-		trimmed := strings.TrimSpace(res.Stdout)
-		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
-			continue
-		}
-		var items []podmanPSItem
-		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-			return nil, fmt.Errorf("parse podman ps JSON for %s: %w", t.stack.Name, err)
-		}
+		seen := make(map[string]bool, len(items))
 		for _, item := range items {
 			name := ""
 			if len(item.Names) > 0 {
 				name = item.Names[0]
+			}
+			for _, n := range item.Names {
+				seen[strings.TrimPrefix(n, "/")] = true
 			}
 			shortID := item.ID
 			if len(shortID) > 12 {
@@ -119,11 +134,24 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 				PodName: item.PodName,
 			})
 		}
+		for _, dc := range t.stack.DeclaredContainers() {
+			if seen[dc.Name] {
+				continue
+			}
+			rows = append(rows, ContainerRow{
+				Stack:  t.stack.Name,
+				User:   t.user.Name,
+				Name:   dc.Name,
+				State:  "missing",
+				Status: "not running",
+				Image:  dc.Image,
+			})
+		}
 	}
 	return rows, nil
 }
 
-// Status reports systemd unit states across selected stacks.
+// Status reports systemd unit states and container counts across selected stacks.
 func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack, filter []string) ([]UnitStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -178,6 +206,33 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 			}
 		}
 
+		declared := t.stack.DeclaredContainers()
+		declaredByUnit := make(map[string]config.DeclaredContainer, len(declared))
+		for _, dc := range declared {
+			declaredByUnit[dc.Unit] = dc
+		}
+		runningSet := make(map[string]bool)
+		stackRunning := 0
+		if len(declared) > 0 {
+			items, psErr := m.queryPodmanPS(ctx, t)
+			if psErr != nil {
+				return nil, psErr
+			}
+			for _, item := range items {
+				if item.IsInfra || !strings.EqualFold(item.State, "running") {
+					continue
+				}
+				for _, n := range item.Names {
+					runningSet[strings.TrimPrefix(n, "/")] = true
+				}
+			}
+			for _, dc := range declared {
+				if runningSet[dc.Name] {
+					stackRunning++
+				}
+			}
+		}
+
 		for _, unit := range t.stack.EffectiveStartUnits() {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -196,14 +251,27 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 			if len(lines) >= 2 && lines[1] != "" {
 				sub = lines[1]
 			}
+			runningCount := 0
+			expectedCount := 0
+			if dc, ok := declaredByUnit[unit]; ok {
+				expectedCount = 1
+				if runningSet[dc.Name] {
+					runningCount = 1
+				}
+			} else if len(declared) > 0 {
+				expectedCount = len(declared)
+				runningCount = stackRunning
+			}
 			out = append(out, UnitStatus{
-				Stack:     t.stack.Name,
-				User:      t.user.Name,
-				Unit:      unit,
-				Active:    active,
-				SubState:  sub,
-				TimerUnit: timerName,
-				Timer:     timerState,
+				Stack:              t.stack.Name,
+				User:               t.user.Name,
+				Unit:               unit,
+				Active:             active,
+				SubState:           sub,
+				RunningContainers:  runningCount,
+				ExpectedContainers: expectedCount,
+				TimerUnit:          timerName,
+				Timer:              timerState,
 			})
 		}
 	}

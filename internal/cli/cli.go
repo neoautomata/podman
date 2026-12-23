@@ -1024,13 +1024,17 @@ func (a *App) outputStatus(items []fleet.UnitStatus, jsonOut bool) error {
 	}
 	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 	ew := &errWriter{w: tw}
-	ew.println("STACK\tUSER\tUNIT\tACTIVE\tSUBSTATE\tTIMER")
+	ew.println("STACK\tUSER\tUNIT\tACTIVE\tSUBSTATE\tCONTAINERS\tTIMER")
 	for _, it := range items {
+		containers := "-"
+		if it.ExpectedContainers > 0 {
+			containers = fmt.Sprintf("%d/%d", it.RunningContainers, it.ExpectedContainers)
+		}
 		timer := it.Timer
 		if it.TimerUnit == "" || timer == "" {
 			timer = "-"
 		}
-		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.Unit, it.Active, it.SubState, timer)
+		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.Unit, it.Active, it.SubState, containers, timer)
 	}
 	if ew.err != nil {
 		return ew.err
