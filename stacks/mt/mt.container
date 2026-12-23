@@ -24,8 +24,15 @@ Environment=MONEYTRACKER_DB_PATH=/data/moneytracker.sqlite
 Environment=MONEYTRACKER_TAILSCALE_DIR=/data/tailscale
 Environment=MONEYTRACKER_TAILSCALE_HOSTNAME=mt
 Environment=MONEYTRACKER_TRUSTED_PROXY_TAGS=tag:gw
+Environment=MONEYTRACKER_HEALTH_LISTEN_ADDR=127.0.0.1:8081
 
-# tsnet mode exposes no localhost TCP listener for a local health probe.
+# Health
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:8081/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
 
 [Service]
 Restart=on-failure

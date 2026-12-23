@@ -15,7 +15,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `mone
 
 ## Components
 
-- `mt.container`: Runs `localhost/moneytracker:latest` built from `mt.containerfile`. It mounts `mt-data.volume` at `/data` and sets `MONEYTRACKER_*` environment variables for `tsnet` mode. It trusts proxy headers from `tag:gw` and injects `TS_AUTHKEY` from `mt_ts_authkey`.
+- `mt.container`: Runs `localhost/moneytracker:latest` built from `mt.containerfile`. It mounts `mt-data.volume` at `/data`, sets `MONEYTRACKER_*` environment variables for `tsnet` mode, enables the local `/healthz` listener on `127.0.0.1:8081` for Podman health probes, trusts proxy headers from `tag:gw`, and injects `TS_AUTHKEY` from `mt_ts_authkey`.
 - `mt.containerfile`: Multi-stage build using `golang:1.27-alpine` with `gcc` and `musl-dev` for CGO SQLite3 support, copied into `alpine:3.25`. The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`.
 - `mt-data.volume`: Persistent storage volume for `moneytracker.sqlite` (with WAL files) and Tailscale `tsnet` state (`tailscale/`).
 - `drops/mt.caddy`: HTTPS Caddy route for `mt.{$SITE_DOMAIN}`, dropped into `gw`'s `services` slot.
