@@ -6,11 +6,14 @@ WORKDIR /src
 RUN apk add --no-cache zip
 
 # Download Go modules first to maximize layer cache reuse.
-COPY server/go.mod server/go.sum ./server/
-RUN cd /src/server && go mod download
-COPY desktop/go.mod desktop/go.sum ./desktop/
-RUN cd /src/desktop && go mod download
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+WORKDIR /src/desktop
+COPY desktop/go.mod desktop/go.sum ./
+RUN go mod download
 
+WORKDIR /src
 COPY server ./server
 COPY desktop ./desktop
 COPY install-linux.sh ./install-linux.sh
@@ -18,18 +21,16 @@ COPY windows/install-windows.ps1 ./windows/install-windows.ps1
 
 RUN set -eu; \
     VER="${BUILD_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
-    cd /src/server; \
-    CGO_ENABLED=0 go build -trimpath \
+    CGO_ENABLED=0 go build -C /src/server -trimpath \
       -ldflags="-s -w -X phone_mon/server/internal/version.Version=${VER}" \
       -o /out/phonemon-server ./cmd/phonemon-server; \
-    cd /src/desktop; \
     for arch in amd64 arm64; do \
       target="linux-${arch}"; \
       mkdir -p "/out/updates/${target}"; \
-      CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+      CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -C /src/desktop -trimpath \
         -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${VER}" \
         -o "/out/updates/${target}/phonemon-agentd" ./cmd/phonemon-agentd; \
-      CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+      CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -C /src/desktop -trimpath \
         -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${VER}" \
         -o "/out/updates/${target}/phonemonctl" ./cmd/phonemonctl; \
       stage="/tmp/stage-${target}"; \
@@ -52,7 +53,7 @@ RUN set -eu; \
     for arch in amd64 arm64; do \
       target="windows-${arch}"; \
       mkdir -p "/out/updates/${target}"; \
-      CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -trimpath \
+      CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -C /src/desktop -trimpath \
         -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${VER}" \
         -o "/out/updates/${target}/phonemon-winservice.exe" ./cmd/phonemon-winservice; \
       stage="/tmp/stage-${target}"; \
@@ -60,12 +61,7 @@ RUN set -eu; \
       mkdir -p "${stage}"; \
       cp "/out/updates/${target}/phonemon-winservice.exe" /src/windows/install-windows.ps1 "${stage}/"; \
       bundle="phonemon-${target}-${VER}.zip"; \
-      if [ -f "/out/updates/${target}/phonemon-session-helper.exe" ]; then \
-        cp "/out/updates/${target}/phonemon-session-helper.exe" "${stage}/"; \
-        (cd "${stage}" && zip -q "/out/updates/${target}/${bundle}" phonemon-winservice.exe phonemon-session-helper.exe install-windows.ps1); \
-      else \
-        (cd "${stage}" && zip -q "/out/updates/${target}/${bundle}" phonemon-winservice.exe install-windows.ps1); \
-      fi; \
+      zip -j -q "/out/updates/${target}/${bundle}" "${stage}/phonemon-winservice.exe" "${stage}/install-windows.ps1"; \
       rm -rf "${stage}"; \
       h_win_line="$(sha256sum "/out/updates/${target}/phonemon-winservice.exe")"; \
       h_win="${h_win_line%% *}"; \
@@ -76,6 +72,7 @@ RUN set -eu; \
     done
 
 FROM docker.io/library/eclipse-temurin:17-jdk-jammy AS android-builder
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG BUILD_VERSION=""
 ENV ANDROID_HOME=/opt/android-sdk
 ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
@@ -89,7 +86,7 @@ RUN set -eu; \
     unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools"; \
     mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest"; \
     rm -f /tmp/cmdline-tools.zip; \
-    yes | sdkmanager --licenses >/dev/null || true; \
+    sdkmanager --licenses >/dev/null <<< "$(printf 'y\n%.0s' {1..50})"; \
     sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
 WORKDIR /src/android
