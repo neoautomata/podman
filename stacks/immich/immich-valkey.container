@@ -12,6 +12,12 @@ Pod=immich.pod
 # Security and capabilities
 NoNewPrivileges=true
 DropCapability=ALL
+# Grant minimal capabilities for the Valkey entrypoint to set ownership and drop privileges.
+AddCapability=CHOWN
+AddCapability=DAC_OVERRIDE
+AddCapability=FOWNER
+AddCapability=SETGID
+AddCapability=SETUID
 
 # Health
 HealthCmd=valkey-cli ping | grep -q PONG || exit 1
