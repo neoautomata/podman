@@ -94,11 +94,38 @@ func TestLoadRealImmichStack(t *testing.T) {
 	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
 		t.Fatalf("unexpected immich update config: %+v", st.Update)
 	}
+	if st.Update.Images[1].GitHubRepo != "immich-app/immich" || st.Update.Images[2].GitHubRepo != "immich-app/immich" {
+		t.Fatalf("expected github_repo on immich-server and immich-ml, got %+v", st.Update.Images)
+	}
 	if len(st.Drops) != 2 {
 		t.Fatalf("expected 2 immich drops, got %d", len(st.Drops))
 	}
 	if !st.Backup.Enabled || len(st.Backup.Volumes) != 1 || st.Backup.Volumes[0] != "immich-ts-state" {
 		t.Fatalf("unexpected immich backup config: %+v", st.Backup)
+	}
+}
+
+func TestValidateGitHubRepo(t *testing.T) {
+	cases := []struct {
+		repo    string
+		wantErr bool
+	}{
+		{"immich-app/immich", false},
+		{"owner.1/repo_2-test", false},
+		{"", true},
+		{"immich-app", true},
+		{"immich-app/immich/extra", true},
+		{"../immich", true},
+		{"immich/..", true},
+		{"./immich", true},
+		{"immich/.", true},
+		{"immich app/repo", true},
+	}
+	for _, tc := range cases {
+		err := validateGitHubRepo(tc.repo)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("validateGitHubRepo(%q) err=%v, wantErr=%v", tc.repo, err, tc.wantErr)
+		}
 	}
 }
 

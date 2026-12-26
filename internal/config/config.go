@@ -35,12 +35,13 @@ const (
 )
 
 var (
-	validUsernameRe  = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	validStackRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	validSlotRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	validSecretRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	validBuildArgRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	validSubsystemRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	validUsernameRe   = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	validStackRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSlotRe       = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	validSecretRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	validBuildArgRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	validGitHubRepoRe = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	validSubsystemRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
 // HostConfig stores host-local paths outside the public repository.
@@ -104,6 +105,7 @@ type UpdateImageSpec struct {
 	Repo       string `toml:"repo"`
 	LocalImage string `toml:"local_image"`
 	TagPattern string `toml:"tag_pattern"`
+	GitHubRepo string `toml:"github_repo"`
 	Service    string `toml:"service"`
 }
 
@@ -260,6 +262,17 @@ func ValidateSecretName(name string) error {
 	}
 	if !validSecretRe.MatchString(name) {
 		return fmt.Errorf("invalid secret name: %q", name)
+	}
+	return nil
+}
+
+func validateGitHubRepo(repo string) error {
+	if !validGitHubRepoRe.MatchString(repo) {
+		return fmt.Errorf("must use owner/repo format: %q", repo)
+	}
+	owner, name, _ := strings.Cut(repo, "/")
+	if owner == "." || owner == ".." || name == "." || name == ".." {
+		return fmt.Errorf("invalid path segment in %q", repo)
 	}
 	return nil
 }
@@ -665,6 +678,11 @@ func (s *Stack) Validate() error {
 		}
 		if _, err := regexp.Compile(img.TagPattern); err != nil {
 			return fmt.Errorf("update.images %s invalid tag_pattern: %w", img.Repo, err)
+		}
+		if img.GitHubRepo != "" {
+			if err := validateGitHubRepo(img.GitHubRepo); err != nil {
+				return fmt.Errorf("update.images %s github_repo: %w", img.Repo, err)
+			}
 		}
 	}
 	if err := s.validateUpdateBuilds(); err != nil {

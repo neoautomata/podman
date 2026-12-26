@@ -179,7 +179,19 @@ func (u *Updater) updateOneImage(
 		return res, false, err
 	}
 
-	cand, err := u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
+	var (
+		cand oci.Candidate
+		err  error
+	)
+	if img.GitHubRepo != "" {
+		if rs, ok := u.Selector.(oci.ReleaseSelector); ok {
+			cand, err = rs.SelectEligibleWithGitHubReleases(ctx, img.Repo, img.GitHubRepo, img.TagPattern, minAge, now)
+		} else {
+			cand, err = u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
+		}
+	} else {
+		cand, err = u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
+	}
 	if err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()

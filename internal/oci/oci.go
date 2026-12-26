@@ -23,6 +23,7 @@ const (
 	maxTagListPages         = 20
 	maxResponseBytes        = 8 << 20 // 8 MiB response safety cap.
 	maxTokenResponseBytes   = 1 << 20 // 1 MiB token response safety cap.
+	defaultGitHubAPIBase    = "https://api.github.com"
 )
 
 var (
@@ -52,6 +53,13 @@ type Selector interface {
 	SelectEligible(ctx context.Context, repo, tagPattern string, minAge time.Duration, now time.Time) (Candidate, error)
 }
 
+// ReleaseSelector extends Selector to discover candidate tags from GitHub Releases
+// for registries whose OCI tag catalogs exceed pagination limits.
+type ReleaseSelector interface {
+	Selector
+	SelectEligibleWithGitHubReleases(ctx context.Context, repo, githubRepo, tagPattern string, minAge time.Duration, now time.Time) (Candidate, error)
+}
+
 // Client queries OCI Registry v2 endpoints over HTTP or HTTPS.
 type Client struct {
 	HTTPClient       *http.Client
@@ -59,6 +67,7 @@ type Client struct {
 	TargetOS         string
 	TargetArch       string
 	MaxTagsToInspect int
+	GitHubAPIBase    string
 }
 
 // NewClient returns an OCI client configured for the current host architecture.
@@ -172,6 +181,33 @@ func (c *Client) SelectEligible(ctx context.Context, repo, tagPattern string, mi
 	if err != nil {
 		return Candidate{}, fmt.Errorf("list tags for %s: %w", repo, err)
 	}
+	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now, tokens)
+}
+
+// SelectEligibleWithGitHubReleases discovers candidate tags from GitHub Releases
+// and verifies digests and creation timestamps against the OCI registry.
+func (c *Client) SelectEligibleWithGitHubReleases(ctx context.Context, repo, githubRepo, tagPattern string, minAge time.Duration, now time.Time) (Candidate, error) {
+	if minAge < 0 {
+		return Candidate{}, fmt.Errorf("minimum age must be non-negative: %s", minAge)
+	}
+	re, err := regexp.Compile(tagPattern)
+	if err != nil {
+		return Candidate{}, fmt.Errorf("compile tag pattern %q: %w", tagPattern, err)
+	}
+	host, repoPath, err := ParseRepo(repo)
+	if err != nil {
+		return Candidate{}, err
+	}
+
+	tags, err := c.listGitHubReleaseTags(ctx, githubRepo)
+	if err != nil {
+		return Candidate{}, fmt.Errorf("list GitHub releases for %s: %w", githubRepo, err)
+	}
+	tokens := make(map[string]string)
+	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now, tokens)
+}
+
+func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPath, tagPattern string, re *regexp.Regexp, tags []string, minAge time.Duration, now time.Time, tokens map[string]string) (Candidate, error) {
 
 	var matched []semverTag
 	for _, t := range tags {
@@ -337,6 +373,57 @@ func compareSemver(a, b semverTag) int {
 
 type tagsResponse struct {
 	Tags []string `json:"tags"`
+}
+
+type githubRelease struct {
+	TagName string `json:"tag_name"`
+	Draft   bool   `json:"draft"`
+}
+
+func (c *Client) listGitHubReleaseTags(ctx context.Context, githubRepo string) ([]string, error) {
+	owner, name, ok := strings.Cut(githubRepo, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") || owner == "." || owner == ".." || name == "." || name == ".." {
+		return nil, fmt.Errorf("invalid GitHub repository: %q", githubRepo)
+	}
+	base := strings.TrimRight(c.GitHubAPIBase, "/")
+	if base == "" {
+		base = defaultGitHubAPIBase
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=100", base, url.PathEscape(owner), url.PathEscape(name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "podctl")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Ignore close error after reading the response body.
+		_ = resp.Body.Close()
+	}()
+	body, err := readBodyLimited(resp.Body, maxResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var releases []githubRelease
+	if err := json.Unmarshal(body, &releases); err != nil {
+		return nil, fmt.Errorf("parse GitHub releases JSON: %w", err)
+	}
+	tags := make([]string, 0, len(releases))
+	for _, rel := range releases {
+		if rel.Draft || rel.TagName == "" {
+			continue
+		}
+		tags = append(tags, rel.TagName)
+	}
+	return tags, nil
 }
 
 func (c *Client) listTags(ctx context.Context, host, repoPath string, tokens map[string]string) ([]string, error) {

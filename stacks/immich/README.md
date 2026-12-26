@@ -63,9 +63,110 @@ sudo podctl apply immich
 
 `podctl` prompts for `immich_ts_authkey`, `immich_db_password`, `site_domain`, and `data_dir`, installs all units and `gw` drops, and reloads Caddy.
 
+## Example: Shared External Library on NFS (TrueNAS SCALE)
+
+To index an existing photo share without duplicating files while storing new Immich uploads on the same share, mount the share at `/mnt/photos` and point `data_dir` at `/mnt/photos/immich`.
+
+### 1. TrueNAS SCALE Permissions and NFS Export
+
+When an existing SMB share has mixed file owners:
+
+1. Create a dedicated TrueNAS user (for example `immich-nfs`) and add it to the shared SMB group.
+1. Edit the dataset ACL so the shared group (or `immich-nfs`) has inherited **Read** access across existing files without changing current file owners.
+1. Create an `immich` directory inside the share root owned by `immich-nfs`. Grant `immich-nfs` **Full Control** and grant the SMB group **Read-only** so SMB clients do not modify Immich-managed files.
+1. Export the share over NFSv4 with **Read Only** unchecked, **Mapall User** set to `immich-nfs`, **Mapall Group** set to the shared SMB group, and **Authorized Hosts** restricted to the Podman host IP.
+
+### 2. Host Systemd Mount and Automount Units
+
+Install the NFS client and lock the empty mountpoint so Immich cannot write to the local root disk if NFS is unavailable:
+
+```bash
+sudo apt-get update && sudo apt-get install -y nfs-common
+sudo mkdir -p /mnt/photos
+sudo chmod 000 /mnt/photos
+sudo chattr +i /mnt/photos
+```
+
+Create `/etc/systemd/system/mnt-photos.mount` (replace `<truenas-host>` and `/mnt/<pool>/<photos-share>`):
+
+```ini
+[Unit]
+Description=TrueNAS Photos NFSv4 Share
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What=<truenas-host>:/mnt/<pool>/<photos-share>
+Where=/mnt/photos
+Type=nfs4
+Options=rw,noatime,nodiratime,nconnect=8,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=3
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Create `/etc/systemd/system/mnt-photos.automount`:
+
+```ini
+[Unit]
+Description=Automount TrueNAS Photos NFSv4 Share
+After=network-online.target
+Wants=network-online.target
+
+[Automount]
+Where=/mnt/photos
+TimeoutIdleSec=0
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable the automount and verify read and write access as the `immich` user:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mnt-photos.automount
+findmnt -T /mnt/photos
+sudo runuser -u immich -- ls /mnt/photos
+sudo runuser -u immich -- touch /mnt/photos/immich/.write-test
+sudo runuser -u immich -- rm /mnt/photos/immich/.write-test
+```
+
+Set `data_dir` to `/mnt/photos/immich` when applying the stack.
+
+### 3. Host-Local Quadlet Drop-In for the Read-Only External Library
+
+Mount `/mnt/photos` read-only into `immich-server` using a host-local Quadlet drop-in outside this repository:
+
+```bash
+sudo runuser -u immich -- mkdir -p /home/immich/.config/containers/systemd/immich-server.container.d
+sudo runuser -u immich -- tee /home/immich/.config/containers/systemd/immich-server.container.d/external-library.conf >/dev/null <<'EOF'
+[Container]
+Volume=/mnt/photos:/external-library:ro
+EOF
+
+sudo systemctl --machine=immich@.host --user daemon-reload
+sudo podctl restart immich
+sudo podctl exec immich immich-server -- ls /external-library
+```
+
+### 4. External Library Setup in a Single Shared Account
+
+1. Sign into the shared Immich account and enable **Storage Template** under **Administration -> Settings -> Storage Template** (for example `{{y}}/{{MM}}/{{filename}}`) so new uploads land in readable folders under `/mnt/photos/immich/library/`.
+1. Open **Administration -> External Libraries**, create a library owned by the shared account, and add `/external-library` under **Edit Import Paths**.
+1. Add these patterns under **Edit Exclusion Patterns** before scanning so Immich skips its own `/data` tree and ZFS snapshot directories:
+   - `**/immich/**`
+   - `**/.zfs/**`
+1. Start the initial scan from the External Library menu.
+1. Immich only allows pausing a job queue after items enter that queue. Once the scan starts queuing work, open **Administration -> Jobs** and pause `Smart Search`, `Face Detection`, `Facial Recognition`, `Video Conversion`, and `Duplicate Detection` so metadata extraction and thumbnails finish first.
+1. Resume `Video Conversion` (concurrency `1–2`) next, then resume ML jobs (`Face Detection`, `Facial Recognition`, and `Smart Search`) overnight.
+1. Enable **Periodic Scanning** under **Administration -> Settings -> Library** (for example `0 3 * * *`) instead of filesystem watching, because `inotify` events do not propagate across NFS for remote SMB edits.
+
 ## Updates and Backups
 
 `podctl update run immich` applies 7-day delayed SemVer updates for `immich-ts`, `immich-server`, `immich-ml`, and `immich-valkey`.
+`immich-server` and `immich-ml` set `github_repo = "immich-app/immich"` so `podctl` reads release tags from GitHub Releases instead of paginating GHCR's commit tag catalog, while still verifying digests and creation times against GHCR.
 `tag_pattern` pins `immich-server` and `immich-ml` to major version `v4` (`^v4\.[0-9]+\.[0-9]+$`) and pins `immich-valkey` to major version `9` (`^9\.[0-9]+\.[0-9]+$`).
 When a newer major release meets `min_age_days`, `podctl update` warns and prints the adopt command.
 `immich-db` stays pinned explicitly in `immich-db.container` because PostgreSQL and VectorChord upgrades require manual review.

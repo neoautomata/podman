@@ -650,3 +650,68 @@ func TestClientSelectEligibleDetectsNewerMajorTag(t *testing.T) {
 		})
 	}
 }
+
+func TestClientSelectEligibleWithGitHubReleases(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	digest401 := "sha256:" + strings.Repeat("a", 64)
+	cfg401 := "sha256:" + strings.Repeat("b", 64)
+	digest400 := "sha256:" + strings.Repeat("c", 64)
+	cfg400 := "sha256:" + strings.Repeat("d", 64)
+	digest500 := "sha256:" + strings.Repeat("e", 64)
+	cfg500 := "sha256:" + strings.Repeat("f", 64)
+
+	var tagsListCalled bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/immich-app/immich/releases":
+			writeResponse(t, w, `[
+				{"tag_name":"v5.0.0","draft":false},
+				{"tag_name":"v4.9.9","draft":true},
+				{"tag_name":"v4.0.1","draft":false},
+				{"tag_name":"v4.0.0","draft":false},
+				{"tag_name":"v3.4.3","draft":false}
+			]`)
+		case "/v2/immich-app/immich-server/tags/list":
+			tagsListCalled = true
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/v2/immich-app/immich-server/manifests/v4.0.1":
+			w.Header().Set("Docker-Content-Digest", digest401)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg401)
+		case "/v2/immich-app/immich-server/manifests/v4.0.0":
+			w.Header().Set("Docker-Content-Digest", digest400)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg400)
+		case "/v2/immich-app/immich-server/manifests/v5.0.0":
+			w.Header().Set("Docker-Content-Digest", digest500)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg500)
+		case "/v2/immich-app/immich-server/blobs/" + cfg401:
+			// Newer than 7 days: should be skipped.
+			writeResponse(t, w, `{"created":"2026-12-22T00:00:00Z"}`)
+		case "/v2/immich-app/immich-server/blobs/" + cfg400:
+			// Older than 7 days: eligible.
+			writeResponse(t, w, `{"created":"2026-12-15T00:00:00Z"}`)
+		case "/v2/immich-app/immich-server/blobs/" + cfg500:
+			// Older than 7 days: triggers NewerMajorTag warning.
+			writeResponse(t, w, `{"created":"2026-12-10T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http", GitHubAPIBase: srv.URL}
+	cand, err := c.SelectEligibleWithGitHubReleases(context.Background(), host+"/immich-app/immich-server", "immich-app/immich", `^v4\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("SelectEligibleWithGitHubReleases failed: %v", err)
+	}
+	if tagsListCalled {
+		t.Fatal("expected GitHub releases mode to skip OCI /tags/list")
+	}
+	if cand.Tag != "v4.0.0" || cand.Digest != digest400 || cand.NewerMajorTag != "v5.0.0" {
+		t.Fatalf("unexpected candidate: %+v", cand)
+	}
+
+	if _, err := c.SelectEligibleWithGitHubReleases(context.Background(), host+"/immich-app/immich-server", "badrepo", `^v4\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now); err == nil {
+		t.Fatal("expected error for invalid githubRepo")
+	}
+}

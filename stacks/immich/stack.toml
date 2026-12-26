@@ -65,12 +65,14 @@ service = "immich-ts.service"
 repo = "ghcr.io/immich-app/immich-server"
 local_image = "ghcr.io/immich-app/immich-server:v4"
 tag_pattern = '^v4\.[0-9]+\.[0-9]+$'
+github_repo = "immich-app/immich"
 service = "immich-server.service"
 
 [[update.images]]
 repo = "ghcr.io/immich-app/immich-machine-learning"
 local_image = "ghcr.io/immich-app/immich-machine-learning:v4"
 tag_pattern = '^v4\.[0-9]+\.[0-9]+$'
+github_repo = "immich-app/immich"
 service = "immich-ml.service"
 
 [[update.images]]

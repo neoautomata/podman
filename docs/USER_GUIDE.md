@@ -263,6 +263,7 @@ min_age_days = 7  # Range: 0 to 36500 (defaults to 7 when mode = "delayed")
 repo = "docker.io/vaultwarden/server"
 local_image = "docker.io/vaultwarden/server:latest"
 tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
+github_repo = "dani-garcia/vaultwarden" # Optional. Lists candidate tags from GitHub Releases for large OCI tag catalogs.
 service = "vw-vw.service"
 
 [[update.builds]]

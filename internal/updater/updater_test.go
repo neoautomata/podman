@@ -1086,3 +1086,53 @@ func TestUpdaterWarnsOnNewerMajorTag(t *testing.T) {
 		assertWarning(t, runBuf.String(), "3.0.0", "gw")
 	})
 }
+
+type stubReleaseSelector struct {
+	stubSelector
+	gotGitHubRepo string
+}
+
+func (s *stubReleaseSelector) SelectEligibleWithGitHubReleases(_ context.Context, _, githubRepo, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	s.gotGitHubRepo = githubRepo
+	return s.cand, s.err
+}
+
+func TestUpdaterDispatchesGitHubReleases(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("5", 64)
+	sel := &stubReleaseSelector{
+		stubSelector: stubSelector{
+			cand: oci.Candidate{
+				Repo:   "ghcr.io/immich-app/immich-server",
+				Tag:    "v4.0.0",
+				Digest: digest,
+			},
+		},
+	}
+	st := &config.Stack{
+		Name: "immich",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "ghcr.io/immich-app/immich-server",
+				LocalImage: "ghcr.io/immich-app/immich-server:v4",
+				TagPattern: `^v4\.[0-9]+\.[0-9]+$`,
+				GitHubRepo: "immich-app/immich",
+				Service:    "immich-server.service",
+			}},
+		},
+	}
+	var buf bytes.Buffer
+	r := &mockUpdaterRunner{localID: "old-id", serviceActive: true}
+	u := New(r, sel, &buf)
+	res, err := u.UpdateStack(context.Background(), st, execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}, Options{
+		StateDir: t.TempDir(),
+		DryRun:   true,
+	})
+	if err != nil || len(res) != 1 || res[0].Action != "would-update" {
+		t.Fatalf("unexpected result: res=%+v err=%v", res, err)
+	}
+	if sel.gotGitHubRepo != "immich-app/immich" {
+		t.Fatalf("gotGitHubRepo = %q, want immich-app/immich", sel.gotGitHubRepo)
+	}
+}
