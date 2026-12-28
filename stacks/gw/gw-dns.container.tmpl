@@ -1,7 +1,7 @@
 [Unit]
 Description=CoreDNS server for gateway
-Wants=gw-dns-build.service gw-ts.service gw-wg.service
-After=gw-dns-build.service gw-ts.service gw-wg.service
+Wants=gw-ts.service gw-wg.service
+After=gw-ts.service gw-wg.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -9,6 +9,7 @@ StartLimitBurst=5
 ContainerName=gw-dns
 Image=localhost/gw-dns:latest
 AutoUpdate=local
+Pull=never
 Pod=gw.pod
 Exec=-conf /Corefile
 

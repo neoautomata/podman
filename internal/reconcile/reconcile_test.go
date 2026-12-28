@@ -775,14 +775,18 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 		t.Fatalf("expected udevadm reload in:\n%s", joinedCalls)
 	}
 
-	// Verify rendered Quadlet .build and .container units (without .tmpl suffix).
-	buildUnit, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "caddy-custom.build"))
-	if err != nil || !strings.Contains(string(buildUnit), "File="+filepath.Join(homes, "gw", ".config", "containers", "systemd", "caddy-custom.containerfile")) {
-		t.Fatalf("unexpected caddy-custom.build:\n%s\nerr=%v", string(buildUnit), err)
+	// Verify installed Containerfiles and rendered Quadlet .container units (without .tmpl suffix).
+	caddyCF, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "caddy-custom.containerfile"))
+	if err != nil || !strings.Contains(string(caddyCF), "ARG CADDY_VERSION=") {
+		t.Fatalf("unexpected caddy-custom.containerfile:\n%s\nerr=%v", string(caddyCF), err)
 	}
 	caddyCtr, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "gw-caddy.container"))
-	if err != nil || !strings.Contains(string(caddyCtr), `Environment="LOCAL_IP_CIDRS=192.168.1.0/24 10.0.0.0/8"`) {
+	if err != nil || !strings.Contains(string(caddyCtr), `Environment="LOCAL_IP_CIDRS=192.168.1.0/24 10.0.0.0/8"`) || strings.Contains(string(caddyCtr), "caddy-custom-build.service") {
 		t.Fatalf("unexpected gw-caddy.container:\n%s\nerr=%v", string(caddyCtr), err)
+	}
+	dnsCtr, err := os.ReadFile(filepath.Join(homes, "gw", ".config", "containers", "systemd", "gw-dns.container"))
+	if err != nil || !strings.Contains(string(dnsCtr), "Pull=never") || strings.Contains(string(dnsCtr), "gw-dns-build.service") {
+		t.Fatalf("unexpected gw-dns.container:\n%s\nerr=%v", string(dnsCtr), err)
 	}
 
 	// Verify Corefile rendered domain escape and preserved CoreDNS {{ .Name }} template syntax.

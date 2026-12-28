@@ -6,9 +6,7 @@ primary_unit = "gw-pod.service"
 
 units = [
   "gw.pod",
-  "caddy-custom.build.tmpl",
   "caddy-custom.containerfile",
-  "gw-dns.build.tmpl",
   "gw-dns.containerfile",
   "gw-caddy-data.volume",
   "gw-caddy-config.volume",

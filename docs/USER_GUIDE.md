@@ -48,8 +48,8 @@ rootful = false                 # Optional. Rootful stacks also require --rootfu
 primary_unit = "gw-pod.service" # Use primary_unit for pods, or start_units = [...] for non-pod stacks.
 units = [
   "gw.pod",
-  "caddy-custom.build.tmpl",    # .tmpl units render via Go text/template and install without .tmpl.
-  "gw-caddy.container.tmpl",
+  "caddy-custom.containerfile", # Static files copy verbatim into the Quadlet directory.
+  "gw-caddy.container.tmpl",    # .tmpl units render via Go text/template and install without .tmpl.
 ]
 
 [[port_redirects]]
@@ -172,7 +172,8 @@ To receive port `80` and `443` traffic in rootless mode without lowering `net.ip
 `podctl` writes `/etc/nftables.d/podctl-gw.nft` and enables `/etc/systemd/system/podctl-nft-gw.service`.
 The ruleset redirects both incoming network traffic (`prerouting`) and local host traffic (`output` with `fib daddr type local`) while leaving outbound internet traffic untouched.
 
-The `gw-caddy` container builds `localhost/caddy-cloudflare:latest` from `stacks/gw/caddy-custom.containerfile` via `caddy-custom.build.tmpl` and uses `AutoUpdate=local`.
+`podctl update run gw` builds `localhost/caddy-cloudflare:latest` from `stacks/gw/caddy-custom.containerfile` and `localhost/gw-dns:latest` from `stacks/gw/gw-dns.containerfile`.
+Both containers set `AutoUpdate=local` and `Pull=never`.
 Its `stacks/gw/templates/Caddyfile.tmpl` configures Google OAuth2, `portal_links`, `services`, and optional mTLS client authentication.
 The `gw` stack keeps two private host files outside this repository:
 

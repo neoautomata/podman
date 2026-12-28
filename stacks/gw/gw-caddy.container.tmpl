@@ -1,7 +1,7 @@
 [Unit]
 Description=Caddy Reverse Proxy
-Wants=caddy-custom-build.service gw-ts.service gw-wg.service gw-dns.service
-After=caddy-custom-build.service gw-ts.service gw-wg.service gw-dns.service
+Wants=gw-ts.service gw-wg.service gw-dns.service
+After=gw-ts.service gw-wg.service gw-dns.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -9,6 +9,7 @@ StartLimitBurst=5
 ContainerName=gw-caddy
 Image=localhost/caddy-cloudflare:latest
 AutoUpdate=local
+Pull=never
 Pod=gw.pod
 
 # Privilege boundaries (NET_BIND_SERVICE allows ports 80 and 443).
