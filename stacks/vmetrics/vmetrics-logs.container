@@ -1,7 +1,5 @@
 [Unit]
 Description=VictoriaLogs Server
-After=vmetrics-ts.service
-Wants=vmetrics-ts.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -9,7 +7,8 @@ StartLimitBurst=5
 ContainerName=vmetrics-logs
 Image=docker.io/victoriametrics/victoria-logs:latest
 Pull=missing
-Pod=vmetrics.pod
+Network=vmetrics-internal.network
+IP=10.89.105.10
 
 # Security and capabilities
 NoNewPrivileges=true

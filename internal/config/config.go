@@ -882,17 +882,17 @@ func parseNetworkOptions(raw string) []string {
 
 func parseContainerNetworks(content string) containerNetworkSpec {
 	var spec containerNetworkSpec
-	inContainer := false
+	inNetworkSection := false
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			inContainer = line == "[Container]"
+			inNetworkSection = line == "[Container]" || line == "[Pod]"
 			continue
 		}
-		if !inContainer {
+		if !inNetworkSection {
 			continue
 		}
 		if netVal, ok := strings.CutPrefix(line, "Network="); ok {
@@ -953,8 +953,8 @@ func validateContainerNetworks(unit string, spec containerNetworkSpec, unitSet m
 	return nil
 }
 
-// validateMixedNetworks validates container unit Network= and IP= declarations for
-// duplicate static IPs and missing .network units.
+// validateMixedNetworks validates container and pod unit Network= and IP=
+// declarations for duplicate static IPs and missing .network units.
 func (s *Stack) validateMixedNetworks() error {
 	unitSet := make(map[string]struct{}, len(s.Units))
 	for _, u := range s.Units {
@@ -964,12 +964,12 @@ func (s *Stack) validateMixedNetworks() error {
 	seenIPs := make(map[string]string)
 	for _, u := range s.Units {
 		trimmed := strings.TrimSuffix(u, ".tmpl")
-		if !strings.HasSuffix(trimmed, ".container") {
+		if !strings.HasSuffix(trimmed, ".container") && !strings.HasSuffix(trimmed, ".pod") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(s.Dir, u))
 		if err != nil {
-			return fmt.Errorf("read container unit %s: %w", u, err)
+			return fmt.Errorf("read unit %s: %w", u, err)
 		}
 		spec := parseContainerNetworks(string(data))
 		if err := validateContainerNetworks(u, spec, unitSet, seenIPs); err != nil {

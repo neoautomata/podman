@@ -1,15 +1,17 @@
 # IoT Stack (`iot`)
 
-This stack runs Eclipse Mosquitto, Zigbee2MQTT, and a Tailscale sidecar in a rootless Podman pod managed by `podctl`.
+This stack runs an internet-isolated Eclipse Mosquitto broker with Zigbee2MQTT and a Tailscale sidecar managed by `podctl`.
 
 ## Components
 
-- `iot.pod`: Shared pod namespace for `iot-ts`, `iot-mqtt`, and `iot-z2m`.
-- `iot-ts.container`: Tailscale sidecar (`TS_HOSTNAME=iot`, health check on `127.0.0.1:8080`).
-- `iot-mqtt.container.tmpl`: Eclipse Mosquitto broker (`docker.io/library/eclipse-mosquitto:2`, MQTT on `1883` and WebSockets on `9001`).
-- `iot-z2m.container.tmpl`: Zigbee2MQTT server (`ghcr.io/koenkk/zigbee2mqtt:latest`, web frontend on `8085`, USB adapter mapped to `/dev/ttyUSB0`).
+- `iot-internal.network`: Internal-only Podman network (`10.89.103.0/24`, `Internal=true`) with no internet route.
+- `iot.pod`: Shared pod namespace for `iot-ts` and `iot-z2m`, attached to `podman` and `iot-internal.network` (`10.89.103.2`).
+- `iot-ts.container.tmpl`: Tailscale sidecar (`TS_HOSTNAME=iot`, health check on `127.0.0.1:8080`). It forwards Tailscale TCP ports `1883` and `9001` to `iot-mqtt` using `TS_SERVE_CONFIG=/config/serve.json`.
+- `iot-mqtt.container.tmpl`: Eclipse Mosquitto broker (`docker.io/library/eclipse-mosquitto:2`, `10.89.103.10`) attached only to `iot-internal.network` with MQTT on `1883` and WebSockets on `9001`.
+- `iot-z2m.container.tmpl`: Zigbee2MQTT server (`ghcr.io/koenkk/zigbee2mqtt:latest`) in `iot.pod` (web frontend on `8085`, USB adapter at `/dev/ttyUSB0`). It connects to `iot-mqtt` at `mqtt://10.89.103.10:1883`.
 - `iot-ts-state.volume`, `iot-mqtt-data.volume`, and `iot-z2m-data.volume`: Persistent storage volumes for Tailscale state, Mosquitto data and passwords, and Zigbee2MQTT data.
 - `templates/mosquitto.conf`: Read-only Mosquitto configuration mounted at `/mosquitto/config/mosquitto.conf`.
+- `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~iot/config/serve.json`.
 - `drops/iot.caddy`: Caddy routes for `mqtt.{$SITE_DOMAIN}` and `z2m.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/iot-links.caddy`: Portal link for role `authp/admin`.
 

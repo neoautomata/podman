@@ -1,20 +1,33 @@
 name = "immich"
-description = "Immich photo and video management server with Tailscale sidecar in a shared Podman pod"
+description = "Immich photo and video management server with isolated internal networks and a Tailscale sidecar"
 user = "immich"
 rootful = false
-primary_unit = "immich-pod.service"
+start_units = [
+  "immich-db.service",
+  "immich-valkey.service",
+  "immich-ml.service",
+  "immich-server.service",
+  "immich-ts.service",
+]
 
 units = [
-  "immich.pod",
+  "immich-front.network",
+  "immich-back.network",
   "immich-ts-state.volume",
   "immich-db-data.volume",
   "immich-ml-cache.volume",
-  "immich-ts.container",
+  "immich-ts.container.tmpl",
   "immich-db.container",
   "immich-valkey.container",
   "immich-ml.container",
   "immich-server.container.tmpl",
 ]
+
+[[templates]]
+src = "templates/serve.json"
+dest = "config/serve.json"
+mode = "0644"
+on_change = "restart"
 
 [[secrets]]
 name = "immich_ts_authkey"

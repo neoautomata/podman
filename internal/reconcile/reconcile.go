@@ -972,6 +972,20 @@ func (e *Engine) disableObsoleteUnits(
 	user execx.TargetUser,
 	userSystemdDir, sysSystemdDir, updateMode, nftServiceName string,
 ) (bool, error) {
+	if prevState != nil {
+		currentStart := make(map[string]struct{}, len(st.EffectiveStartUnits()))
+		for _, u := range st.EffectiveStartUnits() {
+			currentStart[u] = struct{}{}
+		}
+		for _, oldUnit := range prevState.StartUnits {
+			if _, stillPresent := currentStart[oldUnit]; stillPresent {
+				continue
+			}
+			e.logf("[INFO] Stopping obsolete unit %s/%s\n", st.Name, oldUnit)
+			// Ignore stop errors when the obsolete unit is already inactive or absent.
+			_, _ = e.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", execx.SystemctlArgs(user, "stop", oldUnit)...)
+		}
+	}
 	systemUnitsChanged, err := e.disableObsoleteTimers(ctx, st, prevState, user, userSystemdDir, sysSystemdDir, updateMode)
 	if err != nil {
 		return false, err

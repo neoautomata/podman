@@ -1,7 +1,5 @@
 [Unit]
 Description=PhoneMon Server
-After=pm-ts.service
-Wants=pm-ts.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -10,7 +8,8 @@ ContainerName=pm-pm
 Image=localhost/phonemon-server:latest
 AutoUpdate=local
 Pull=never
-Pod=pm.pod
+Network=pm-internal.network
+IP=10.89.104.10
 
 # Security and capabilities
 NoNewPrivileges=true
@@ -26,7 +25,7 @@ Environment=PHONEMON_INGEST_PREFIX=/ingest/v1
 Environment=PHONEMON_CERT_HEADER=X-Client-Cert-CN
 Environment=PHONEMON_REQUIRE_CERT_HEADER=true
 Environment=PHONEMON_REQUIRE_DEVICE_SIG=true
-Environment=PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,{{.HostVars.gw_tailscale_ip}}/32
+Environment=PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,10.89.104.2/32,{{.HostVars.gw_tailscale_ip}}/32
 Environment=PHONEMON_UPDATES_DIR=/opt/phonemon/updates
 
 # Health

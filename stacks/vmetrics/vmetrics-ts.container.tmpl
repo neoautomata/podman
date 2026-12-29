@@ -1,13 +1,13 @@
 [Unit]
-Description=Tailscale for IoT
+Description=Tailscale for VictoriaMetrics
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Container]
-ContainerName=iot-ts
+ContainerName=vmetrics-ts
 Image=ghcr.io/tailscale/tailscale:stable
 Pull=missing
-Pod=iot.pod
+Pod=vmetrics.pod
 
 # Security, devices, and capabilities
 NoNewPrivileges=true
@@ -18,18 +18,20 @@ AddCapability=NET_ADMIN
 AddCapability=NET_RAW
 
 # Storage
-Volume=iot-ts-state.volume:/var/lib/tailscale:Z
+Volume=vmetrics-ts-state.volume:/var/lib/tailscale:Z
+Volume={{.Home}}/config/serve.json:/config/serve.json:ro,Z
 
 # Secrets
-Secret=iot_ts_authkey
+Secret=vmetrics_ts_authkey
 
 # Environment
-Environment=TS_AUTHKEY=file:/run/secrets/iot_ts_authkey
+Environment=TS_AUTHKEY=file:/run/secrets/vmetrics_ts_authkey
 Environment=TS_USERSPACE=false
 Environment=TS_AUTH_ONCE=true
 Environment=TS_STATE_DIR=/var/lib/tailscale
-Environment=TS_HOSTNAME=iot
-Environment=TS_EXTRA_ARGS=--advertise-tags=tag:iot
+Environment=TS_HOSTNAME=vmetrics
+Environment=TS_EXTRA_ARGS=--advertise-tags=tag:vmetrics
+Environment=TS_SERVE_CONFIG=/config/serve.json
 Environment=TS_ENABLE_HEALTH_CHECK=true
 Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:8080
 

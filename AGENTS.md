@@ -19,13 +19,13 @@ This document describes the architecture, conventions, and verification steps fo
 - `internal/fleet/`: Cross-user `ps`, `status`, `logs`, `start`/`stop`/`restart`, `exec`, `container` (`inspect`, `stats`, `top`, `port`, `cp`, `diff`, `healthcheck`, single-container control), `secret`, `volume`, `image`, `network`, `pod`, `system`, and `doctor`.
 - `internal/cli/`: Flag parsing, subcommand routing, TTY-safe secret prompting, and table/JSON output.
 - `stacks/brd/`: E-paper wall display server stack (`stack.toml`, `brd.container.tmpl`, `brd-data.volume`, `brd.containerfile`, `drops/brd.caddy`, `drops/brd-http.caddy`, and `drops/brd-links.caddy`) using embedded Tailscale `tsnet`.
-- `stacks/fj/`: Forgejo Git server and Tailscale Quadlet stack (`stack.toml`, 6 Quadlet unit files including `fj-fj.container.tmpl`, `drops/fj.caddy`, `drops/fj-l4.caddy`, `drops/fj-pod.conf`, and `drops/fj-links.caddy`).
+- `stacks/fj/`: Forgejo Git server isolated on `fj-internal.network` with a Tailscale sidecar (`stack.toml`, `fj-internal.network`, `fj-ts.container.tmpl`, `fj-fj.container.tmpl`, `templates/serve.json`, and `drops/`).
 - `stacks/gw/`: Caddy reverse proxy gateway stack (`stack.toml`, `caddy-custom.containerfile`, `gw-dns.containerfile`, CoreDNS, Tailscale, WireGuard, and `templates/Caddyfile.tmpl`/`templates/Corefile.tmpl`/`templates/caddy-resolv.conf`).
-- `stacks/immich/`: Immich photo and video management server and Tailscale Quadlet stack (`stack.toml`, 9 Quadlet unit files including `immich-server.container.tmpl`, `drops/immich.caddy.tmpl`, and `drops/immich-links.caddy`).
-- `stacks/iot/`: Mosquitto MQTT, Zigbee2MQTT, and Tailscale Quadlet stack (`stack.toml`, 7 Quadlet unit files, `templates/mosquitto.conf`, `drops/iot.caddy`, and `drops/iot-links.caddy`).
+- `stacks/immich/`: Immich photo and video management server with `immich-front.network` and `immich-back.network` internal isolation (`stack.toml`, 10 Quadlet units, `templates/serve.json`, and `drops/`).
+- `stacks/iot/`: Isolated Mosquitto MQTT broker with Zigbee2MQTT and Tailscale sidecar (`stack.toml`, `iot-internal.network`, `iot.pod`, `templates/mosquitto.conf`, `templates/serve.json`, and `drops/`).
 - `stacks/mt/`: Money Tracker server stack (`stack.toml`, `mt.container`, `mt-data.volume`, `mt.containerfile`, `drops/mt.caddy`, and `drops/mt-links.caddy`) using embedded Tailscale `tsnet`.
-- `stacks/pm/`: PhoneMon server and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files including `pm-pm.container.tmpl`, `pm-server.containerfile`, `drops/pm.caddy.tmpl`, and `drops/pm-links.caddy`).
-- `stacks/vmetrics/`: VictoriaMetrics, VictoriaLogs, `vmalert`, Grafana, and Tailscale Quadlet stack (`stack.toml`, 11 Quadlet units including `vmetrics-db.container.tmpl` and `vmetrics-grafana.container.tmpl`, `templates/.keep`, and `drops/`).
+- `stacks/pm/`: PhoneMon server isolated on `pm-internal.network` with a Tailscale sidecar (`stack.toml`, `pm-internal.network`, `pm-ts.container.tmpl`, `pm-pm.container.tmpl`, `pm-server.containerfile`, `templates/serve.json`, and `drops/`).
+- `stacks/vmetrics/`: VictoriaMetrics, isolated VictoriaLogs, `vmalert`, Grafana, and Tailscale stack (`stack.toml`, `vmetrics-internal.network`, `vmetrics.pod`, `templates/serve.json`, and `drops/`).
 - `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy.tmpl`, and `drops/vw-links.caddy`).
 - `install.sh`: Bootstrap script that tests, builds, and installs `podctl` and `/etc/podctl/config.toml`.
 - `tests.sh`: Full unit (`go test -race -cover ./...`) and end-to-end integration test runner.

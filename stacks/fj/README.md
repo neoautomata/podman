@@ -1,12 +1,13 @@
 # Forgejo Stack (`fj`)
 
-This stack runs Forgejo and a Tailscale sidecar in a rootless Podman pod managed by `podctl`.
+This stack runs Forgejo on an internet-isolated internal network with a Tailscale sidecar managed by `podctl`.
 
 ## Components
 
-- `fj.pod`: Shared pod namespace for `fj-ts` and `fj-fj`.
-- `fj-ts.container`: Tailscale sidecar (`TS_HOSTNAME=fj`, health check on `127.0.0.1:8080`).
-- `fj-fj.container.tmpl`: Rootless Forgejo server (`codeberg.org/forgejo/forgejo:17-rootless`) serving HTTP on port `3000` and built-in SSH on port `3522`.
+- `fj-internal.network`: Internal-only Podman network (`10.89.101.0/24`, `Internal=true`) with no internet route.
+- `fj-ts.container.tmpl`: Dual-homed Tailscale sidecar (`TS_HOSTNAME=fj`, `10.89.101.2`, health check on `127.0.0.1:8080`). It reads `/config/serve.json` via `TS_SERVE_CONFIG` and forwards Tailscale TCP ports `3000` and `3522` to `fj-fj`.
+- `fj-fj.container.tmpl`: Rootless Forgejo server (`codeberg.org/forgejo/forgejo:17-rootless`, `10.89.101.10`) attached only to `fj-internal.network`. It serves HTTP on port `3000` and built-in SSH on port `3522`.
+- `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~fj/config/serve.json`.
 - `fj-data.volume`, `fj-config.volume`, and `fj-ts-state.volume`: Persistent storage volumes for repositories, config, and Tailscale state.
 - `drops/fj.caddy`: Caddy HTTPS route for `fj.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/fj-l4.caddy`: Caddy Layer 4 SSH proxy on port `3522` dropped into `gw`.

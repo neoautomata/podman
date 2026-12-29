@@ -1,5 +1,7 @@
 [Unit]
 Description=Tailscale for PhoneMon
+After=pm-pm.service
+Wants=pm-pm.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -7,7 +9,8 @@ StartLimitBurst=5
 ContainerName=pm-ts
 Image=ghcr.io/tailscale/tailscale:stable
 Pull=missing
-Pod=pm.pod
+Network=podman
+Network=pm-internal.network:ip=10.89.104.2
 
 # Security and capabilities
 NoNewPrivileges=true
@@ -18,6 +21,7 @@ AddDevice=/dev/net/tun:/dev/net/tun
 
 # Storage
 Volume=pm-ts-state.volume:/var/lib/tailscale:Z
+Volume={{.Home}}/config/serve.json:/config/serve.json:ro,Z
 
 # Secrets
 Secret=pm_ts_authkey
@@ -29,6 +33,7 @@ Environment=TS_AUTH_ONCE=true
 Environment=TS_STATE_DIR=/var/lib/tailscale
 Environment=TS_HOSTNAME=pm
 Environment=TS_EXTRA_ARGS=--advertise-tags=tag:pm
+Environment=TS_SERVE_CONFIG=/config/serve.json
 Environment=TS_ENABLE_HEALTH_CHECK=true
 Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:9002
 

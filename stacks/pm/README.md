@@ -1,6 +1,6 @@
 # PhoneMon Stack (`pm`)
 
-This stack deploys the [PhoneMon](https://github.com/neoautomata/phone_mon) server and a Tailscale sidecar in a rootless Podman pod managed by `podctl`.
+This stack deploys the [PhoneMon](https://github.com/neoautomata/phone_mon) server on an internet-isolated internal network with a Tailscale sidecar managed by `podctl`.
 
 ## Source Repository
 
@@ -14,9 +14,10 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `phon
 
 ## Components
 
-- `pm.pod`: Shared pod namespace for `pm-ts` and `pm-pm`.
-- `pm-ts.container`: Tailscale sidecar (`TS_HOSTNAME=pm`, `tag:pm`, `TS_AUTH_ONCE=true`, health check on `127.0.0.1:9002`). It reads `pm_ts_authkey` via `TS_AUTHKEY=file:/run/secrets/pm_ts_authkey`.
-- `pm-pm.container.tmpl`: PhoneMon server built from `pm-server.containerfile` (`0.0.0.0:8080`, SQLite DB at `/data/phonemon.db`). The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`. It sets `PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,<gw_tailscale_ip>/32` from `gw_tailscale_ip` and checks `/healthz` (`HealthOnFailure=kill`).
+- `pm-internal.network`: Internal-only Podman network (`10.89.104.0/24`, `Internal=true`) with no internet route.
+- `pm-ts.container.tmpl`: Dual-homed Tailscale sidecar (`TS_HOSTNAME=pm`, `tag:pm`, `10.89.104.2`, health check on `127.0.0.1:9002`). It forwards Tailscale TCP port `8080` to `pm-pm` using `TS_SERVE_CONFIG=/config/serve.json`.
+- `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~pm/config/serve.json`.
+- `pm-pm.container.tmpl`: PhoneMon server (`10.89.104.10`) built from `pm-server.containerfile` and attached only to `pm-internal.network`. It runs as non-root user `app` (`10001:10001`), sets `PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,10.89.104.2/32,<gw_tailscale_ip>/32`, and checks `/healthz` (`HealthOnFailure=kill`).
 - `pm-data.volume` and `pm-ts-state.volume`: Persistent storage volumes for SQLite data and Tailscale state.
 - `drops/pm.caddy.tmpl`: Caddy route template for `pm.{$SITE_DOMAIN}`, rendered into `pm.caddy` and dropped into `gw`.
 - `drops/pm-links.caddy`: Portal link for role `authp/parent`.
@@ -54,7 +55,7 @@ Web interface requests require `google_auth_parent` (`authp/parent` or `authp/ad
 
 > [!IMPORTANT]
 > Restrict `tag:pm:8080` strictly to `tag:gw` in your Tailscale ACL policy.
-> `pm-pm.container.tmpl` sets `PHONEMON_TRUSTED_PROXIES=127.0.0.1/32,<gw_tailscale_ip>/32` so `phone_mon` rejects requests from untrusted peers, and Tailscale ACLs block direct tailnet bypass attempts.
+> `pm-pm.container.tmpl` trusts `10.89.104.2/32` (`pm-ts`) and `<gw_tailscale_ip>/32` in `PHONEMON_TRUSTED_PROXIES`, and Tailscale ACLs block direct tailnet bypass attempts.
 
 ## Initial Deployment
 

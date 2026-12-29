@@ -1,15 +1,17 @@
 # Immich Stack (`immich`)
 
-This stack runs Immich and a Tailscale sidecar in a rootless Podman pod managed by `podctl`.
+This stack runs Immich with isolated internal networks and a Tailscale sidecar managed by `podctl`.
 
 ## Components
 
-- `immich.pod`: Shared pod namespace for all Immich containers over `127.0.0.1`.
-- `immich-ts.container`: Tailscale sidecar (`TS_HOSTNAME=immich`, health check on `127.0.0.1:8080`).
-- `immich-db.container`: PostgreSQL 19 with VectorChord (`ghcr.io/immich-app/postgres:19-vectorchord1.5.0`) on local volume `immich-db-data.volume`.
-- `immich-valkey.container`: Valkey 9 (`docker.io/valkey/valkey:9`) cache and job queue.
-- `immich-ml.container`: CPU-only Immich Machine Learning (`ghcr.io/immich-app/immich-machine-learning:v4`) with model cache volume `immich-ml-cache.volume`.
-- `immich-server.container.tmpl`: Immich server (`ghcr.io/immich-app/immich-server:v4`) serving HTTP on port `2283` and mounting host `data_dir` at `/data`.
+- `immich-front.network`: Internal-only frontend network (`10.89.102.0/24`, `Internal=true`) linking `immich-ts` (`10.89.102.2`) and `immich-server` (`10.89.102.10`).
+- `immich-back.network`: Internal-only backend network (`10.89.106.0/24`, `Internal=true`) linking `immich-server` (`10.89.106.10`) to `immich-db`, `immich-valkey`, and `immich-ml` without Tailscale exposure.
+- `immich-ts.container.tmpl`: Dual-homed Tailscale sidecar (`TS_HOSTNAME=immich`, `10.89.102.2`, health check on `127.0.0.1:8080`). It forwards Tailscale TCP port `2283` to `immich-server` using `TS_SERVE_CONFIG=/config/serve.json`.
+- `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~immich/config/serve.json`.
+- `immich-db.container`: PostgreSQL 19 with VectorChord (`ghcr.io/immich-app/postgres:19-vectorchord1.5.0`, `10.89.106.20`) attached only to `immich-back.network` on local volume `immich-db-data.volume`.
+- `immich-valkey.container`: Valkey 9 (`docker.io/valkey/valkey:9`, `10.89.106.21`) attached only to `immich-back.network`.
+- `immich-ml.container`: CPU-only Immich Machine Learning (`ghcr.io/immich-app/immich-machine-learning:v4`, `10.89.106.22`) attached to `podman` (for model downloads) and `immich-back.network` (with no Tailscale access).
+- `immich-server.container.tmpl`: Immich server (`ghcr.io/immich-app/immich-server:v4`) attached only to `immich-front.network` and `immich-back.network` with no internet access. It serves HTTP on port `2283` and mounts host `data_dir` at `/data`.
 - `drops/immich.caddy.tmpl`: Caddy HTTPS route for `immich.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/immich-links.caddy`: Portal link for role `authp/user`.
 

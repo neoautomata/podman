@@ -1,15 +1,19 @@
 name = "iot"
-description = "Mosquitto MQTT broker and Zigbee2MQTT with Tailscale sidecar in a shared Podman pod"
+description = "Isolated Mosquitto MQTT broker with Zigbee2MQTT and Tailscale sidecar"
 user = "iot"
 rootful = false
-primary_unit = "iot-pod.service"
+start_units = [
+  "iot-mqtt.service",
+  "iot-pod.service",
+]
 
 units = [
+  "iot-internal.network",
   "iot.pod",
   "iot-ts-state.volume",
   "iot-mqtt-data.volume",
   "iot-z2m-data.volume",
-  "iot-ts.container",
+  "iot-ts.container.tmpl",
   "iot-mqtt.container.tmpl",
   "iot-z2m.container.tmpl",
 ]
@@ -38,6 +42,12 @@ mode = "0660"
 [[templates]]
 src = "templates/mosquitto.conf"
 dest = "config/mosquitto.conf"
+mode = "0644"
+on_change = "restart"
+
+[[templates]]
+src = "templates/serve.json"
+dest = "config/serve.json"
 mode = "0644"
 on_change = "restart"
 

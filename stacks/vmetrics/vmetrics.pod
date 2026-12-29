@@ -3,6 +3,8 @@ Description=Pod for VictoriaMetrics stack
 
 [Pod]
 PodName=vmetrics
+Network=podman
+Network=vmetrics-internal.network:ip=10.89.105.2
 
 [Install]
 WantedBy=multi-user.target default.target

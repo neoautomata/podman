@@ -1,13 +1,15 @@
 # VictoriaMetrics Stack (`vmetrics`)
 
-This stack runs VictoriaMetrics, VictoriaLogs, `vmalert`, Grafana, and a Tailscale sidecar in a rootless Podman pod managed by `podctl`.
+This stack runs VictoriaMetrics, an internet-isolated VictoriaLogs server, `vmalert`, Grafana, and a Tailscale sidecar managed by `podctl`.
 
 ## Components
 
-- `vmetrics.pod`: Shared pod namespace for all five `vmetrics` containers.
-- `vmetrics-ts.container`: Tailscale sidecar (`TS_HOSTNAME=vmetrics`, health check on `127.0.0.1:8080`).
+- `vmetrics-internal.network`: Internal-only Podman network (`10.89.105.0/24`, `Internal=true`) with no internet route.
+- `vmetrics.pod`: Shared pod namespace for `vmetrics-ts`, `vmetrics-db`, `vmetrics-alert`, and `vmetrics-grafana`, attached to `podman` and `vmetrics-internal.network` (`10.89.105.2`).
+- `vmetrics-ts.container.tmpl`: Tailscale sidecar (`TS_HOSTNAME=vmetrics`, health check on `127.0.0.1:8080`). It forwards Tailscale TCP port `9428` to `vmetrics-logs` using `TS_SERVE_CONFIG=/config/serve.json`.
+- `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~vmetrics/config/serve.json`.
 - `vmetrics-db.container.tmpl`: VictoriaMetrics server (`docker.io/victoriametrics/victoria-metrics:latest`, port `8428`, 10-year retention).
-- `vmetrics-logs.container`: VictoriaLogs server (`docker.io/victoriametrics/victoria-logs:latest`, port `9428`, 31-day retention).
+- `vmetrics-logs.container`: VictoriaLogs server (`docker.io/victoriametrics/victoria-logs:latest`, `10.89.105.10`, port `9428`, 31-day retention) attached only to `vmetrics-internal.network`. Point Grafana's VictoriaLogs datasource to `http://10.89.105.10:9428`.
 - `vmetrics-alert.container`: `vmalert` alerting engine (`docker.io/victoriametrics/vmalert:latest`, port `8880`).
 - `vmetrics-grafana.container.tmpl`: Grafana dashboard server (`docker.io/grafana/grafana:latest`, port `3000`, proxy authentication on `X-WEBAUTH-USER`). It sets `GF_AUTH_PROXY_WHITELIST` from the `gw_tailscale_ip` host variable.
 - `vmetrics-ts-state.volume`, `vmetrics-metrics-data.volume`, `vmetrics-logs-data.volume`, `vmetrics-rules-data.volume`, and `vmetrics-grafana-data.volume`: Persistent storage volumes for Tailscale, time-series metrics, logs, alert rules, and Grafana.

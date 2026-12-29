@@ -1,7 +1,5 @@
 [Unit]
 Description=Forgejo Git Server
-After=fj-ts.service
-Wants=fj-ts.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -9,7 +7,8 @@ StartLimitBurst=5
 ContainerName=fj-fj
 Image=codeberg.org/forgejo/forgejo:17-rootless
 Pull=missing
-Pod=fj.pod
+Network=fj-internal.network
+IP=10.89.101.10
 
 # Security and capabilities
 NoNewPrivileges=true

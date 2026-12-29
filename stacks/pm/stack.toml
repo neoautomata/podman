@@ -1,16 +1,25 @@
 name = "pm"
-description = "PhoneMon server with Tailscale sidecar in a shared Podman pod"
+description = "PhoneMon server isolated on an internal network with a Tailscale sidecar"
 user = "pm"
 rootful = false
-primary_unit = "pm-pod.service"
+start_units = [
+  "pm-pm.service",
+  "pm-ts.service",
+]
 
 units = [
-  "pm.pod",
+  "pm-internal.network",
   "pm-ts-state.volume",
   "pm-data.volume",
-  "pm-ts.container",
+  "pm-ts.container.tmpl",
   "pm-pm.container.tmpl",
 ]
+
+[[templates]]
+src = "templates/serve.json"
+dest = "config/serve.json"
+mode = "0644"
+on_change = "restart"
 
 [[secrets]]
 name = "pm_ts_authkey"

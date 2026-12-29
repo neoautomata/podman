@@ -1,17 +1,21 @@
 name = "vmetrics"
-description = "VictoriaMetrics, VictoriaLogs, vmalert, and Grafana with Tailscale sidecar in a shared Podman pod"
+description = "VictoriaMetrics, isolated VictoriaLogs, vmalert, and Grafana with Tailscale sidecar"
 user = "vmetrics"
 rootful = false
-primary_unit = "vmetrics-pod.service"
+start_units = [
+  "vmetrics-logs.service",
+  "vmetrics-pod.service",
+]
 
 units = [
+  "vmetrics-internal.network",
   "vmetrics.pod",
   "vmetrics-ts-state.volume",
   "vmetrics-metrics-data.volume",
   "vmetrics-logs-data.volume",
   "vmetrics-rules-data.volume",
   "vmetrics-grafana-data.volume",
-  "vmetrics-ts.container",
+  "vmetrics-ts.container.tmpl",
   "vmetrics-db.container.tmpl",
   "vmetrics-logs.container",
   "vmetrics-alert.container",
@@ -34,6 +38,12 @@ src = "templates/.keep"
 dest = ".local/share/containers/storage/volumes/vmetrics-rules-data/_data/.keep"
 mode = "0644"
 on_change = "none"
+
+[[templates]]
+src = "templates/serve.json"
+dest = "config/serve.json"
+mode = "0644"
+on_change = "restart"
 
 [[drops]]
 target_stack = "gw"

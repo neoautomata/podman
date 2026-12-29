@@ -7,7 +7,8 @@ StartLimitBurst=5
 ContainerName=immich-ml
 Image=ghcr.io/immich-app/immich-machine-learning:v4
 Pull=missing
-Pod=immich.pod
+Network=podman
+Network=immich-back.network:ip=10.89.106.22
 
 # Security and capabilities
 NoNewPrivileges=true

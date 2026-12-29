@@ -1,0 +1,6 @@
+[Unit]
+Description=Internal backend network for Immich
+
+[Network]
+Subnet=10.89.106.0/24
+Internal=true

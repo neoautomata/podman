@@ -1,0 +1,6 @@
+[Unit]
+Description=Internal network for PhoneMon
+
+[Network]
+Subnet=10.89.104.0/24
+Internal=true

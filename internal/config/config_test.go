@@ -68,7 +68,8 @@ func TestLoadRealFJStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStack(stacks/fj) failed: %v", err)
 	}
-	if st.Name != "fj" || st.User != "fj" || st.Rootful || st.PrimaryUnit != "fj-pod.service" {
+	wantUnits := []string{"fj-fj.service", "fj-ts.service"}
+	if st.Name != "fj" || st.User != "fj" || st.Rootful || strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(wantUnits, ",") {
 		t.Fatalf("unexpected fj stack metadata: %+v", st)
 	}
 	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 2 {
@@ -88,7 +89,8 @@ func TestLoadRealImmichStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStack(stacks/immich) failed: %v", err)
 	}
-	if st.Name != "immich" || st.User != "immich" || st.Rootful || st.PrimaryUnit != "immich-pod.service" {
+	wantUnits := []string{"immich-db.service", "immich-valkey.service", "immich-ml.service", "immich-server.service", "immich-ts.service"}
+	if st.Name != "immich" || st.User != "immich" || st.Rootful || strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(wantUnits, ",") {
 		t.Fatalf("unexpected immich stack metadata: %+v", st)
 	}
 	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
@@ -102,6 +104,28 @@ func TestLoadRealImmichStack(t *testing.T) {
 	}
 	if !st.Backup.Enabled || len(st.Backup.Volumes) != 1 || st.Backup.Volumes[0] != "immich-ts-state" {
 		t.Fatalf("unexpected immich backup config: %+v", st.Backup)
+	}
+}
+
+func TestLoadRealIsolatedStacks(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantStart []string
+	}{
+		{"iot", []string{"iot-mqtt.service", "iot-pod.service"}},
+		{"pm", []string{"pm-pm.service", "pm-ts.service"}},
+		{"vmetrics", []string{"vmetrics-logs.service", "vmetrics-pod.service"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := LoadStack(filepath.Join("..", "..", "stacks", tc.name))
+			if err != nil {
+				t.Fatalf("LoadStack(stacks/%s) failed: %v", tc.name, err)
+			}
+			if strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(tc.wantStart, ",") {
+				t.Fatalf("stacks/%s start units = %v, want %v", tc.name, st.EffectiveStartUnits(), tc.wantStart)
+			}
+		})
 	}
 }
 
@@ -268,6 +292,20 @@ units = ["net.network", "ts.container"]
 `)
 	if _, err := LoadStack(multiIPDir); err == nil || !strings.Contains(err.Error(), "cannot use top-level IP=") {
 		t.Fatalf("expected top-level IP error, got %v", err)
+	}
+
+	// Pod unit referencing an internal network with a duplicate static IP against a standalone container must fail.
+	podDupDir := t.TempDir()
+	writeFile(t, filepath.Join(podDupDir, "net.network"), "[Network]\nSubnet=10.89.105.0/24\nInternal=true\n")
+	writeFile(t, filepath.Join(podDupDir, "app.pod"), "[Pod]\nPodName=app\nNetwork=podman\nNetwork=net.network:ip=10.89.105.10\n")
+	writeFile(t, filepath.Join(podDupDir, "logs.container"), "[Container]\nImage=logs:1\nNetwork=net.network\nIP=10.89.105.10\n")
+	writeFile(t, filepath.Join(podDupDir, "stack.toml"), `
+name = "poddup"
+start_units = ["logs.service", "app-pod.service"]
+units = ["net.network", "app.pod", "logs.container"]
+`)
+	if _, err := LoadStack(podDupDir); err == nil || !strings.Contains(err.Error(), "duplicate static IP") {
+		t.Fatalf("expected pod/container duplicate static IP error, got %v", err)
 	}
 }
 

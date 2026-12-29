@@ -1,5 +1,7 @@
 [Unit]
 Description=Tailscale for Immich
+After=immich-server.service
+Wants=immich-server.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -7,7 +9,8 @@ StartLimitBurst=5
 ContainerName=immich-ts
 Image=ghcr.io/tailscale/tailscale:stable
 Pull=missing
-Pod=immich.pod
+Network=podman
+Network=immich-front.network:ip=10.89.102.2
 
 # Security, devices, and capabilities
 NoNewPrivileges=true
@@ -19,6 +22,7 @@ AddCapability=NET_RAW
 
 # Storage
 Volume=immich-ts-state.volume:/var/lib/tailscale:Z
+Volume={{.Home}}/config/serve.json:/config/serve.json:ro,Z
 
 # Secrets
 Secret=immich_ts_authkey
@@ -30,6 +34,7 @@ Environment=TS_AUTH_ONCE=true
 Environment=TS_STATE_DIR=/var/lib/tailscale
 Environment=TS_HOSTNAME=immich
 Environment=TS_EXTRA_ARGS=--advertise-tags=tag:immich
+Environment=TS_SERVE_CONFIG=/config/serve.json
 Environment=TS_ENABLE_HEALTH_CHECK=true
 Environment=TS_LOCAL_ADDR_PORT=127.0.0.1:8080
 

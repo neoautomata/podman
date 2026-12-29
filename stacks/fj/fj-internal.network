@@ -1,0 +1,6 @@
+[Unit]
+Description=Internal network for Forgejo
+
+[Network]
+Subnet=10.89.101.0/24
+Internal=true

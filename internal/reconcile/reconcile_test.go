@@ -2183,3 +2183,97 @@ func TestApplyInvalidUpdateModeFailsBeforeProvisioning(t *testing.T) {
 		t.Fatalf("expected zero runner calls on invalid --update-mode, got %v", runner.calls)
 	}
 }
+
+func TestApplyStopsObsoleteStartUnitsBeforePruningPod(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	appDir := filepath.Join(repo, "stacks", "app")
+	mustMkdir(t, appDir)
+	mustWrite(t, filepath.Join(appDir, "app.pod"), "[Pod]\nPodName=app\n")
+	mustWrite(t, filepath.Join(appDir, "app-ts.container"), "[Container]\nImage=ts:1\nPod=app.pod\n")
+	mustWrite(t, filepath.Join(appDir, "app-app.container"), "[Container]\nImage=app:1\nPod=app.pod\n")
+	mustWrite(t, filepath.Join(appDir, "stack.toml"), `
+name = "app"
+primary_unit = "app-pod.service"
+units = ["app.pod", "app-ts.container", "app-app.container"]
+
+[update]
+mode = "none"
+`)
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+	}
+	opts := Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks initial: %v", err)
+	}
+	if _, err := eng.Apply(context.Background(), stacks, []string{"app"}, opts); err != nil {
+		t.Fatalf("initial Apply failed: %v", err)
+	}
+
+	// Migrate stack from shared pod to mixed-network standalone services.
+	if err := os.Remove(filepath.Join(appDir, "app.pod")); err != nil {
+		t.Fatalf("remove app.pod: %v", err)
+	}
+	mustWrite(t, filepath.Join(appDir, "app-internal.network"), "[Network]\nSubnet=10.89.110.0/24\nInternal=true\n")
+	mustWrite(t, filepath.Join(appDir, "app-ts.container"), "[Container]\nImage=ts:1\nNetwork=podman\nNetwork=app-internal.network:ip=10.89.110.2\n")
+	mustWrite(t, filepath.Join(appDir, "app-app.container"), "[Container]\nImage=app:1\nNetwork=app-internal.network\nIP=10.89.110.10\n")
+	mustWrite(t, filepath.Join(appDir, "stack.toml"), `
+name = "app"
+start_units = ["app-app.service", "app-ts.service"]
+units = ["app-internal.network", "app-ts.container", "app-app.container"]
+
+[update]
+mode = "none"
+`)
+
+	runner.calls = nil
+	stacks2, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks migrated: %v", err)
+	}
+	if _, err := eng.Apply(context.Background(), stacks2, []string{"app"}, opts); err != nil {
+		t.Fatalf("migrated Apply failed: %v", err)
+	}
+
+	stopIdx := -1
+	reloadIdx := -1
+	for i, call := range runner.calls {
+		if stopIdx == -1 && strings.Contains(call, "[app] systemctl --user stop app-pod.service") {
+			stopIdx = i
+		}
+		if reloadIdx == -1 && strings.Contains(call, "[app] systemctl --user daemon-reload") {
+			reloadIdx = i
+		}
+	}
+	if stopIdx == -1 {
+		t.Fatalf("expected obsolete app-pod.service to be stopped, calls=%v", runner.calls)
+	}
+	if reloadIdx == -1 || stopIdx >= reloadIdx {
+		t.Fatalf("expected stop app-pod.service (%d) before daemon-reload (%d), calls=%v", stopIdx, reloadIdx, runner.calls)
+	}
+	podFile := filepath.Join(homes, "app", ".config", "containers", "systemd", "app.pod")
+	if _, statErr := os.Stat(podFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphaned app.pod to be removed, statErr=%v", statErr)
+	}
+}

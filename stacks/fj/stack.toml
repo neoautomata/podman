@@ -1,17 +1,26 @@
 name = "fj"
-description = "Forgejo Git server with Tailscale sidecar in a shared Podman pod"
+description = "Forgejo Git server isolated on an internal network with a Tailscale sidecar"
 user = "fj"
 rootful = false
-primary_unit = "fj-pod.service"
+start_units = [
+  "fj-fj.service",
+  "fj-ts.service",
+]
 
 units = [
-  "fj.pod",
+  "fj-internal.network",
   "fj-ts-state.volume",
   "fj-data.volume",
   "fj-config.volume",
-  "fj-ts.container",
+  "fj-ts.container.tmpl",
   "fj-fj.container.tmpl",
 ]
+
+[[templates]]
+src = "templates/serve.json"
+dest = "config/serve.json"
+mode = "0644"
+on_change = "restart"
 
 [[secrets]]
 name = "fj_ts_authkey"

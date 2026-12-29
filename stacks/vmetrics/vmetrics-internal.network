@@ -1,0 +1,6 @@
+[Unit]
+Description=Internal network for VictoriaMetrics
+
+[Network]
+Subnet=10.89.105.0/24
+Internal=true
