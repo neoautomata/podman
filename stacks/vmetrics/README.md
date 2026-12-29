@@ -48,7 +48,7 @@ Place one private file outside this repository before starting `vmetrics`:
 ACL intent:
 
 - VictoriaMetrics, VictoriaLogs, and `vmalert` have no built-in authentication. Every UI, admin endpoint, and external path requires `google_auth_admin`.
-- Unauthenticated HTTPS on `@localnet` and `@tailnet` allows only writes, read-only PromQL queries (such as `brd` battery checks), and host backup snapshot calls (`/snapshot/*` for VictoriaMetrics and `/internal/partition/snapshot/*` for VictoriaLogs).
+- Unauthenticated HTTPS on `@localnet` and `@tailnet` allows only writes, read-only PromQL queries (such as `brd` battery checks), and host backup snapshot calls. Snapshot calls cover `/snapshot/*` for VictoriaMetrics and `/internal/partition/snapshot/*` for VictoriaLogs.
 - Plaintext HTTP on `@localnet` exists only for constrained LAN devices (such as ESPHome nodes) pushing metrics or logs. It excludes snapshot, query, and UI paths.
 - Grafana requires `google_auth` on all networks and trusts `X-WEBAUTH-USER` only from `gw_tailscale_ip` via `GF_AUTH_PROXY_WHITELIST`.
 

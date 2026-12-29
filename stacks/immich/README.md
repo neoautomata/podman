@@ -23,7 +23,7 @@ This stack runs Immich with isolated internal networks and a Tailscale sidecar m
 | ------------------------------- | --------------- | ------------------------------------- | ---------------------------- |
 | `https://immich.{$SITE_DOMAIN}` | No `gw` auth    | `CN=immich.<site_domain>` (no OAuth2) | Google auth (`google_auth`)  |
 
-Because `@external` requires a client certificate or `google_auth`, unauthenticated public `/share/*` links are blocked externally by default.
+Because `@external` requires a client certificate or `google_auth`, `gw` blocks unauthenticated public `/share/*` links externally by default.
 
 > [!IMPORTANT]
 > `immich-ts.container` advertises `tag:immich`.
@@ -42,14 +42,14 @@ The Immich Android and iOS apps support mutual TLS via an in-app `.p12` or `.pfx
 
 `immich-server.container.tmpl` bind-mounts the host path from `data_dir` at `/data` without `:Z` or `:z` so network-backed host mounts do not fail SELinux relabeling.
 Inside the rootless user namespace, container UID `0` maps to the host `immich` user (`id immich`).
-Ensure the host `immich` UID and GID have read and write access to `data_dir` before starting the stack.
+Grant the host `immich` UID and GID read and write access to `data_dir` before starting the stack.
 
 Keep `immich-db-data.volume` on local host storage.
 Do not place live PostgreSQL cluster files on network filesystems.
 
 ## Deployment
 
-Apply `gw` first, then prepare `immich` without starting it so you can verify `data_dir` ownership for the new `immich` account:
+Apply `gw` first. Prepare `immich` without starting it so you can check `data_dir` ownership for the new `immich` account:
 
 ```bash
 sudo podctl apply gw
@@ -57,7 +57,7 @@ sudo podctl apply --no-start immich
 id immich
 ```
 
-After verifying `data_dir` permissions for `immich`, start the stack:
+After checking `data_dir` permissions for `immich`, start the stack:
 
 ```bash
 sudo podctl apply immich
@@ -67,16 +67,16 @@ sudo podctl apply immich
 
 ## Example: Shared External Library on NFS (TrueNAS SCALE)
 
-To index an existing photo share without duplicating files while storing new Immich uploads on the same share, mount the share at `/mnt/photos` and point `data_dir` at `/mnt/photos/immich`.
+Mount the share at `/mnt/photos` and point `data_dir` at `/mnt/photos/immich`. This indexes existing photos without duplicating files while storing new Immich uploads on the same share.
 
 ### 1. TrueNAS SCALE Permissions and NFS Export
 
-When an existing SMB share has mixed file owners:
+When an existing SMB share contains files with mixed owners:
 
 1. Create a dedicated TrueNAS user (for example `immich-nfs`) and add it to the shared SMB group.
-1. Edit the dataset ACL so the shared group (or `immich-nfs`) has inherited **Read** access across existing files without changing current file owners.
+1. Edit the dataset ACL so the shared group (or `immich-nfs`) receives inherited **Read** access across existing files. Keep current file owners unchanged.
 1. Create an `immich` directory inside the share root owned by `immich-nfs`. Grant `immich-nfs` **Full Control** and grant the SMB group **Read-only** so SMB clients do not modify Immich-managed files.
-1. Export the share over NFSv4 with **Read Only** unchecked, **Mapall User** set to `immich-nfs`, **Mapall Group** set to the shared SMB group, and **Authorized Hosts** restricted to the Podman host IP.
+1. Export the share over NFSv4 with **Read Only** unchecked. Set **Mapall User** to `immich-nfs` and **Mapall Group** to the shared SMB group. Restrict **Authorized Hosts** to the Podman host IP.
 
 ### 2. Host Systemd Mount and Automount Units
 
@@ -124,7 +124,7 @@ TimeoutIdleSec=0
 WantedBy=multi-user.target
 ```
 
-Enable the automount and verify read and write access as the `immich` user:
+Enable the automount and check read and write access as the `immich` user:
 
 ```bash
 sudo systemctl daemon-reload
@@ -155,20 +155,20 @@ sudo podctl exec immich immich-server -- ls /external-library
 
 ### 4. External Library Setup in a Single Shared Account
 
-1. Sign into the shared Immich account and enable **Storage Template** under **Administration -> Settings -> Storage Template** (for example `{{y}}/{{MM}}/{{filename}}`) so new uploads land in readable folders under `/mnt/photos/immich/library/`.
+1. Sign into the shared Immich account. Under **Administration -> Settings -> Storage Template**, enable **Storage Template** (for example `{{y}}/{{MM}}/{{filename}}`). New uploads then land in readable folders under `/mnt/photos/immich/library/`.
 1. Open **Administration -> External Libraries**, create a library owned by the shared account, and add `/external-library` under **Edit Import Paths**.
 1. Add these patterns under **Edit Exclusion Patterns** before scanning so Immich skips its own `/data` tree and ZFS snapshot directories:
    - `**/immich/**`
    - `**/.zfs/**`
 1. Start the initial scan from the External Library menu.
-1. Immich only allows pausing a job queue after items enter that queue. Once the scan starts queuing work, open **Administration -> Jobs** and pause `Smart Search`, `Face Detection`, `Facial Recognition`, `Video Conversion`, and `Duplicate Detection` so metadata extraction and thumbnails finish first.
+1. Immich only allows pausing a job queue after items enter that queue. Once the scan starts queuing work, open **Administration -> Jobs**. Pause `Smart Search`, `Face Detection`, `Facial Recognition`, `Video Conversion`, and `Duplicate Detection` so metadata extraction and thumbnails finish first.
 1. Resume `Video Conversion` (concurrency `1–2`) next, then resume ML jobs (`Face Detection`, `Facial Recognition`, and `Smart Search`) overnight.
-1. Enable **Periodic Scanning** under **Administration -> Settings -> Library** (for example `0 3 * * *`) instead of filesystem watching, because `inotify` events do not propagate across NFS for remote SMB edits.
+1. Enable **Periodic Scanning** (for example `0 3 * * *`) under **Administration -> Settings -> Library**. Do not use filesystem watching because `inotify` events do not propagate across NFS for remote SMB edits.
 
 ## Updates and Backups
 
 `podctl update run immich` applies 7-day delayed SemVer updates for `immich-ts`, `immich-server`, `immich-ml`, and `immich-valkey`.
-`immich-server` and `immich-ml` set `github_repo = "immich-app/immich"` so `podctl` reads release tags from GitHub Releases instead of paginating GHCR's commit tag catalog, while still verifying digests and creation times against GHCR.
+`immich-server` and `immich-ml` set `github_repo = "immich-app/immich"` so `podctl` reads release tags from GitHub Releases instead of paginating GHCR's commit tag catalog. `podctl` still checks digests and creation times against GHCR.
 `tag_pattern` pins `immich-server` and `immich-ml` to major version `v4` (`^v4\.[0-9]+\.[0-9]+$`) and pins `immich-valkey` to major version `9` (`^9\.[0-9]+\.[0-9]+$`).
 When a newer major release meets `min_age_days`, `podctl update` warns and prints the adopt command.
 `immich-db` stays pinned explicitly in `immich-db.container` because PostgreSQL and VectorChord upgrades require manual review.

@@ -71,7 +71,7 @@ Build the initial `localhost/phonemon-server:latest` image from your local check
 sudo podctl update run pm
 ```
 
-Start the pod and reload `gw` automatically:
+Start the stack and reload `gw` automatically:
 
 ```bash
 sudo podctl apply pm
