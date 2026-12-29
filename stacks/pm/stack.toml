@@ -86,6 +86,57 @@ source_repo_var = "phone_mon_repo"
 source_branch = "main"
 source_pull = true
 
+[[update.builds.subtree_versions]]
+build_arg = "SERVER_VERSION"
+paths = ["server"]
+
+[[update.builds.subtree_versions]]
+build_arg = "LINUX_VERSION"
+paths = [
+  "desktop/go.mod",
+  "desktop/go.sum",
+  "desktop/cmd/phonemon-agentd",
+  "desktop/cmd/phonemonctl",
+  "desktop/internal/clock",
+  "desktop/internal/config",
+  "desktop/internal/crypto",
+  "desktop/internal/linux",
+  "desktop/internal/localui",
+  "desktop/internal/runner",
+  "desktop/internal/store",
+  "desktop/internal/syncclient",
+  "desktop/internal/tracker",
+  "desktop/internal/updater",
+  "desktop/internal/version",
+  "desktop/internal/wire",
+  "install-linux.sh",
+]
+
+[[update.builds.subtree_versions]]
+build_arg = "WINDOWS_VERSION"
+paths = [
+  "desktop/go.mod",
+  "desktop/go.sum",
+  "desktop/cmd/phonemon-winservice",
+  "desktop/internal/clock",
+  "desktop/internal/config",
+  "desktop/internal/crypto",
+  "desktop/internal/localui",
+  "desktop/internal/runner",
+  "desktop/internal/store",
+  "desktop/internal/syncclient",
+  "desktop/internal/tracker",
+  "desktop/internal/updater",
+  "desktop/internal/version",
+  "desktop/internal/win",
+  "desktop/internal/wire",
+  "windows/install-windows.ps1",
+]
+
+[[update.builds.subtree_versions]]
+build_arg = "ANDROID_VERSION"
+paths = ["android"]
+
 [[update.builds.build_secret_files]]
 id = "android_keystore"
 host_var = "android_keystore_path"

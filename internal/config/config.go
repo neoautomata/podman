@@ -134,6 +134,13 @@ type UpdateBuildSecretFileSpec struct {
 	HostVar string `toml:"host_var"`
 }
 
+// UpdateSubtreeVersionSpec computes a deterministic version string from the latest
+// commit touching Paths and passes it via --build-arg.
+type UpdateSubtreeVersionSpec struct {
+	BuildArg string   `toml:"build_arg"`
+	Paths    []string `toml:"paths"`
+}
+
 // UpdateBuildSpec defines one custom Containerfile build tracked by the updater.
 type UpdateBuildSpec struct {
 	Containerfile    string                      `toml:"containerfile"`
@@ -145,6 +152,7 @@ type UpdateBuildSpec struct {
 	SourceSubdir     string                      `toml:"source_subdir"`
 	SourceBranch     string                      `toml:"source_branch"`
 	SourcePull       bool                        `toml:"source_pull"`
+	SubtreeVersions  []UpdateSubtreeVersionSpec  `toml:"subtree_versions"`
 	BuildSecrets     []UpdateBuildSecretSpec     `toml:"build_secrets"`
 	BuildSecretFiles []UpdateBuildSecretFileSpec `toml:"build_secret_files"`
 }
@@ -760,8 +768,8 @@ func (s *Stack) validateUpdateBuilds() error {
 			if _, ok := hostVarNames[b.SourceRepoVar]; !ok {
 				return fmt.Errorf("update.builds %s source_repo_var %q is not declared in host_vars", b.LocalImage, b.SourceRepoVar)
 			}
-		} else if b.SourceSubdir != "" || b.SourceBranch != "" || b.SourcePull {
-			return fmt.Errorf("update.builds %s source_subdir, source_branch, and source_pull require source_repo_var", b.LocalImage)
+		} else if b.SourceSubdir != "" || b.SourceBranch != "" || b.SourcePull || len(b.SubtreeVersions) > 0 {
+			return fmt.Errorf("update.builds %s source_subdir, source_branch, source_pull, and subtree_versions require source_repo_var", b.LocalImage)
 		}
 		if b.SourceSubdir != "" {
 			if err := validateRelativePath(b.SourceSubdir); err != nil {
@@ -813,6 +821,23 @@ func (s *Stack) validateUpdateBuilds() error {
 				return fmt.Errorf("update.builds %s invalid base_image tag_pattern: %w", b.LocalImage, err)
 			}
 			seenArgs[b.BaseImage.BuildArg] = struct{}{}
+		}
+		for _, sv := range b.SubtreeVersions {
+			if !validBuildArgRe.MatchString(sv.BuildArg) {
+				return fmt.Errorf("update.builds %s invalid subtree_versions build_arg %q", b.LocalImage, sv.BuildArg)
+			}
+			if _, dup := seenArgs[sv.BuildArg]; dup {
+				return fmt.Errorf("update.builds %s duplicate build_arg %q", b.LocalImage, sv.BuildArg)
+			}
+			if len(sv.Paths) == 0 {
+				return fmt.Errorf("update.builds %s subtree_versions %s requires at least one path", b.LocalImage, sv.BuildArg)
+			}
+			for _, p := range sv.Paths {
+				if err := validateRelativePath(p); err != nil {
+					return fmt.Errorf("update.builds %s subtree_versions %s path %q: %w", b.LocalImage, sv.BuildArg, p, err)
+				}
+			}
+			seenArgs[sv.BuildArg] = struct{}{}
 		}
 		for _, m := range b.GoModules {
 			if m.Module == "" || m.BuildArg == "" {

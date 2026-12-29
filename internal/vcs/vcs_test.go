@@ -2,6 +2,7 @@ package vcs
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -529,4 +530,50 @@ func TestHasGoSourceChangeBetween(t *testing.T) {
 	if _, err := HasGoSourceChangeBetween(context.Background(), r, dir, KindJJ, "bad", "1a59a2d34e0c"); err == nil {
 		t.Fatal("expected error for invalid revision")
 	}
+}
+
+func TestSubtreeVersion(t *testing.T) {
+	noRepo := t.TempDir()
+	if _, err := SubtreeVersion(context.Background(), &mockVCSRunner{}, noRepo, []string{"server"}); err == nil {
+		t.Fatal("expected error without repo")
+	}
+	if _, err := SubtreeVersion(context.Background(), &mockVCSRunner{}, noRepo, nil); err == nil {
+		t.Fatal("expected error with empty paths")
+	}
+
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 24, 15, 30, 0, 0, time.UTC)
+	rGit := &subtreeMockRunner{stdout: fmt.Sprintf("%d ABCDEF1234567890\n", ts.Unix())}
+	got, err := SubtreeVersion(context.Background(), rGit, gitDir, []string{"server"})
+	if err != nil {
+		t.Fatalf("SubtreeVersion git: %v", err)
+	}
+	if got != "2026.12.24_1530-abcdef1" {
+		t.Fatalf("SubtreeVersion git = %q, want 2026.12.24_1530-abcdef1", got)
+	}
+
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rJJ := &subtreeMockRunner{stdout: "2026.12.25_0915 1234567890abcdef\n"}
+	gotJJ, err := SubtreeVersion(context.Background(), rJJ, jjDir, []string{"android"})
+	if err != nil {
+		t.Fatalf("SubtreeVersion jj: %v", err)
+	}
+	if gotJJ != "2026.12.25_0915-1234567" {
+		t.Fatalf("SubtreeVersion jj = %q, want 2026.12.25_0915-1234567", gotJJ)
+	}
+}
+
+type subtreeMockRunner struct {
+	mockVCSRunner
+	stdout string
+}
+
+func (m *subtreeMockRunner) Run(_ context.Context, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+	return execx.Result{Stdout: m.stdout}, nil
 }

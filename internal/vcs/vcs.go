@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -269,6 +270,70 @@ func BuildVersion(ctx context.Context, runner execx.Runner, repoPath string, now
 		rev = ""
 	}
 	return FormatVersion(now, rev)
+}
+
+// SubtreeVersion returns a deterministic YYYY.MM.DD_HHMM-<short7> version string
+// from the most recent commit touching any of paths in repoPath.
+func SubtreeVersion(ctx context.Context, runner execx.Runner, repoPath string, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return "", errors.New("subtree version requires at least one path")
+	}
+	kind := Detect(repoPath)
+	if kind == KindNone {
+		return "", fmt.Errorf("no .jj or .git repository found in %s", repoPath)
+	}
+	opts := execx.RunOptions{Dir: repoPath}
+	switch kind {
+	case KindGit:
+		args := make([]string, 0, 5+len(paths))
+		args = append(args, "log", "-1", "--format=%ct %H", "--")
+		args = append(args, paths...)
+		out, err := runner.Run(ctx, opts, "git", args...)
+		if err != nil {
+			return "", fmt.Errorf("read git subtree log in %s: %w", repoPath, err)
+		}
+		fields := strings.Fields(strings.TrimSpace(out.Stdout))
+		if len(fields) != 2 {
+			return "", fmt.Errorf("no git commit found for subtree paths %v in %s", paths, repoPath)
+		}
+		epoch, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("parse git commit timestamp %q: %w", fields[0], err)
+		}
+		hash := strings.ToLower(fields[1])
+		if !validCommitHashRe.MatchString(hash) {
+			return "", fmt.Errorf("invalid git commit hash %q", fields[1])
+		}
+		if len(hash) > 7 {
+			hash = hash[:7]
+		}
+		return time.Unix(epoch, 0).UTC().Format("2006.01.02_1504") + "-" + hash, nil
+
+	case KindJJ:
+		args := make([]string, 0, 9+len(paths))
+		args = append(args, "log", "-r", "::@-", "--limit", "1", "--no-graph",
+			"-T", `committer.timestamp().utc().format("%Y.%m.%d_%H%M") ++ " " ++ commit_id ++ "\n"`, "--")
+		args = append(args, paths...)
+		out, err := runner.Run(ctx, opts, "jj", args...)
+		if err != nil {
+			return "", fmt.Errorf("read jj subtree log in %s: %w", repoPath, err)
+		}
+		fields := strings.Fields(strings.TrimSpace(out.Stdout))
+		if len(fields) != 2 {
+			return "", fmt.Errorf("no jj commit found for subtree paths %v in %s", paths, repoPath)
+		}
+		hash := strings.ToLower(fields[1])
+		if !validCommitHashRe.MatchString(hash) {
+			return "", fmt.Errorf("invalid jj commit hash %q", fields[1])
+		}
+		if len(hash) > 7 {
+			hash = hash[:7]
+		}
+		return fields[0] + "-" + hash, nil
+
+	default:
+		return "", fmt.Errorf("unsupported VCS kind %q", kind)
+	}
 }
 
 // SelfBuild runs go test -race, builds ./cmd/podctl, and atomically installs it to binPath.

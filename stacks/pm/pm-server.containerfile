@@ -1,29 +1,29 @@
-FROM docker.io/library/golang:1.27-alpine AS go-builder
-ARG BUILD_VERSION=""
-WORKDIR /src
-
-# Install zip for Windows client bundles.
-RUN apk add --no-cache zip
-
-# Download Go modules first to maximize layer cache reuse.
+FROM docker.io/library/golang:1.27-alpine AS server-builder
+ARG SERVER_VERSION=""
 WORKDIR /src/server
+
 COPY server/go.mod server/go.sum ./
 RUN go mod download
+
+COPY server ./
+RUN set -eu; \
+    VER="${SERVER_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags="-s -w -X phone_mon/server/internal/version.Version=${VER}" \
+      -o /out/phonemon-server ./cmd/phonemon-server
+
+FROM docker.io/library/golang:1.27-alpine AS desktop-deps
 WORKDIR /src/desktop
 COPY desktop/go.mod desktop/go.sum ./
 RUN go mod download
 
+FROM desktop-deps AS linux-builder
+ARG LINUX_VERSION=""
 WORKDIR /src
-COPY server ./server
 COPY desktop ./desktop
 COPY install-linux.sh ./install-linux.sh
-COPY windows/install-windows.ps1 ./windows/install-windows.ps1
-
 RUN set -eu; \
-    VER="${BUILD_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
-    CGO_ENABLED=0 go build -C /src/server -trimpath \
-      -ldflags="-s -w -X phone_mon/server/internal/version.Version=${VER}" \
-      -o /out/phonemon-server ./cmd/phonemon-server; \
+    VER="${LINUX_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     for arch in amd64 arm64; do \
       target="linux-${arch}"; \
       mkdir -p "/out/updates/${target}"; \
@@ -49,7 +49,16 @@ RUN set -eu; \
       h_bundle="${h_bundle_line%% *}"; \
       printf '{"version":"%s","target":"%s","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd","sha256":"%s"},{"name":"phonemonctl","filename":"phonemonctl","sha256":"%s"}],"bundle":{"filename":"%s","sha256":"%s"}}\n' \
         "${VER}" "${target}" "${h_agent}" "${h_ctl}" "${bundle}" "${h_bundle}" > "/out/updates/${target}/latest.json"; \
-    done; \
+    done
+
+FROM desktop-deps AS windows-builder
+ARG WINDOWS_VERSION=""
+RUN apk add --no-cache zip
+WORKDIR /src
+COPY desktop ./desktop
+COPY windows/install-windows.ps1 ./windows/install-windows.ps1
+RUN set -eu; \
+    VER="${WINDOWS_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     for arch in amd64 arm64; do \
       target="windows-${arch}"; \
       mkdir -p "/out/updates/${target}"; \
@@ -72,7 +81,7 @@ RUN set -eu; \
     done
 
 FROM docker.io/library/eclipse-temurin:17-jdk-jammy AS android-builder
-ARG BUILD_VERSION=""
+ARG ANDROID_VERSION=""
 ENV ANDROID_HOME=/opt/android-sdk
 ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
 
@@ -100,7 +109,7 @@ RUN --mount=type=secret,id=android_keystore \
     --mount=type=secret,id=android_key_alias \
     --mount=type=secret,id=android_key_pass \
     set -eu; \
-    VER="${BUILD_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
+    VER="${ANDROID_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     export PHONEMON_VERSION="${VER}"; \
     export PHONEMON_KEYSTORE_FILE="/run/secrets/android_keystore"; \
     PHONEMON_KEYSTORE_PASSWORD="$(tr -d '\r\n' < /run/secrets/android_keystore_pass)"; \
@@ -125,8 +134,9 @@ RUN apk add --no-cache ca-certificates \
     && adduser -u 10001 -S -G app -h /data -D app \
     && mkdir -p /data \
     && chown 10001:10001 /data
-COPY --from=go-builder /out/phonemon-server /usr/local/bin/phonemon-server
-COPY --from=go-builder /out/updates /opt/phonemon/updates
+COPY --from=server-builder /out/phonemon-server /usr/local/bin/phonemon-server
+COPY --from=linux-builder /out/updates /opt/phonemon/updates
+COPY --from=windows-builder /out/updates /opt/phonemon/updates
 COPY --from=android-builder /out/updates/android /opt/phonemon/updates/android
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/phonemon-server"]
