@@ -1,0 +1,33 @@
+[Unit]
+Description=kthxbye Alertmanager Acknowledgment Daemon
+After=vmetrics-alertmanager.service
+Requires=vmetrics-alertmanager.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-kthxbye
+Image=ghcr.io/prymitive/kthxbye:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Arguments
+Exec=\
+  -alertmanager.uri=http://127.0.0.1:9093 \
+  -interval=1m \
+  -extend-if-expiring-in=6m \
+  -extend-by=10m \
+  -extend-with-prefix=ACK!
+
+# kthxbye is a headless background daemon with no HTTP health endpoint.
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

@@ -1,0 +1,32 @@
+[Unit]
+Description=Karma Alert Dashboard
+After=vmetrics-ts.service vmetrics-alertmanager.service
+Wants=vmetrics-ts.service
+Requires=vmetrics-alertmanager.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-karma
+Image=ghcr.io/prymitive/karma:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume={{.Home}}/config/karma.yml:/etc/karma/karma.yml:ro,Z
+
+# Arguments
+Exec=--config.file=/etc/karma/karma.yml
+
+# The upstream Karma image is distroless and has no shell or wget for an in-container health probe.
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

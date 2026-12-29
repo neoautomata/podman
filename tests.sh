@@ -45,6 +45,10 @@ main() {
   (cd "$REPO_DIR" && go test -race -cover ./...)
   pass "go_unit_tests_race"
 
+  printf '==> Running notify webhook bridge Python unit tests\n'
+  (cd "$REPO_DIR" && python3 -m unittest stacks/notify/templates/bridge_test.py)
+  pass "notify_bridge_unit_tests"
+
   printf '==> Testing install.sh bootstrap compilation and idempotency\n'
   local bin_path="$TEST_ROOT/bin/podctl"
   local cfg_path="$TEST_ROOT/etc/podctl/config.toml"
@@ -739,6 +743,8 @@ with open(dst, "w", encoding="utf-8") as fh:
     cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"
     cp "$REPO_DIR/stacks/mt/drops/mt.caddy" "$caddy_dir/services/mt.caddy"
     cp "$REPO_DIR/stacks/mt/drops/mt-links.caddy" "$caddy_dir/portal-links/mt.caddy"
+    cp "$REPO_DIR/stacks/notify/drops/notify.caddy" "$caddy_dir/services/notify.caddy"
+    cp "$REPO_DIR/stacks/notify/drops/notify-links.caddy" "$caddy_dir/portal-links/notify.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics.caddy" "$caddy_dir/services/vmetrics.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics-http.caddy" "$caddy_dir/http-services/vmetrics.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics-links.caddy" "$caddy_dir/portal-links/vmetrics.caddy"

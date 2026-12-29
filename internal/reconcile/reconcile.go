@@ -711,9 +711,13 @@ func (e *Engine) applyTemplates(
 		if err != nil {
 			return false, false, fmt.Errorf("read template %s/%s: %w", st.Name, tmplSpec.Src, err)
 		}
-		rendered, err := templatex.Render(tmplSpec.Src, srcBytes, renderData)
-		if err != nil {
-			return false, false, fmt.Errorf("render template %s/%s: %w", st.Name, tmplSpec.Src, err)
+		rendered := srcBytes
+		if tmplSpec.ShouldRender() {
+			var renderErr error
+			rendered, renderErr = templatex.Render(tmplSpec.Src, srcBytes, renderData)
+			if renderErr != nil {
+				return false, false, fmt.Errorf("render template %s/%s: %w", st.Name, tmplSpec.Src, renderErr)
+			}
 		}
 		perm, err := config.ParseFileMode(tmplSpec.Mode, 0o644)
 		if err != nil {
@@ -920,9 +924,13 @@ func (e *Engine) applyDrops(
 		if err != nil {
 			return mutated, fmt.Errorf("read drop %s/%s: %w", st.Name, drop.Src, err)
 		}
-		rendered, err := templatex.Render(drop.Src, srcBytes, renderData)
-		if err != nil {
-			return mutated, fmt.Errorf("render drop %s/%s: %w", st.Name, drop.Src, err)
+		rendered := srcBytes
+		if drop.ShouldRender(slot) {
+			var renderErr error
+			rendered, renderErr = templatex.Render(drop.Src, srcBytes, renderData)
+			if renderErr != nil {
+				return mutated, fmt.Errorf("render drop %s/%s: %w", st.Name, drop.Src, renderErr)
+			}
 		}
 		perm, err := config.ParseFileMode(slot.FileMode, 0o644)
 		if err != nil {

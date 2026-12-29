@@ -1,0 +1,5 @@
+transform user {
+	match role authp/admin
+	ui link "Apprise" "https://apprise.{$SITE_DOMAIN}" icon "las la-paper-plane"
+	ui link "ntfy" "https://ntfy.{$SITE_DOMAIN}" icon "las la-comment-dots"
+}

@@ -1,0 +1,23 @@
+listen:
+  address: "0.0.0.0"
+  port: 8081
+
+alertmanager:
+  servers:
+    - name: vmetrics
+      uri: http://127.0.0.1:9093
+      timeout: 10s
+      healthcheck:
+        filters:
+          watchdog:
+            - alertname=Watchdog
+
+alertAcknowledgement:
+  enabled: true
+  duration: 15m
+  author: karma
+  comment: "ACK! Acknowledged via Karma"
+
+filters:
+  default:
+    - alertname!=Watchdog

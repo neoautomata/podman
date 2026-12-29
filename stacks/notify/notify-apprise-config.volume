@@ -1,0 +1,5 @@
+[Unit]
+Description=Apprise API persistent configuration volume
+
+[Volume]
+VolumeName=notify-apprise-config

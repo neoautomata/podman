@@ -1,0 +1,101 @@
+name = "notify"
+description = "Self-hosted Apprise API, Alertmanager webhook bridge, and ntfy push server with Tailscale sidecar"
+user = "notify"
+rootful = false
+primary_unit = "notify-pod.service"
+
+units = [
+  "notify.pod",
+  "notify-ts-state.volume",
+  "notify-apprise-config.volume",
+  "notify-ntfy-cache.volume",
+  "notify-ntfy-auth.volume",
+  "notify-ts.container",
+  "notify-ntfy.container.tmpl",
+  "notify-apprise.container",
+  "notify-bridge.container.tmpl",
+]
+
+[[secrets]]
+name = "notify_ts_authkey"
+prompt = "Tailscale auth key for notify"
+sensitive = true
+
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+pattern = '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+
+[[templates]]
+src = "templates/ntfy-server.yml.tmpl"
+dest = "config/ntfy-server.yml"
+mode = "0644"
+on_change = "restart"
+
+[[templates]]
+src = "templates/bridge.py"
+dest = "config/bridge.py"
+mode = "0644"
+on_change = "restart"
+render = false
+
+[[drops]]
+target_stack = "gw"
+slot = "services"
+filename = "notify.caddy"
+src = "drops/notify.caddy"
+
+[[drops]]
+target_stack = "gw"
+slot = "portal_links"
+filename = "notify.caddy"
+src = "drops/notify-links.caddy"
+
+[update]
+mode = "delayed"
+min_age_days = 7
+
+[[update.images]]
+repo = "ghcr.io/tailscale/tailscale"
+local_image = "ghcr.io/tailscale/tailscale:stable"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "notify-ts.service"
+
+[[update.images]]
+repo = "docker.io/binwiederhier/ntfy"
+local_image = "docker.io/binwiederhier/ntfy:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "notify-ntfy.service"
+
+[[update.images]]
+repo = "docker.io/caronc/apprise"
+local_image = "docker.io/caronc/apprise:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "notify-apprise.service"
+
+[[update.images]]
+repo = "docker.io/library/python"
+local_image = "docker.io/library/python:3-alpine"
+tag_pattern = '^3\.[0-9]+\.[0-9]+-alpine$'
+service = "notify-bridge.service"
+
+[backup]
+enabled = true
+volumes = [
+  "notify-apprise-config",
+  "notify-ntfy-auth",
+  "notify-ts-state",
+]
+include_config = true
+excludes = [
+  "notify-ntfy-auth:user.db*",
+]
+
+[[backup.sqlite]]
+name = "ntfy-auth"
+volume = "notify-ntfy-auth"
+db_path = "user.db"
+file_prefix = "backup-"
+file_suffix = ".sqlite3"
+retention_days = 10

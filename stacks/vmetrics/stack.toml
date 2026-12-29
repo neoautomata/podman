@@ -1,5 +1,5 @@
 name = "vmetrics"
-description = "VictoriaMetrics, isolated VictoriaLogs, vmalert, and Grafana with Tailscale sidecar"
+description = "VictoriaMetrics, isolated VictoriaLogs, vmalert, Alertmanager, Karma, kthxbye, and Grafana with Tailscale sidecar"
 user = "vmetrics"
 rootful = false
 start_units = [
@@ -13,14 +13,22 @@ units = [
   "vmetrics-ts-state.volume",
   "vmetrics-metrics-data.volume",
   "vmetrics-logs-data.volume",
-  "vmetrics-rules-data.volume",
+  "vmetrics-alertmanager-data.volume",
   "vmetrics-grafana-data.volume",
   "vmetrics-ts.container.tmpl",
   "vmetrics-db.container.tmpl",
   "vmetrics-logs.container",
-  "vmetrics-alert.container",
+  "vmetrics-alertmanager.container.tmpl",
+  "vmetrics-karma.container.tmpl",
+  "vmetrics-kthxbye.container",
+  "vmetrics-alert.container.tmpl",
   "vmetrics-grafana.container.tmpl",
 ]
+
+[vars]
+host_disk_warn_pct = "85"
+host_disk_crit_pct = "95"
+host_mem_warn_pct = "90"
 
 [[secrets]]
 name = "vmetrics_ts_authkey"
@@ -33,17 +41,70 @@ prompt = "Gateway Tailscale IPv4 address (for example 100.64.0.10)"
 sensitive = false
 pattern = '^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$'
 
+[[host_vars]]
+name = "site_domain"
+prompt = "Primary site domain (for example home.example.com)"
+sensitive = false
+pattern = '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$'
+
+[[host_vars]]
+name = "tailnet_domain"
+prompt = "Tailscale MagicDNS suffix (for example tail12345.ts.net)"
+sensitive = false
+pattern = '^[^[:space:]/]+$'
+
 [[templates]]
 src = "templates/.keep"
-dest = ".local/share/containers/storage/volumes/vmetrics-rules-data/_data/.keep"
+dest = "config/alerts/drops/.keep"
 mode = "0644"
 on_change = "none"
+render = false
+
+[[templates]]
+src = "templates/.keep"
+dest = "config/alerts/custom/.keep"
+mode = "0644"
+on_change = "none"
+render = false
+
+[[templates]]
+src = "templates/alerts/watchdog.yml"
+dest = "config/alerts/templates/watchdog.yml"
+mode = "0644"
+on_change = "restart"
+render = false
+
+[[templates]]
+src = "templates/alerts/host.yml.tmpl"
+dest = "config/alerts/templates/host.yml"
+mode = "0644"
+on_change = "restart"
+
+[[templates]]
+src = "templates/alertmanager.yml.tmpl"
+dest = "config/alertmanager.yml"
+mode = "0644"
+on_change = "restart"
+
+[[templates]]
+src = "templates/karma.yml"
+dest = "config/karma.yml"
+mode = "0644"
+on_change = "restart"
+render = false
 
 [[templates]]
 src = "templates/serve.json"
 dest = "config/serve.json"
 mode = "0644"
 on_change = "restart"
+
+[drop_slots.alerts]
+dir = "config/alerts/drops"
+file_mode = "0644"
+render = false
+validate_cmd = ["podman", "exec", "vmetrics-alert", "/vmalert-prod", "-rule=/etc/alerts/drops/*.yml", "-rule=/etc/alerts/templates/*.yml", "-rule=/etc/alerts/custom/*.yml", "-dryRun"]
+reload_cmd = ["podman", "exec", "vmetrics-alert", "wget", "-qO-", "--post-data=", "http://127.0.0.1:8880/-/reload"]
 
 [[drops]]
 target_stack = "gw"
@@ -92,6 +153,24 @@ tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
 service = "vmetrics-alert.service"
 
 [[update.images]]
+repo = "docker.io/prom/alertmanager"
+local_image = "docker.io/prom/alertmanager:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-alertmanager.service"
+
+[[update.images]]
+repo = "ghcr.io/prymitive/karma"
+local_image = "ghcr.io/prymitive/karma:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-karma.service"
+
+[[update.images]]
+repo = "ghcr.io/prymitive/kthxbye"
+local_image = "ghcr.io/prymitive/kthxbye:latest"
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+service = "vmetrics-kthxbye.service"
+
+[[update.images]]
 repo = "docker.io/grafana/grafana"
 local_image = "docker.io/grafana/grafana:latest"
 tag_pattern = '^[0-9]+\.[0-9]+\.[0-9]+$'
@@ -102,7 +181,7 @@ enabled = true
 volumes = [
   "vmetrics-metrics-data",
   "vmetrics-logs-data",
-  "vmetrics-rules-data",
+  "vmetrics-alertmanager-data",
   "vmetrics-grafana-data",
   "vmetrics-ts-state",
 ]

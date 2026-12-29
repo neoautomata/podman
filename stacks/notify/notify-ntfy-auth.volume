@@ -1,0 +1,5 @@
+[Unit]
+Description=ntfy user authentication database volume
+
+[Volume]
+VolumeName=notify-ntfy-auth

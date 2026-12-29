@@ -1,5 +1,0 @@
-[Unit]
-Description=vmalert rule files volume
-
-[Volume]
-VolumeName=vmetrics-rules-data

@@ -76,12 +76,22 @@ type HostVarSpec struct {
 	Pattern   string `toml:"pattern"`
 }
 
-// TemplateSpec declares a Go text/template rendered into the stack user's home directory.
+// TemplateSpec declares a file installed into the stack user's home directory.
+// When Render is unset or true, podctl renders Src via Go text/template.
 type TemplateSpec struct {
 	Src      string `toml:"src"`
 	Dest     string `toml:"dest"`
 	Mode     string `toml:"mode"`
 	OnChange string `toml:"on_change"`
+	Render   *bool  `toml:"render"`
+}
+
+// ShouldRender reports whether podctl renders this template via Go text/template.
+func (t TemplateSpec) ShouldRender() bool {
+	if t.Render != nil {
+		return *t.Render
+	}
+	return true
 }
 
 // DropSlotSpec declares a receiver directory where other stacks can drop config snippets.
@@ -90,14 +100,28 @@ type DropSlotSpec struct {
 	FileMode    string   `toml:"file_mode"`
 	ValidateCmd []string `toml:"validate_cmd"`
 	ReloadCmd   []string `toml:"reload_cmd"`
+	Render      *bool    `toml:"render"`
 }
 
-// DropSpec declares a snippet rendered from this stack into another stack's drop slot.
+// DropSpec declares a snippet copied or rendered from this stack into another stack's drop slot.
 type DropSpec struct {
 	TargetStack string `toml:"target_stack"`
 	Slot        string `toml:"slot"`
 	Filename    string `toml:"filename"`
 	Src         string `toml:"src"`
+	Render      *bool  `toml:"render"`
+}
+
+// ShouldRender reports whether podctl renders this drop via Go text/template.
+// A drop-level Render value overrides the target slot default, which defaults to true.
+func (d DropSpec) ShouldRender(slot DropSlotSpec) bool {
+	if d.Render != nil {
+		return *d.Render
+	}
+	if slot.Render != nil {
+		return *slot.Render
+	}
+	return true
 }
 
 // UpdateImageSpec defines one container image tracked by the delayed updater.

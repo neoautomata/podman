@@ -115,9 +115,10 @@ src = "templates/Caddyfile.tmpl"
 dest = "config/Caddyfile"
 mode = "0644"
 on_change = "restart" # restart | reload | none
+render = true         # Optional. Defaults to true. Set false to copy verbatim.
 ```
 
-Templates render with strict missing-key checking (`missingkey=error`).
+Templates render with strict missing-key checking (`missingkey=error`) unless you set `render = false`.
 Available template fields are `.Stack`, `.User`, `.UID`, `.GID`, `.Home`, `.Vars.<key>`, and `.HostVars.<key>`.
 Templates support `replace` (for example, `{{replace .HostVars.site_domain "." "\\."}}`) and `systemdEnv` (for example, `{{systemdEnv .HostVars.admin_email}}`).
 `systemdEnv` escapes `\`, `"`, and `%` for systemd double-quoted `Environment` lines and rejects newlines, carriage returns, and NUL bytes.
@@ -130,6 +131,7 @@ A receiver stack (such as `gw`) declares a drop slot under `[drop_slots.<name>]`
 [drop_slots.services]
 dir = "config/services"
 file_mode = "0644"
+render = true # Optional. Defaults to true. Set false to copy drops verbatim (for example Prometheus/vmalert YAML).
 validate_cmd = ["podman", "exec", "gw-caddy", "caddy", "validate", "--config", "/etc/caddy/Caddyfile"]
 reload_cmd = ["podman", "exec", "gw-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile"]
 ```
@@ -142,6 +144,7 @@ target_stack = "gw"
 slot = "services"
 filename = "vw.caddy"
 src = "drops/vw.caddy.tmpl"
+# render = true # Optional. Overrides the target drop slot default.
 
 [[drops]]
 target_stack = "gw"

@@ -1,0 +1,39 @@
+groups:
+  - name: host-metrics
+    interval: 1m
+    rules:
+      - alert: HostTargetDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scrape target down: {{"{{ $labels.job }}"}} ({{"{{ $labels.instance }}"}})"
+          description: "Target {{"{{ $labels.instance }}"}} in job {{"{{ $labels.job }}"}} has been unreachable for 5 minutes."
+
+      - alert: HostDiskSpaceWarning
+        expr: (1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"})) * 100 > {{.Vars.host_disk_warn_pct}}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk usage above {{.Vars.host_disk_warn_pct}}% on {{"{{ $labels.instance }}"}} ({{"{{ $labels.mountpoint }}"}})"
+          description: "Filesystem {{"{{ $labels.mountpoint }}"}} on {{"{{ $labels.instance }}"}} is {{"{{ printf \"%.1f\" $value }}"}}% full."
+
+      - alert: HostDiskSpaceCritical
+        expr: (1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"})) * 100 > {{.Vars.host_disk_crit_pct}}
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk usage above {{.Vars.host_disk_crit_pct}}% on {{"{{ $labels.instance }}"}} ({{"{{ $labels.mountpoint }}"}})"
+          description: "Filesystem {{"{{ $labels.mountpoint }}"}} on {{"{{ $labels.instance }}"}} is {{"{{ printf \"%.1f\" $value }}"}}% full."
+
+      - alert: HostMemoryHigh
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > {{.Vars.host_mem_warn_pct}}
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memory usage above {{.Vars.host_mem_warn_pct}}% on {{"{{ $labels.instance }}"}}"
+          description: "Memory utilization on {{"{{ $labels.instance }}"}} is {{"{{ printf \"%.1f\" $value }}"}}%."

@@ -1,0 +1,46 @@
+[Unit]
+Description=Alertmanager to Apprise Webhook Bridge
+After=notify-ts.service notify-apprise.service
+Wants=notify-ts.service
+Requires=notify-apprise.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=notify-bridge
+Image=docker.io/library/python:3-alpine
+Pull=missing
+Pod=notify.pod
+
+# Security and capabilities
+User=65534:65534
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume={{.Home}}/config/bridge.py:/app/bridge.py:ro,Z
+
+# Environment
+Environment=BRIDGE_LISTEN_PORT=8082
+Environment=APPRISE_URL=http://127.0.0.1:8000/notify
+Environment=APPRISE_KEY=alerts
+Environment=KARMA_URL=https://alerts.{{.HostVars.site_domain}}
+
+# Arguments
+Exec=python3 /app/bridge.py
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:8082/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=15s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

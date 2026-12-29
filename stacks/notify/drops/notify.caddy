@@ -1,0 +1,41 @@
+# Expose self-hosted ntfy with built-in user and token authentication (deny-all default).
+@ntfy host ntfy.{$SITE_DOMAIN}
+handle @ntfy {
+	reverse_proxy {
+		import ts_upstream notify 8081
+	}
+}
+
+# Expose Apprise API: allow LAN and Tailscale notification POSTs without OAuth2,
+# and require admin authentication for the web UI and all external traffic.
+@apprise host apprise.{$SITE_DOMAIN}
+handle @apprise {
+	import named_matchers
+
+	@apprise_push {
+		method POST
+		path /notify /notify/*
+	}
+
+	handle @external {
+		authorize with google_auth_admin
+		reverse_proxy {
+			import ts_upstream notify 8000
+		}
+	}
+
+	handle {
+		handle @apprise_push {
+			reverse_proxy {
+				import ts_upstream notify 8000
+			}
+		}
+
+		handle {
+			authorize with google_auth_admin
+			reverse_proxy {
+				import ts_upstream notify 8000
+			}
+		}
+	}
+}

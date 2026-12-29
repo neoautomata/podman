@@ -1,0 +1,9 @@
+base-url: "https://ntfy.{{.HostVars.site_domain}}"
+listen-http: ":8081"
+behind-proxy: true
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "24h"
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+enable-login: true
+enable-signup: false

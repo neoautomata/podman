@@ -1,0 +1,39 @@
+[Unit]
+Description=Apprise Notification API
+After=notify-ts.service notify-ntfy.service
+Wants=notify-ts.service notify-ntfy.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=notify-apprise
+Image=docker.io/caronc/apprise:latest
+Pull=missing
+Pod=notify.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=notify-apprise-config.volume:/config:Z
+
+# Environment
+Environment=APPRISE_STATEFUL_MODE=simple
+Environment=APPRISE_WORKER_COUNT=1
+Environment=APPRISE_ATTACH_SIZE=0
+
+# Health
+HealthCmd=python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/status', timeout=5)" || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Pod for notification stack (Apprise, bridge, and ntfy)
+
+[Pod]
+PodName=notify
+Network=podman
+
+[Install]
+WantedBy=multi-user.target default.target

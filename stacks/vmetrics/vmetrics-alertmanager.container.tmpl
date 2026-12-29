@@ -1,0 +1,43 @@
+[Unit]
+Description=Prometheus Alertmanager
+After=vmetrics-ts.service
+Wants=vmetrics-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=vmetrics-alertmanager
+Image=docker.io/prom/alertmanager:latest
+Pull=missing
+Pod=vmetrics.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=vmetrics-alertmanager-data.volume:/alertmanager:Z
+Volume={{.Home}}/config/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro,Z
+
+# Arguments
+Exec=\
+  --config.file=/etc/alertmanager/alertmanager.yml \
+  --storage.path=/alertmanager \
+  --web.listen-address=[::]:9093 \
+  --web.external-url=https://alerts.{{.HostVars.site_domain}} \
+  --cluster.listen-address=
+
+# Health
+HealthCmd=wget --no-verbose --tries=1 --spider http://127.0.0.1:9093/-/healthy || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target

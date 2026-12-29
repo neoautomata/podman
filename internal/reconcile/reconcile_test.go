@@ -706,6 +706,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 			"iot_z2m_mqtt_password":    "mqtt-secret",
 			"zigbee_device":            "/dev/serial/by-id/usb-test-zigbee",
 			"vmetrics_ts_authkey":      "tskey-vmetrics",
+			"notify_ts_authkey":        "tskey-notify",
 			"fj_ts_authkey":            "tskey-fj",
 			"immich_ts_authkey":        "tskey-immich",
 			"immich_db_password":       "immichdbpass123",
@@ -731,7 +732,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply real gw+vw failed: %v", err)
 	}
-	for _, dropIn := range []string{"podctl-brd.toml", "podctl-fj.toml", "podctl-gw.toml", "podctl-immich.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
+	for _, dropIn := range []string{"podctl-brd.toml", "podctl-fj.toml", "podctl-gw.toml", "podctl-immich.toml", "podctl-iot.toml", "podctl-mt.toml", "podctl-notify.toml", "podctl-pm.toml", "podctl-vmetrics.toml", "podctl-vw.toml"} {
 		if _, err := os.Stat(filepath.Join(resticDir, dropIn)); err != nil {
 			t.Fatalf("expected restic-ops drop-in %s created: %v", dropIn, err)
 		}
@@ -2275,5 +2276,131 @@ mode = "none"
 	podFile := filepath.Join(homes, "app", ".config", "containers", "systemd", "app.pod")
 	if _, statErr := os.Stat(podFile); !os.IsNotExist(statErr) {
 		t.Fatalf("expected orphaned app.pod to be removed, statErr=%v", statErr)
+	}
+}
+
+func TestApplyTemplatesAndDropsRespectRenderFlag(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	recvDir := filepath.Join(repo, "stacks", "recv")
+	mustMkdir(t, filepath.Join(recvDir, "templates"))
+	mustWrite(t, filepath.Join(recvDir, "recv.container"), "[Container]\nImage=recv:1\n")
+	rawRule := "summary: \"Value is {{ $value }} on {{ $labels.instance }}\"\n"
+	mustWrite(t, filepath.Join(recvDir, "templates", "raw.yml"), rawRule)
+	mustWrite(t, filepath.Join(recvDir, "templates", "rendered.yml"), "stack: {{.Stack}}\n")
+	mustWrite(t, filepath.Join(recvDir, "stack.toml"), `
+name = "recv"
+primary_unit = "recv.service"
+units = ["recv.container"]
+
+[[templates]]
+src = "templates/raw.yml"
+dest = "config/raw.yml"
+mode = "0644"
+on_change = "none"
+render = false
+
+[[templates]]
+src = "templates/rendered.yml"
+dest = "config/rendered.yml"
+mode = "0644"
+on_change = "none"
+
+[drop_slots.alerts]
+dir = "config/alerts"
+file_mode = "0644"
+render = false
+
+[update]
+mode = "none"
+`)
+
+	provDir := filepath.Join(repo, "stacks", "prov")
+	mustMkdir(t, filepath.Join(provDir, "drops"))
+	mustWrite(t, filepath.Join(provDir, "prov.container"), "[Container]\nImage=prov:1\n")
+	mustWrite(t, filepath.Join(provDir, "drops", "raw.yml"), rawRule)
+	mustWrite(t, filepath.Join(provDir, "drops", "override.yml.tmpl"), "owner: {{.Stack}}\n")
+	mustWrite(t, filepath.Join(provDir, "stack.toml"), `
+name = "prov"
+primary_unit = "prov.service"
+units = ["prov.container"]
+
+[[drops]]
+target_stack = "recv"
+slot = "alerts"
+filename = "raw.yml"
+src = "drops/raw.yml"
+
+[[drops]]
+target_stack = "recv"
+slot = "alerts"
+filename = "override.yml"
+src = "drops/override.yml.tmpl"
+render = true
+
+[update]
+mode = "none"
+`)
+
+	runner := newMockReconcileRunner(homes)
+	prov := &sysuser.Provisioner{
+		Runner:     runner,
+		SubUIDFile: filepath.Join(tmp, "subuid"),
+		SubGIDFile: filepath.Join(tmp, "subgid"),
+	}
+	eng := &Engine{
+		Runner:      runner,
+		Provisioner: prov,
+		StateStore:  state.NewStore(stateDir),
+	}
+	opts := Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks failed: %v", err)
+	}
+	if _, err := eng.Apply(context.Background(), stacks, []string{"recv", "prov"}, opts); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	gotRawTmpl, err := os.ReadFile(filepath.Join(homes, "recv", "config", "raw.yml"))
+	if err != nil {
+		t.Fatalf("read raw.yml: %v", err)
+	}
+	if string(gotRawTmpl) != rawRule {
+		t.Fatalf("raw.yml = %q, want %q", string(gotRawTmpl), rawRule)
+	}
+
+	gotRenderedTmpl, err := os.ReadFile(filepath.Join(homes, "recv", "config", "rendered.yml"))
+	if err != nil {
+		t.Fatalf("read rendered.yml: %v", err)
+	}
+	if string(gotRenderedTmpl) != "stack: recv\n" {
+		t.Fatalf("rendered.yml = %q, want %q", string(gotRenderedTmpl), "stack: recv\n")
+	}
+
+	gotRawDrop, err := os.ReadFile(filepath.Join(homes, "recv", "config", "alerts", "raw.yml"))
+	if err != nil {
+		t.Fatalf("read alerts/raw.yml: %v", err)
+	}
+	if string(gotRawDrop) != rawRule {
+		t.Fatalf("alerts/raw.yml = %q, want %q", string(gotRawDrop), rawRule)
+	}
+
+	gotOverrideDrop, err := os.ReadFile(filepath.Join(homes, "recv", "config", "alerts", "override.yml"))
+	if err != nil {
+		t.Fatalf("read alerts/override.yml: %v", err)
+	}
+	if string(gotOverrideDrop) != "owner: prov\n" {
+		t.Fatalf("alerts/override.yml = %q, want %q", string(gotOverrideDrop), "owner: prov\n")
 	}
 }

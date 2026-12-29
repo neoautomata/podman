@@ -42,6 +42,15 @@ handle @vlogs {
 	}
 }
 
+# Require admin auth for Karma alert dashboard on all networks.
+@alerts host alerts.{$SITE_DOMAIN}
+handle @alerts {
+	authorize with google_auth_admin
+	reverse_proxy {
+		import ts_upstream vmetrics 8081
+	}
+}
+
 # Require admin auth for vmalert on all networks (no unauthenticated internal endpoints needed).
 @vmalert host vmalert.{$SITE_DOMAIN}
 handle @vmalert {

@@ -1,0 +1,5 @@
+[Unit]
+Description=ntfy message cache volume
+
+[Volume]
+VolumeName=notify-ntfy-cache

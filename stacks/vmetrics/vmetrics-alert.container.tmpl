@@ -1,7 +1,7 @@
 [Unit]
 Description=VictoriaMetrics Alerting Engine
-After=vmetrics-ts.service vmetrics-db.service
-Wants=vmetrics-ts.service vmetrics-db.service
+After=vmetrics-ts.service vmetrics-db.service vmetrics-alertmanager.service
+Wants=vmetrics-ts.service vmetrics-db.service vmetrics-alertmanager.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -16,14 +16,18 @@ NoNewPrivileges=true
 DropCapability=ALL
 
 # Storage
-Volume=vmetrics-rules-data.volume:/etc/alerts:Z
+Volume={{.Home}}/config/alerts:/etc/alerts:ro,Z
 
 # Arguments
 Exec=\
-  -rule=/etc/alerts/*.yml \
+  -rule=/etc/alerts/drops/*.yml \
+  -rule=/etc/alerts/templates/*.yml \
+  -rule=/etc/alerts/custom/*.yml \
   -datasource.url=http://127.0.0.1:8428 \
   -remoteWrite.url=http://127.0.0.1:8428 \
   -remoteRead.url=http://127.0.0.1:8428 \
+  -notifier.url=http://127.0.0.1:9093 \
+  -external.url=https://vmalert.{{.HostVars.site_domain}} \
   -httpListenAddr=[::]:8880
 
 # Health

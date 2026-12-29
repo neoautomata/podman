@@ -1,0 +1,11 @@
+groups:
+  - name: watchdog
+    interval: 1m
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Alerting pipeline heartbeat"
+          description: "This alert fires continuously to verify that vmalert and Alertmanager are active."

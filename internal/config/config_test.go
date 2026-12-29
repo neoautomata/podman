@@ -107,6 +107,26 @@ func TestLoadRealImmichStack(t *testing.T) {
 	}
 }
 
+func TestLoadRealNotifyStack(t *testing.T) {
+	notifyDir := filepath.Join("..", "..", "stacks", "notify")
+	st, err := LoadStack(notifyDir)
+	if err != nil {
+		t.Fatalf("LoadStack(stacks/notify) failed: %v", err)
+	}
+	if st.Name != "notify" || st.PrimaryUnit != "notify-pod.service" {
+		t.Fatalf("unexpected notify stack metadata: %+v", st)
+	}
+	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
+		t.Fatalf("unexpected notify update config: %+v", st.Update)
+	}
+	if len(st.Drops) != 2 {
+		t.Fatalf("expected 2 notify drops, got %d", len(st.Drops))
+	}
+	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "ntfy-auth" {
+		t.Fatalf("unexpected notify backup config: %+v", st.Backup)
+	}
+}
+
 func TestLoadRealIsolatedStacks(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -2059,6 +2079,47 @@ device_var = "zigbee_device"
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("LoadStack error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestShouldRenderDefaultsAndOverrides(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+
+	tmplCases := []struct {
+		name string
+		spec TemplateSpec
+		want bool
+	}{
+		{"default_true", TemplateSpec{}, true},
+		{"explicit_true", TemplateSpec{Render: boolPtr(true)}, true},
+		{"explicit_false", TemplateSpec{Render: boolPtr(false)}, false},
+	}
+	for _, tc := range tmplCases {
+		t.Run("template_"+tc.name, func(t *testing.T) {
+			if got := tc.spec.ShouldRender(); got != tc.want {
+				t.Fatalf("TemplateSpec.ShouldRender() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	dropCases := []struct {
+		name string
+		drop DropSpec
+		slot DropSlotSpec
+		want bool
+	}{
+		{"both_unset", DropSpec{}, DropSlotSpec{}, true},
+		{"slot_false_drop_unset", DropSpec{}, DropSlotSpec{Render: boolPtr(false)}, false},
+		{"slot_false_drop_true", DropSpec{Render: boolPtr(true)}, DropSlotSpec{Render: boolPtr(false)}, true},
+		{"slot_true_drop_false", DropSpec{Render: boolPtr(false)}, DropSlotSpec{Render: boolPtr(true)}, false},
+		{"slot_unset_drop_false", DropSpec{Render: boolPtr(false)}, DropSlotSpec{}, false},
+	}
+	for _, tc := range dropCases {
+		t.Run("drop_"+tc.name, func(t *testing.T) {
+			if got := tc.drop.ShouldRender(tc.slot); got != tc.want {
+				t.Fatalf("DropSpec.ShouldRender() = %v, want %v", got, tc.want)
 			}
 		})
 	}

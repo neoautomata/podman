@@ -1,0 +1,43 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['alertname', 'stack', 'instance']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: 'apprise'
+  routes:
+    # Route the always-firing Watchdog alert away from phone notifications.
+    - matchers:
+        - alertname = "Watchdog"
+      receiver: 'watchdog'
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+
+receivers:
+  - name: 'apprise'
+    webhook_configs:
+      - url: 'http://notify.{{.HostVars.tailnet_domain}}:8082/?key=alerts'
+        send_resolved: true
+
+  # Dead man's switch receiver. Add a webhook_configs entry pointing to your
+  # secondary VPS monitor (for example Healthchecks or Uptime Kuma) to alert
+  # when the primary host stops sending heartbeats:
+  #   webhook_configs:
+  #     - url: 'https://healthchecks.example.com/ping/<uuid>'
+  #       send_resolved: false
+  - name: 'watchdog'
+
+inhibit_rules:
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
+    equal: ['alertname', 'instance']
+  - source_matchers:
+      - alertname = "HostDiskSpaceCritical"
+    target_matchers:
+      - alertname = "HostDiskSpaceWarning"
+    equal: ['instance', 'mountpoint']

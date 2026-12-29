@@ -24,8 +24,9 @@ This document describes the architecture, conventions, and verification steps fo
 - `stacks/immich/`: Immich photo and video management server with `immich-front.network` and `immich-back.network` internal isolation (`stack.toml`, 10 Quadlet units, `templates/serve.json`, and `drops/`).
 - `stacks/iot/`: Isolated Mosquitto MQTT broker with Zigbee2MQTT and Tailscale sidecar (`stack.toml`, `iot-internal.network`, `iot.pod`, `templates/mosquitto.conf`, `templates/serve.json`, and `drops/`).
 - `stacks/mt/`: Money Tracker server stack (`stack.toml`, `mt.container`, `mt-data.volume`, `mt.containerfile`, `drops/mt.caddy`, and `drops/mt-links.caddy`) using embedded Tailscale `tsnet`.
+- `stacks/notify/`: Self-hosted notification hub (`stack.toml`, `notify.pod`, Apprise API, Alertmanager webhook bridge `templates/bridge.py`, self-hosted `ntfy`, Tailscale sidecar, and `drops/`).
 - `stacks/pm/`: PhoneMon server isolated on `pm-internal.network` with a Tailscale sidecar (`stack.toml`, `pm-internal.network`, `pm-ts.container.tmpl`, `pm-pm.container.tmpl`, `pm-server.containerfile`, `templates/serve.json`, and `drops/`).
-- `stacks/vmetrics/`: VictoriaMetrics, isolated VictoriaLogs, `vmalert`, Grafana, and Tailscale stack (`stack.toml`, `vmetrics-internal.network`, `vmetrics.pod`, `templates/serve.json`, and `drops/`).
+- `stacks/vmetrics/`: VictoriaMetrics, isolated VictoriaLogs, `vmalert` (with `[drop_slots.alerts]`), Prometheus Alertmanager, Karma, `kthxbye`, Grafana, and Tailscale stack (`stack.toml`, `vmetrics-internal.network`, `vmetrics.pod`, `templates/`, and `drops/`).
 - `stacks/vw/`: VaultWarden and Tailscale Quadlet stack (`stack.toml`, 5 Quadlet unit files, `drops/vw.caddy.tmpl`, and `drops/vw-links.caddy`).
 - `install.sh`: Bootstrap script that tests, builds, and installs `podctl` and `/etc/podctl/config.toml`.
 - `tests.sh`: Full unit (`go test -race -cover ./...`) and end-to-end integration test runner.

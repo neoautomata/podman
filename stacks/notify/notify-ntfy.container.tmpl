@@ -1,0 +1,39 @@
+[Unit]
+Description=ntfy Push Notification Server
+After=notify-ts.service
+Wants=notify-ts.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+ContainerName=notify-ntfy
+Image=docker.io/binwiederhier/ntfy:latest
+Pull=missing
+Pod=notify.pod
+
+# Security and capabilities
+NoNewPrivileges=true
+DropCapability=ALL
+
+# Storage
+Volume=notify-ntfy-cache.volume:/var/cache/ntfy:Z
+Volume=notify-ntfy-auth.volume:/var/lib/ntfy:Z
+Volume={{.Home}}/config/ntfy-server.yml:/etc/ntfy/server.yml:ro,Z
+
+# Arguments
+Exec=serve
+
+# Health
+HealthCmd=wget -q --tries=1 http://127.0.0.1:8081/v1/health -O - | grep -q '"healthy":true' || exit 1
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target default.target
