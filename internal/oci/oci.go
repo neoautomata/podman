@@ -491,13 +491,20 @@ type semverTag struct {
 func parseSemver(tag string) (semverTag, bool) {
 	s := strings.TrimPrefix(tag, "v")
 	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
+	if len(parts) != 2 && len(parts) != 3 {
 		return semverTag{}, false
 	}
-	patchPart, _, _ := strings.Cut(parts[2], "-")
 	maj, err1 := strconv.Atoi(parts[0])
-	min, err2 := strconv.Atoi(parts[1])
-	pat, err3 := strconv.Atoi(patchPart)
+	var min, pat int
+	var err2, err3 error
+	if len(parts) == 2 {
+		minPart, _, _ := strings.Cut(parts[1], "-")
+		min, err2 = strconv.Atoi(minPart)
+	} else {
+		min, err2 = strconv.Atoi(parts[1])
+		patchPart, _, _ := strings.Cut(parts[2], "-")
+		pat, err3 = strconv.Atoi(patchPart)
+	}
 	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
 		return semverTag{}, false
 	}

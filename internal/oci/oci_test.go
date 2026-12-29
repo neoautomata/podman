@@ -960,3 +960,38 @@ func TestClientReusesCachedBearerTokenAcrossCalls(t *testing.T) {
 		t.Fatalf("expected 1 bearer token fetch across 2 calls, got %d", got)
 	}
 }
+
+func TestParseAndCompareSemverTwoAndThreePartTags(t *testing.T) {
+	cases := []struct {
+		tag     string
+		wantOK  bool
+		wantMaj int
+		wantMin int
+		wantPat int
+	}{
+		{"v0.134", true, 0, 134, 0},
+		{"v0.16", true, 0, 16, 0},
+		{"0.16-alpine", true, 0, 16, 0},
+		{"v1.2.3", true, 1, 2, 3},
+		{"3.12.8-alpine", true, 3, 12, 8},
+		{"latest", false, 0, 0, 0},
+		{"v1", false, 0, 0, 0},
+		{"v1.2.3.4", false, 0, 0, 0},
+		{"v-1.2", false, 0, 0, 0},
+	}
+	for _, tc := range cases {
+		got, ok := parseSemver(tc.tag)
+		if ok != tc.wantOK {
+			t.Fatalf("parseSemver(%q) ok=%v, want %v", tc.tag, ok, tc.wantOK)
+		}
+		if ok && (got.major != tc.wantMaj || got.minor != tc.wantMin || got.patch != tc.wantPat) {
+			t.Fatalf("parseSemver(%q) = %+v, want %d.%d.%d", tc.tag, got, tc.wantMaj, tc.wantMin, tc.wantPat)
+		}
+	}
+
+	a, _ := parseSemver("v0.134")
+	b, _ := parseSemver("v0.133")
+	if compareSemver(a, b) <= 0 {
+		t.Fatalf("expected v0.134 > v0.133")
+	}
+}

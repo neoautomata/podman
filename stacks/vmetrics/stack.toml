@@ -161,13 +161,13 @@ service = "vmetrics-alertmanager.service"
 [[update.images]]
 repo = "ghcr.io/prymitive/karma"
 local_image = "ghcr.io/prymitive/karma:latest"
-tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+tag_pattern = '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'
 service = "vmetrics-karma.service"
 
 [[update.images]]
 repo = "ghcr.io/prymitive/kthxbye"
 local_image = "ghcr.io/prymitive/kthxbye:latest"
-tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+$'
+tag_pattern = '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'
 service = "vmetrics-kthxbye.service"
 
 [[update.images]]
