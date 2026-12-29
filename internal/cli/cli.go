@@ -1008,9 +1008,13 @@ func (a *App) outputPS(rows []fleet.ContainerRow, jsonOut bool) error {
 	}
 	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 	ew := &errWriter{w: tw}
-	ew.println("STACK\tUSER\tCONTAINER\tSTATE\tHEALTH\tSTATUS\tIMAGE")
+	ew.println("STACK\tUSER\tUNIT\tCONTAINER\tSTATE\tHEALTH\tSTATUS\tIMAGE")
 	for _, r := range rows {
-		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Stack, r.User, r.Name, r.State, r.Health, r.Status, r.Image)
+		unit := r.Unit
+		if unit == "" {
+			unit = "-"
+		}
+		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Stack, r.User, unit, r.Name, r.State, r.Health, r.Status, r.Image)
 	}
 	if ew.err != nil {
 		return ew.err
@@ -1018,14 +1022,18 @@ func (a *App) outputPS(rows []fleet.ContainerRow, jsonOut bool) error {
 	return tw.Flush()
 }
 
-func (a *App) outputStatus(items []fleet.UnitStatus, jsonOut bool) error {
+func (a *App) outputStatus(items []fleet.StackStatus, jsonOut bool) error {
 	if jsonOut {
 		return writeJSON(a.Stdout, items)
 	}
 	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 	ew := &errWriter{w: tw}
-	ew.println("STACK\tUSER\tUNIT\tACTIVE\tSUBSTATE\tCONTAINERS\tTIMER")
+	ew.println("STACK\tUSER\tSTATE\tSUBSTATE\tCONTAINERS\tTIMER")
 	for _, it := range items {
+		if !it.Applied {
+			ew.printf("%s\t-\t%s\t-\t-\t-\n", it.Stack, it.State)
+			continue
+		}
 		containers := "-"
 		if it.ExpectedContainers > 0 {
 			containers = fmt.Sprintf("%d/%d", it.RunningContainers, it.ExpectedContainers)
@@ -1034,7 +1042,7 @@ func (a *App) outputStatus(items []fleet.UnitStatus, jsonOut bool) error {
 		if it.TimerUnit == "" || timer == "" {
 			timer = "-"
 		}
-		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.Unit, it.Active, it.SubState, containers, timer)
+		ew.printf("%s\t%s\t%s\t%s\t%s\t%s\n", it.Stack, it.User, it.State, it.SubState, containers, timer)
 	}
 	if ew.err != nil {
 		return ew.err

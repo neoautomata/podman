@@ -389,7 +389,7 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 
 	// status (mode = "none" leaves TimerUnit empty and displays "-")
 	code, out, errOut = runCLI("status")
-	if code != 0 || !strings.Contains(out, "vw-vw.service") || !strings.Contains(out, "-") {
+	if code != 0 || !strings.Contains(out, "STATE") || !strings.Contains(out, "active") || !strings.Contains(out, "1/1") || !strings.Contains(out, "-") {
 		t.Fatalf("status failed: code=%d out=%q stderr=%q", code, out, errOut)
 	}
 
@@ -1413,8 +1413,22 @@ mode = "none"
 	if err := os.WriteFile(filepath.Join(stackDir, "stack.toml"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	unappliedDir := filepath.Join(repo, "stacks", "notify")
+	if err := os.MkdirAll(unappliedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unappliedDir, "notify.container"), []byte("[Container]\nImage=notify:1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unappliedDir, "stack.toml"), []byte("name = \"notify\"\nuser = \"notify\"\nprimary_unit = \"notify.service\"\nunits = [\"notify.container\"]\n[update]\nmode = \"none\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(tmp, "state")
+	if err := state.NewStore(stateDir).Save(state.StackState{Stack: "gw", User: "gw"}); err != nil {
+		t.Fatal(err)
+	}
 	cfgPath := filepath.Join(tmp, "config.toml")
-	cfgData := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, filepath.Join(tmp, "state"), filepath.Join(tmp, "vars.toml"))
+	cfgData := fmt.Sprintf("repo_path = %q\nstate_dir = %q\nvars_path = %q\n", repo, stateDir, filepath.Join(tmp, "vars.toml"))
 	if err := os.WriteFile(cfgPath, []byte(cfgData), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1442,10 +1456,13 @@ mode = "none"
 	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status"}); code != 0 {
 		t.Fatalf("status failed: code=%d stderr=%q", code, statusErr.String())
 	}
-	for _, want := range []string{"CONTAINERS", "gw-pod.service", "1/2"} {
+	for _, want := range []string{"STATE", "CONTAINERS", "gw", "1/2", "notify", "not-applied"} {
 		if !strings.Contains(statusOut.String(), want) {
 			t.Fatalf("expected %q in status output:\n%s", want, statusOut.String())
 		}
+	}
+	if strings.Contains(statusOut.String(), "gw-pod.service") {
+		t.Fatalf("did not expect UNIT column in status output:\n%s", statusOut.String())
 	}
 
 	var psOut, psErr bytes.Buffer
@@ -1453,7 +1470,7 @@ mode = "none"
 	if code := app.Run(context.Background(), []string{"--config", cfgPath, "ps"}); code != 0 {
 		t.Fatalf("ps failed: code=%d stderr=%q", code, psErr.String())
 	}
-	for _, want := range []string{"gw-ts", "running", "gw-caddy", "missing", "not running", "localhost/caddy-cloudflare:latest"} {
+	for _, want := range []string{"UNIT", "gw-ts.service", "gw-ts", "running", "gw-caddy.service", "gw-caddy", "missing", "not running", "localhost/caddy-cloudflare:latest"} {
 		if !strings.Contains(psOut.String(), want) {
 			t.Fatalf("expected %q in ps output:\n%s", want, psOut.String())
 		}

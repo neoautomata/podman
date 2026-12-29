@@ -583,11 +583,15 @@ assert any(s.get("name") == "orphan_secret" and s.get("declared") is False for s
 ' "$ops_df" "$ops_imgs" "$ops_vols" "$ops_nets" "$ops_pods" "$ops_stats" "$ops_secs"
   pass "e2e_cross_user_podman_ops"
 
-  # 4. podctl status
+  # 4. podctl status collapses multi-unit stacks to one row per stack
   local status_out=""
   status_out="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" status)"
-  assert_contains "$status_out" "caddy.service" "status includes caddy"
-  assert_contains "$status_out" "vw-vw.service" "status includes vw-vw"
+  assert_contains "$status_out" "STATE" "status header uses STATE"
+  assert_contains "$status_out" "caddy" "status includes caddy"
+  assert_contains "$status_out" "vw" "status includes vw"
+  if [[ "$status_out" == *"vw-vw.service"* ]]; then
+    fail "status should collapse multi-unit stack vw into one row without UNIT column:\n$status_out"
+  fi
   pass "e2e_status"
 
   # 5. podctl --json sync emits valid JSON on stdout with no [INFO] lines
@@ -626,6 +630,9 @@ assert isinstance(data, dict) and isinstance(data.get("changes"), list), f"unexp
   post_remove_calls="$(tail -n +"$((pre_remove_lines + 1))" "$mock_state/calls.log")"
   assert_contains "$post_remove_calls" "systemctl[vw] --user stop vw-vw.service" "remove vw stops vw-vw.service"
   assert_contains "$post_remove_calls" "podman[caddy] exec caddy caddy reload" "caddy reload called after remove vw"
+  local post_remove_status=""
+  post_remove_status="$(PATH="$mock_bin:$PATH" MOCK_STATE_DIR="$mock_state" "$bin_path" --config "$host_cfg" status)"
+  assert_contains "$post_remove_status" "not-applied" "status shows removed vw stack as not-applied"
   pass "e2e_remove_prunes_cross_stack_drop"
 
   # 7. Bash tab completion script syntax, shellcheck, and dynamic completion behavior

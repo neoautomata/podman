@@ -98,6 +98,13 @@ func newTestManager(t *testing.T, r *mockFleetRunner) *Manager {
 	}
 }
 
+func markApplied(t *testing.T, m *Manager, stackName, userName string) {
+	t.Helper()
+	if err := m.StateStore.Save(state.StackState{Stack: stackName, User: userName}); err != nil {
+		t.Fatalf("save state for %s: %v", stackName, err)
+	}
+}
+
 func TestPSAggregatesAcrossMultipleRootlessUsers(t *testing.T) {
 	r := &mockFleetRunner{}
 	m := newTestManager(t, r)
@@ -118,8 +125,10 @@ func TestPSAggregatesAcrossMultipleRootlessUsers(t *testing.T) {
 		t.Fatalf("unexpected container user aggregation: %+v", rows)
 	}
 
+	markApplied(t, m, "caddy", "caddy")
+	markApplied(t, m, "vw", "vw")
 	statuses, err := m.Status(context.Background(), stacks, nil)
-	if err != nil || len(statuses) != 2 || statuses[0].Active != "active" {
+	if err != nil || len(statuses) != 2 || statuses[0].State != "active" {
 		t.Fatalf("unexpected statuses: %+v err=%v", statuses, err)
 	}
 	// Verify system-level systemctl was used for delayed podctl-update timer.
@@ -157,13 +166,21 @@ func TestEmptyPSAndStatusSerializeAsJSONArray(t *testing.T) {
 		t.Fatalf("expected empty PS JSON [], got %q err=%v", string(b), err)
 	}
 
+	emptyStatuses, err := m.Status(context.Background(), map[string]*config.Stack{}, nil)
+	if err != nil {
+		t.Fatalf("empty Status failed: %v", err)
+	}
+	b, err = json.Marshal(emptyStatuses)
+	if err != nil || string(b) != "[]" {
+		t.Fatalf("expected empty Status JSON [], got %q err=%v", string(b), err)
+	}
+
 	statuses, err := m.Status(context.Background(), stacks, nil)
 	if err != nil {
 		t.Fatalf("Status failed: %v", err)
 	}
-	b, err = json.Marshal(statuses)
-	if err != nil || string(b) != "[]" {
-		t.Fatalf("expected empty Status JSON [], got %q err=%v", string(b), err)
+	if len(statuses) != 1 || statuses[0].Stack != "unprovisioned" || statuses[0].Applied || statuses[0].State != "not-applied" {
+		t.Fatalf("expected one not-applied status row, got %+v", statuses)
 	}
 }
 
@@ -198,6 +215,7 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 			return execx.Result{}, nil
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "podman"}},
 		}
@@ -222,6 +240,7 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 			return execx.Result{}, nil
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
 		}
@@ -239,6 +258,7 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 			return execx.Result{}, nil
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "none"}},
 		}
@@ -250,6 +270,7 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 	t.Run("none mode leaves TimerUnit empty and skips timer query", func(t *testing.T) {
 		r := &mockFleetRunner{}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "none"}},
 		}
@@ -277,6 +298,7 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 			return execx.Result{}, nil
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
 		}
@@ -365,10 +387,10 @@ func TestPSReportsMissingDeclaredContainers(t *testing.T) {
 		if len(rows) != 2 {
 			t.Fatalf("expected 2 rows (1 running + 1 missing), got %+v", rows)
 		}
-		if rows[0].Name != "vw-ts" || rows[0].State != "running" {
+		if rows[0].Name != "vw-ts" || rows[0].Unit != "vw-ts.service" || rows[0].State != "running" {
 			t.Fatalf("unexpected first row: %+v", rows[0])
 		}
-		if rows[1].Name != "vw-vw" || rows[1].State != "missing" || rows[1].Status != "not running" || rows[1].Image != "docker.io/vaultwarden/server:latest" {
+		if rows[1].Name != "vw-vw" || rows[1].Unit != "vw-vw.service" || rows[1].State != "missing" || rows[1].Status != "not running" || rows[1].Image != "docker.io/vaultwarden/server:latest" {
 			t.Fatalf("unexpected missing row: %+v", rows[1])
 		}
 	})
@@ -426,6 +448,7 @@ func TestStatusReportsContainerCounts(t *testing.T) {
 			},
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {
 				Name:        "vw",
@@ -439,24 +462,29 @@ func TestStatusReportsContainerCounts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Status failed: %v", err)
 		}
-		if len(got) != 1 || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 2 {
+		if len(got) != 1 || !got[0].Applied || got[0].State != "active" || got[0].SubState != "running" || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 2 {
 			t.Fatalf("expected 1/2 containers on pod unit, got %+v", got)
 		}
 	})
 
-	t.Run("multi-unit stack reports per-unit container count", func(t *testing.T) {
+	t.Run("multi-unit stack collapses into one row with aggregated state and container count", func(t *testing.T) {
 		r := &mockFleetRunner{
 			runUserFn: func(_ context.Context, _ execx.TargetUser, _ execx.RunOptions, name string, args ...string) (execx.Result, error) {
 				if name == "podman" && len(args) > 0 && args[0] == "ps" {
 					return execx.Result{Stdout: `[{"Id":"222222222222bbbb","Names":["vw-ts"],"State":"running"}]`}, nil
 				}
 				if name == "systemctl" && strings.Contains(strings.Join(args, " "), "show") {
-					return execx.Result{Stdout: "active\nrunning\n"}, nil
+					unit := args[len(args)-1]
+					if unit == "vw-ts.service" {
+						return execx.Result{Stdout: "active\nrunning\n"}, nil
+					}
+					return execx.Result{Stdout: "inactive\ndead\n"}, nil
 				}
 				return execx.Result{}, nil
 			},
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {
 				Name:       "vw",
@@ -470,14 +498,11 @@ func TestStatusReportsContainerCounts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Status failed: %v", err)
 		}
-		if len(got) != 2 {
-			t.Fatalf("expected 2 unit rows, got %+v", got)
+		if len(got) != 1 {
+			t.Fatalf("expected 1 collapsed stack row, got %+v", got)
 		}
-		if got[0].Unit != "vw-ts.service" || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 1 {
-			t.Fatalf("expected vw-ts.service 1/1, got %+v", got[0])
-		}
-		if got[1].Unit != "vw-vw.service" || got[1].RunningContainers != 0 || got[1].ExpectedContainers != 1 {
-			t.Fatalf("expected vw-vw.service 0/1, got %+v", got[1])
+		if got[0].State != "degraded" || got[0].SubState != "partial" || got[0].RunningContainers != 1 || got[0].ExpectedContainers != 2 || len(got[0].Units) != 2 {
+			t.Fatalf("unexpected collapsed multi-unit status: %+v", got[0])
 		}
 	})
 
@@ -491,6 +516,7 @@ func TestStatusReportsContainerCounts(t *testing.T) {
 			},
 		}
 		m := newTestManager(t, r)
+		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
 			"vw": {
 				Name:        "vw",
@@ -504,6 +530,32 @@ func TestStatusReportsContainerCounts(t *testing.T) {
 			t.Fatal("expected podman ps error to propagate in Status")
 		}
 	})
+}
+
+func TestAggregateUnitStates(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        []unitState
+		wantState string
+		wantSub   string
+	}{
+		{"empty", nil, "unknown", "unknown"},
+		{"all_active_running", []unitState{{"active", "running"}, {"active", "running"}}, "active", "running"},
+		{"all_active_mixed_sub", []unitState{{"active", "running"}, {"active", "exited"}}, "active", "mixed"},
+		{"active_and_inactive", []unitState{{"active", "running"}, {"inactive", "dead"}}, "degraded", "partial"},
+		{"any_failed", []unitState{{"active", "running"}, {"failed", "failed"}}, "failed", "mixed"},
+		{"any_activating", []unitState{{"active", "running"}, {"activating", "start"}}, "activating", "mixed"},
+		{"any_deactivating", []unitState{{"active", "running"}, {"deactivating", "stop"}}, "deactivating", "mixed"},
+		{"all_inactive", []unitState{{"inactive", "dead"}, {"inactive", "dead"}}, "inactive", "dead"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotState, gotSub := aggregateUnitStates(tc.in)
+			if gotState != tc.wantState || gotSub != tc.wantSub {
+				t.Fatalf("aggregateUnitStates(%+v) = (%q, %q), want (%q, %q)", tc.in, gotState, gotSub, tc.wantState, tc.wantSub)
+			}
+		})
+	}
 }
 
 func TestLogsBuildsJournalctlArgs(t *testing.T) {

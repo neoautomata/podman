@@ -24,6 +24,7 @@ import (
 type ContainerRow struct {
 	Stack   string `json:"stack"`
 	User    string `json:"user"`
+	Unit    string `json:"unit,omitempty"`
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	State   string `json:"state"`
@@ -33,17 +34,18 @@ type ContainerRow struct {
 	PodName string `json:"pod_name,omitempty"`
 }
 
-// UnitStatus represents one systemd unit's status for a stack.
-type UnitStatus struct {
-	Stack              string `json:"stack"`
-	User               string `json:"user"`
-	Unit               string `json:"unit"`
-	Active             string `json:"active"`
-	SubState           string `json:"sub_state"`
-	RunningContainers  int    `json:"running_containers"`
-	ExpectedContainers int    `json:"expected_containers"`
-	TimerUnit          string `json:"timer_unit,omitempty"`
-	Timer              string `json:"timer_state,omitempty"`
+// StackStatus represents the aggregated systemd and container status for one stack.
+type StackStatus struct {
+	Stack              string   `json:"stack"`
+	User               string   `json:"user,omitempty"`
+	Applied            bool     `json:"applied"`
+	State              string   `json:"state"`
+	SubState           string   `json:"sub_state,omitempty"`
+	Units              []string `json:"units,omitempty"`
+	RunningContainers  int      `json:"running_containers"`
+	ExpectedContainers int      `json:"expected_containers"`
+	TimerUnit          string   `json:"timer_unit,omitempty"`
+	Timer              string   `json:"timer_state,omitempty"`
 }
 
 // SecretStatus reports whether a Podman secret exists and whether stack.toml declares it.
@@ -109,14 +111,24 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 		if err != nil {
 			return nil, err
 		}
+		declared := t.stack.DeclaredContainers()
+		unitByName := make(map[string]string, len(declared))
+		for _, dc := range declared {
+			unitByName[dc.Name] = dc.Unit
+		}
 		seen := make(map[string]bool, len(items))
 		for _, item := range items {
 			name := ""
 			if len(item.Names) > 0 {
 				name = item.Names[0]
 			}
+			unit := ""
 			for _, n := range item.Names {
-				seen[strings.TrimPrefix(n, "/")] = true
+				clean := strings.TrimPrefix(n, "/")
+				seen[clean] = true
+				if unit == "" {
+					unit = unitByName[clean]
+				}
 			}
 			shortID := item.ID
 			if len(shortID) > 12 {
@@ -125,6 +137,7 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 			rows = append(rows, ContainerRow{
 				Stack:   t.stack.Name,
 				User:    t.user.Name,
+				Unit:    unit,
 				ID:      shortID,
 				Name:    name,
 				State:   item.State,
@@ -134,13 +147,14 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 				PodName: item.PodName,
 			})
 		}
-		for _, dc := range t.stack.DeclaredContainers() {
+		for _, dc := range declared {
 			if seen[dc.Name] {
 				continue
 			}
 			rows = append(rows, ContainerRow{
 				Stack:  t.stack.Name,
 				User:   t.user.Name,
+				Unit:   dc.Unit,
 				Name:   dc.Name,
 				State:  "missing",
 				Status: "not running",
@@ -151,38 +165,147 @@ func (m *Manager) PS(ctx context.Context, allStacks map[string]*config.Stack, fi
 	return rows, nil
 }
 
-// Status reports systemd unit states and container counts across selected stacks.
-func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack, filter []string) ([]UnitStatus, error) {
+type unitState struct {
+	active string
+	sub    string
+}
+
+func aggregateUnitStates(states []unitState) (string, string) {
+	if len(states) == 0 {
+		return "unknown", "unknown"
+	}
+	firstActive := states[0].active
+	firstSub := states[0].sub
+	sameActive := true
+	sameSub := true
+	hasFailed := false
+	hasActivating := false
+	hasDeactivating := false
+	hasActive := false
+	hasInactive := false
+
+	for _, s := range states {
+		if s.active != firstActive {
+			sameActive = false
+		}
+		if s.sub != firstSub {
+			sameSub = false
+		}
+		switch s.active {
+		case "failed":
+			hasFailed = true
+		case "activating", "reloading":
+			hasActivating = true
+		case "deactivating":
+			hasDeactivating = true
+		case "active":
+			hasActive = true
+		case "inactive":
+			hasInactive = true
+		}
+	}
+	if sameActive {
+		if sameSub {
+			return firstActive, firstSub
+		}
+		return firstActive, "mixed"
+	}
+	switch {
+	case hasFailed:
+		return "failed", "mixed"
+	case hasActivating:
+		return "activating", "mixed"
+	case hasDeactivating:
+		return "deactivating", "mixed"
+	case hasActive && hasInactive:
+		return "degraded", "partial"
+	default:
+		return "mixed", "mixed"
+	}
+}
+
+// Status reports one aggregated status row per stack, including unapplied stacks in the repo.
+func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack, filter []string) ([]StackStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	targets, err := m.resolveTargets(ctx, allStacks, filter)
-	if err != nil {
-		return nil, err
+	names := filter
+	if len(names) == 0 {
+		names = make([]string, 0, len(allStacks))
+		for name := range allStacks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
 	}
 
-	out := make([]UnitStatus, 0)
+	out := make([]StackStatus, 0, len(names))
 	globalTimerChecked := false
 	globalTimerState := ""
-	for _, t := range targets {
+
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		st, ok := allStacks[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown stack: %s", name)
+		}
+
+		applied := true
+		if m.StateStore != nil {
+			stState, loadErr := m.StateStore.Load(st.Name)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load state for stack %s: %w", st.Name, loadErr)
+			}
+			if stState == nil {
+				applied = false
+			}
+		}
+
+		var user execx.TargetUser
+		if applied {
+			if st.Rootful {
+				user = execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+			} else {
+				var found bool
+				var lookupErr error
+				user, found, lookupErr = m.Provisioner.Lookup(ctx, st.User)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if !found {
+					applied = false
+				} else if err := sysuser.ValidateNonRootfulUser(user); err != nil {
+					return nil, fmt.Errorf("invalid user for stack %s: %w", st.Name, err)
+				}
+			}
+		}
+
+		if !applied {
+			out = append(out, StackStatus{
+				Stack:   st.Name,
+				Applied: false,
+				State:   "not-applied",
+			})
+			continue
+		}
+
+		t := stackTarget{stack: st, user: user}
 		timerName := ""
 		timerState := "disabled"
-		if t.stack.Update.Mode != "none" {
+		if st.Update.Mode != "none" {
 			timerName = "podctl-update.timer"
-			if t.stack.Update.Mode == "podman" {
+			if st.Update.Mode == "podman" {
 				timerName = "podman-auto-update.timer"
 			}
-			if t.stack.Update.Mode != "podman" && globalTimerChecked {
+			if st.Update.Mode != "podman" && globalTimerChecked {
 				timerState = globalTimerState
 			} else {
 				var tRes execx.Result
 				var tErr error
-				if t.stack.Update.Mode == "podman" {
-					tRes, tErr = m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{},
-						"systemctl", execx.SystemctlArgs(t.user, "is-active", timerName)...)
+				if st.Update.Mode == "podman" {
+					tRes, tErr = m.Runner.RunAsUser(ctx, user, execx.RunOptions{},
+						"systemctl", execx.SystemctlArgs(user, "is-active", timerName)...)
 				} else {
 					tRes, tErr = m.Runner.Run(ctx, execx.RunOptions{}, "systemctl", "is-active", timerName)
 				}
@@ -192,25 +315,21 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 					}
 					// Exit code 3 means inactive and exit code 4 means unknown or not found on systemd 250+.
 					if tRes.ExitCode != 3 && tRes.ExitCode != 4 {
-						return nil, fmt.Errorf("check timer %s for stack %s: %w", timerName, t.stack.Name, tErr)
+						return nil, fmt.Errorf("check timer %s for stack %s: %w", timerName, st.Name, tErr)
 					}
 					timerState = "inactive"
 				}
 				if s := execx.TrimOutput(tRes.Stdout); s != "" {
 					timerState = s
 				}
-				if t.stack.Update.Mode != "podman" {
+				if st.Update.Mode != "podman" {
 					globalTimerChecked = true
 					globalTimerState = timerState
 				}
 			}
 		}
 
-		declared := t.stack.DeclaredContainers()
-		declaredByUnit := make(map[string]config.DeclaredContainer, len(declared))
-		for _, dc := range declared {
-			declaredByUnit[dc.Unit] = dc
-		}
+		declared := st.DeclaredContainers()
 		runningSet := make(map[string]bool)
 		stackRunning := 0
 		if len(declared) > 0 {
@@ -233,14 +352,16 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 			}
 		}
 
-		for _, unit := range t.stack.EffectiveStartUnits() {
+		startUnits := st.EffectiveStartUnits()
+		unitStates := make([]unitState, 0, len(startUnits))
+		for _, unit := range startUnits {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			res, showErr := m.Runner.RunAsUser(ctx, t.user, execx.RunOptions{},
-				"systemctl", execx.SystemctlArgs(t.user, "show", "-p", "ActiveState", "-p", "SubState", "--value", unit)...)
+			res, showErr := m.Runner.RunAsUser(ctx, user, execx.RunOptions{},
+				"systemctl", execx.SystemctlArgs(user, "show", "-p", "ActiveState", "-p", "SubState", "--value", unit)...)
 			if showErr != nil {
-				return nil, fmt.Errorf("inspect unit %s for stack %s: %w", unit, t.stack.Name, showErr)
+				return nil, fmt.Errorf("inspect unit %s for stack %s: %w", unit, st.Name, showErr)
 			}
 			lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
 			active := "unknown"
@@ -251,29 +372,22 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 			if len(lines) >= 2 && lines[1] != "" {
 				sub = lines[1]
 			}
-			runningCount := 0
-			expectedCount := 0
-			if dc, ok := declaredByUnit[unit]; ok {
-				expectedCount = 1
-				if runningSet[dc.Name] {
-					runningCount = 1
-				}
-			} else if len(declared) > 0 {
-				expectedCount = len(declared)
-				runningCount = stackRunning
-			}
-			out = append(out, UnitStatus{
-				Stack:              t.stack.Name,
-				User:               t.user.Name,
-				Unit:               unit,
-				Active:             active,
-				SubState:           sub,
-				RunningContainers:  runningCount,
-				ExpectedContainers: expectedCount,
-				TimerUnit:          timerName,
-				Timer:              timerState,
-			})
+			unitStates = append(unitStates, unitState{active: active, sub: sub})
 		}
+
+		aggState, aggSub := aggregateUnitStates(unitStates)
+		out = append(out, StackStatus{
+			Stack:              st.Name,
+			User:               user.Name,
+			Applied:            true,
+			State:              aggState,
+			SubState:           aggSub,
+			Units:              startUnits,
+			RunningContainers:  stackRunning,
+			ExpectedContainers: len(declared),
+			TimerUnit:          timerName,
+			Timer:              timerState,
+		})
 	}
 	return out, nil
 }
