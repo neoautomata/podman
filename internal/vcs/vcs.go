@@ -278,6 +278,11 @@ func SubtreeVersion(ctx context.Context, runner execx.Runner, repoPath string, p
 	if len(paths) == 0 {
 		return "", errors.New("subtree version requires at least one path")
 	}
+	for _, p := range paths {
+		if err := validateSubtreePath(p); err != nil {
+			return "", err
+		}
+	}
 	kind := Detect(repoPath)
 	if kind == KindNone {
 		return "", fmt.Errorf("no .jj or .git repository found in %s", repoPath)
@@ -322,6 +327,9 @@ func SubtreeVersion(ctx context.Context, runner execx.Runner, repoPath string, p
 		if len(fields) != 2 {
 			return "", fmt.Errorf("no jj commit found for subtree paths %v in %s", paths, repoPath)
 		}
+		if _, err := time.Parse("2006.01.02_1504", fields[0]); err != nil {
+			return "", fmt.Errorf("parse jj commit timestamp %q: %w", fields[0], err)
+		}
 		hash := strings.ToLower(fields[1])
 		if !validCommitHashRe.MatchString(hash) {
 			return "", fmt.Errorf("invalid jj commit hash %q", fields[1])
@@ -334,6 +342,39 @@ func SubtreeVersion(ctx context.Context, runner execx.Runner, repoPath string, p
 	default:
 		return "", fmt.Errorf("unsupported VCS kind %q", kind)
 	}
+}
+
+func validateSubtreePath(p string) error {
+	if p == "" {
+		return errors.New("subtree path cannot be empty")
+	}
+	if filepath.IsAbs(p) {
+		return fmt.Errorf("subtree path must be relative: %q", p)
+	}
+	if strings.HasPrefix(p, "-") {
+		return fmt.Errorf("subtree path cannot start with '-': %q", p)
+	}
+	if strings.HasPrefix(p, ":") {
+		return fmt.Errorf("subtree path cannot start with ':': %q", p)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("subtree path contains control characters: %q", p)
+		}
+	}
+	if strings.ContainsAny(p, "~|&()") {
+		return fmt.Errorf("subtree path contains reserved fileset characters: %q", p)
+	}
+	clean := filepath.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("subtree path must stay inside the repository: %q", p)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return fmt.Errorf("subtree path cannot contain '..': %q", p)
+		}
+	}
+	return nil
 }
 
 // SelfBuild runs go test -race, builds ./cmd/podctl, and atomically installs it to binPath.

@@ -885,6 +885,176 @@ func TestValidateUpdateBuilds(t *testing.T) {
 			}},
 			wantErr: "invalid go module",
 		},
+		{
+			name: "valid subtree_versions",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server"}},
+					{BuildArg: "LINUX_VERSION", Paths: []string{"desktop/cmd/phonemonctl", "install-linux.sh"}},
+				},
+			}},
+		},
+		{
+			name: "subtree_versions without source_repo_var",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				GoModules:     []UpdateGoModuleSpec{{Module: "github.com/a/b", BuildArg: "MOD_V"}},
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server"}},
+				},
+			}},
+			wantErr: "require source_repo_var",
+		},
+		{
+			name: "subtree_versions invalid build_arg",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "1BAD_ARG", Paths: []string{"server"}},
+				},
+			}},
+			wantErr: "invalid subtree_versions build_arg",
+		},
+		{
+			name: "subtree_versions duplicate build_arg",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server"}},
+					{BuildArg: "SERVER_VERSION", Paths: []string{"android"}},
+				},
+			}},
+			wantErr: "duplicate build_arg",
+		},
+		{
+			name: "subtree_versions reserved SOURCE_COMMIT",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SOURCE_COMMIT", Paths: []string{"server"}},
+				},
+			}},
+			wantErr: "duplicate build_arg",
+		},
+		{
+			name: "subtree_versions reserved BUILD_VERSION",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "BUILD_VERSION", Paths: []string{"server"}},
+				},
+			}},
+			wantErr: "duplicate build_arg",
+		},
+		{
+			name: "subtree_versions empty paths",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: nil},
+				},
+			}},
+			wantErr: "requires at least one path",
+		},
+		{
+			name: "subtree_versions path leading colon",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{":!server"}},
+				},
+			}},
+			wantErr: "cannot start with ':'",
+		},
+		{
+			name: "subtree_versions path parent traversal",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"../x"}},
+				},
+			}},
+			wantErr: "stay inside its base directory",
+		},
+		{
+			name: "subtree_versions path inner parent traversal",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server/../x"}},
+				},
+			}},
+			wantErr: "cannot contain '..'",
+		},
+		{
+			name: "subtree_versions path leading dash",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"-server"}},
+				},
+			}},
+			wantErr: "cannot start with '-'",
+		},
+		{
+			name: "subtree_versions path control character",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server\n"}},
+				},
+			}},
+			wantErr: "control characters",
+		},
+		{
+			name: "subtree_versions path fileset metacharacters",
+			builds: []UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"a|b"}},
+				},
+			}},
+			wantErr: "reserved fileset characters",
+		},
 	}
 
 	for _, tc := range cases {

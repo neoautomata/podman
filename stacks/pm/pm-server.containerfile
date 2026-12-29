@@ -1,11 +1,11 @@
 FROM docker.io/library/golang:1.27-alpine AS server-builder
-ARG SERVER_VERSION=""
 WORKDIR /src/server
 
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 
 COPY server ./
+ARG SERVER_VERSION=""
 RUN set -eu; \
     VER="${SERVER_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     CGO_ENABLED=0 go build -trimpath \
@@ -18,10 +18,23 @@ COPY desktop/go.mod desktop/go.sum ./
 RUN go mod download
 
 FROM desktop-deps AS linux-builder
-ARG LINUX_VERSION=""
 WORKDIR /src
-COPY desktop ./desktop
+COPY desktop/cmd/phonemon-agentd ./desktop/cmd/phonemon-agentd
+COPY desktop/cmd/phonemonctl ./desktop/cmd/phonemonctl
+COPY desktop/internal/clock ./desktop/internal/clock
+COPY desktop/internal/config ./desktop/internal/config
+COPY desktop/internal/crypto ./desktop/internal/crypto
+COPY desktop/internal/localui ./desktop/internal/localui
+COPY desktop/internal/runner ./desktop/internal/runner
+COPY desktop/internal/store ./desktop/internal/store
+COPY desktop/internal/syncclient ./desktop/internal/syncclient
+COPY desktop/internal/tracker ./desktop/internal/tracker
+COPY desktop/internal/updater ./desktop/internal/updater
+COPY desktop/internal/version ./desktop/internal/version
+COPY desktop/internal/wire ./desktop/internal/wire
+COPY desktop/internal/linux ./desktop/internal/linux
 COPY install-linux.sh ./install-linux.sh
+ARG LINUX_VERSION=""
 RUN set -eu; \
     VER="${LINUX_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     for arch in amd64 arm64; do \
@@ -52,11 +65,23 @@ RUN set -eu; \
     done
 
 FROM desktop-deps AS windows-builder
-ARG WINDOWS_VERSION=""
 RUN apk add --no-cache zip
 WORKDIR /src
-COPY desktop ./desktop
+COPY desktop/cmd/phonemon-winservice ./desktop/cmd/phonemon-winservice
+COPY desktop/internal/clock ./desktop/internal/clock
+COPY desktop/internal/config ./desktop/internal/config
+COPY desktop/internal/crypto ./desktop/internal/crypto
+COPY desktop/internal/localui ./desktop/internal/localui
+COPY desktop/internal/runner ./desktop/internal/runner
+COPY desktop/internal/store ./desktop/internal/store
+COPY desktop/internal/syncclient ./desktop/internal/syncclient
+COPY desktop/internal/tracker ./desktop/internal/tracker
+COPY desktop/internal/updater ./desktop/internal/updater
+COPY desktop/internal/version ./desktop/internal/version
+COPY desktop/internal/wire ./desktop/internal/wire
+COPY desktop/internal/win ./desktop/internal/win
 COPY windows/install-windows.ps1 ./windows/install-windows.ps1
+ARG WINDOWS_VERSION=""
 RUN set -eu; \
     VER="${WINDOWS_VERSION:-$(date -u +%Y.%m.%d_%H%M)}"; \
     for arch in amd64 arm64; do \
@@ -81,7 +106,6 @@ RUN set -eu; \
     done
 
 FROM docker.io/library/eclipse-temurin:17-jdk-jammy AS android-builder
-ARG ANDROID_VERSION=""
 ENV ANDROID_HOME=/opt/android-sdk
 ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
 
@@ -104,6 +128,7 @@ RUN set -eu; \
 WORKDIR /src/android
 COPY android ./
 
+ARG ANDROID_VERSION=""
 RUN --mount=type=secret,id=android_keystore \
     --mount=type=secret,id=android_keystore_pass \
     --mount=type=secret,id=android_key_alias \

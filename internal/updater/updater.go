@@ -382,6 +382,7 @@ func (u *Updater) updateOneBuild(
 				return res, false, fmt.Errorf("resolve subtree version %s: %w", sv.BuildArg, subErr)
 			}
 			buildArgs = append(buildArgs, "--build-arg", fmt.Sprintf("%s=%s", sv.BuildArg, subVer))
+			digestParts = append(digestParts, fmt.Sprintf("sub:%s=%s", sv.BuildArg, subVer))
 		}
 		versionParts = append(versionParts, "src="+shortCommit(rev))
 		digestParts = append(digestParts, fmt.Sprintf("src:%s+cf:%s", rev, fsutil.SHA256Hex(cfData)[:12]))

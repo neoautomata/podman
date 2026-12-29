@@ -2,9 +2,11 @@ package vcs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -547,12 +549,16 @@ func TestSubtreeVersion(t *testing.T) {
 	}
 	ts := time.Date(2026, 12, 24, 15, 30, 0, 0, time.UTC)
 	rGit := &subtreeMockRunner{stdout: fmt.Sprintf("%d ABCDEF1234567890\n", ts.Unix())}
-	got, err := SubtreeVersion(context.Background(), rGit, gitDir, []string{"server"})
+	got, err := SubtreeVersion(context.Background(), rGit, gitDir, []string{"server", "go.mod"})
 	if err != nil {
 		t.Fatalf("SubtreeVersion git: %v", err)
 	}
 	if got != "2026.12.24_1530-abcdef1" {
 		t.Fatalf("SubtreeVersion git = %q, want 2026.12.24_1530-abcdef1", got)
+	}
+	wantGitArgs := []string{"log", "-1", "--format=%ct %H", "--", "server", "go.mod"}
+	if rGit.gotName != "git" || rGit.gotDir != gitDir || !reflect.DeepEqual(rGit.gotArgs, wantGitArgs) {
+		t.Fatalf("git command = (%q, %q, %v), want (%q, %q, %v)", rGit.gotName, rGit.gotDir, rGit.gotArgs, "git", gitDir, wantGitArgs)
 	}
 
 	jjDir := t.TempDir()
@@ -560,20 +566,167 @@ func TestSubtreeVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	rJJ := &subtreeMockRunner{stdout: "2026.12.25_0915 1234567890abcdef\n"}
-	gotJJ, err := SubtreeVersion(context.Background(), rJJ, jjDir, []string{"android"})
+	gotJJ, err := SubtreeVersion(context.Background(), rJJ, jjDir, []string{"android", "docs"})
 	if err != nil {
 		t.Fatalf("SubtreeVersion jj: %v", err)
 	}
 	if gotJJ != "2026.12.25_0915-1234567" {
 		t.Fatalf("SubtreeVersion jj = %q, want 2026.12.25_0915-1234567", gotJJ)
 	}
+	wantJJArgs := []string{
+		"log", "-r", "::@-", "--limit", "1", "--no-graph",
+		"-T", `committer.timestamp().utc().format("%Y.%m.%d_%H%M") ++ " " ++ commit_id ++ "\n"`,
+		"--", "android", "docs",
+	}
+	if rJJ.gotName != "jj" || rJJ.gotDir != jjDir || !reflect.DeepEqual(rJJ.gotArgs, wantJJArgs) {
+		t.Fatalf("jj command = (%q, %q, %v), want (%q, %q, %v)", rJJ.gotName, rJJ.gotDir, rJJ.gotArgs, "jj", jjDir, wantJJArgs)
+	}
+}
+
+func TestSubtreeVersionRejectsInvalidPathsAndBadOutputs(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jjDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	badPaths := []string{
+		"",
+		"/etc/passwd",
+		".",
+		"..",
+		"../server",
+		"sub/../server",
+		"-flag",
+		":!server",
+		"server\n",
+		"server\x00",
+		"a~b",
+		"a|b",
+		"a&b",
+		"a(b)",
+	}
+	for _, bad := range badPaths {
+		t.Run("bad_path_"+fmt.Sprintf("%q", bad), func(t *testing.T) {
+			r := &subtreeMockRunner{stdout: "1766590200 abcdef1234567890\n"}
+			if _, err := SubtreeVersion(context.Background(), r, gitDir, []string{"server", bad}); err == nil {
+				t.Fatalf("SubtreeVersion accepted invalid path %q", bad)
+			}
+			if r.gotName != "" {
+				t.Fatalf("SubtreeVersion ran command %q for invalid path %q", r.gotName, bad)
+			}
+		})
+	}
+
+	validTS := time.Date(2026, 12, 24, 15, 30, 0, 0, time.UTC).Unix()
+	errCases := []struct {
+		name    string
+		repoDir string
+		runner  *subtreeMockRunner
+		wantErr string
+	}{
+		{
+			name:    "git runner error",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{err: errors.New("git failed")},
+			wantErr: "read git subtree log",
+		},
+		{
+			name:    "git empty stdout",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{stdout: "  \n"},
+			wantErr: "no git commit found",
+		},
+		{
+			name:    "git single field stdout",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{stdout: "12345\n"},
+			wantErr: "no git commit found",
+		},
+		{
+			name:    "git bad timestamp",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{stdout: "not-epoch abcdef1234567890\n"},
+			wantErr: "parse git commit timestamp",
+		},
+		{
+			name:    "git bad hash non-hex",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{stdout: fmt.Sprintf("%d not-hex\n", validTS)},
+			wantErr: "invalid git commit hash",
+		},
+		{
+			name:    "git bad hash too short",
+			repoDir: gitDir,
+			runner:  &subtreeMockRunner{stdout: fmt.Sprintf("%d abc\n", validTS)},
+			wantErr: "invalid git commit hash",
+		},
+		{
+			name:    "jj runner error",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{err: errors.New("jj failed")},
+			wantErr: "read jj subtree log",
+		},
+		{
+			name:    "jj empty stdout",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{stdout: ""},
+			wantErr: "no jj commit found",
+		},
+		{
+			name:    "jj single field stdout",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{stdout: "2026.12.25_0915\n"},
+			wantErr: "no jj commit found",
+		},
+		{
+			name:    "jj bad timestamp format",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{stdout: "2026-12-25_0915 1234567890abcdef\n"},
+			wantErr: "parse jj commit timestamp",
+		},
+		{
+			name:    "jj bad hash non-hex",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{stdout: "2026.12.25_0915 not-hex\n"},
+			wantErr: "invalid jj commit hash",
+		},
+		{
+			name:    "jj bad hash too short",
+			repoDir: jjDir,
+			runner:  &subtreeMockRunner{stdout: "2026.12.25_0915 abc\n"},
+			wantErr: "invalid jj commit hash",
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := SubtreeVersion(context.Background(), tc.runner, tc.repoDir, []string{"server"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("SubtreeVersion error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 type subtreeMockRunner struct {
 	mockVCSRunner
-	stdout string
+	stdout  string
+	err     error
+	gotDir  string
+	gotName string
+	gotArgs []string
 }
 
-func (m *subtreeMockRunner) Run(_ context.Context, _ execx.RunOptions, _ string, _ ...string) (execx.Result, error) {
+func (m *subtreeMockRunner) Run(_ context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	m.gotDir = opts.Dir
+	m.gotName = name
+	m.gotArgs = append([]string(nil), args...)
+	if m.err != nil {
+		return execx.Result{}, m.err
+	}
 	return execx.Result{Stdout: m.stdout}, nil
 }

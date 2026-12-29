@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -171,6 +172,8 @@ type sourceBuildMockRunner struct {
 	taggedFrom         string
 	taggedTo           string
 	buildErrOnReadFail error
+	subtreeLogs        map[string]string
+	lastBuildArgs      []string
 }
 
 func (m *sourceBuildMockRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
@@ -188,6 +191,14 @@ func (m *sourceBuildMockRunner) Run(_ context.Context, _ execx.RunOptions, name 
 			return execx.Result{}, nil
 		case "diff":
 			return execx.Result{}, nil
+		case "log":
+			for i, a := range args {
+				if a == "--" && i+1 < len(args) {
+					key := strings.Join(args[i+1:], ",")
+					return execx.Result{Stdout: m.subtreeLogs[key]}, nil
+				}
+			}
+			return execx.Result{}, nil
 		}
 	}
 	return execx.Result{}, nil
@@ -198,6 +209,7 @@ func (m *sourceBuildMockRunner) RunAsUser(_ context.Context, _ execx.TargetUser,
 	if name == "podman" && len(args) > 0 {
 		switch args[0] {
 		case "build":
+			m.lastBuildArgs = append([]string(nil), args...)
 			if opts.Stdin != nil {
 				data, err := io.ReadAll(opts.Stdin)
 				if err != nil {
@@ -654,5 +666,130 @@ func TestStageBuildSecretsCleanupLogsWarningAndDetachesCancel(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "[WARN] Cannot remove staged build secret") {
 		t.Fatalf("expected warning log on cleanup failure, got %q", out.String())
+	}
+}
+
+func TestUpdateStackSourceBuildSubtreeVersions(t *testing.T) {
+	srcRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRepo, "server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRepo, "server", "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stackDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stackDir, "pm-server.containerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	st := &config.Stack{
+		Name: "pm",
+		Dir:  stackDir,
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Builds: []config.UpdateBuildSpec{{
+				Containerfile: "pm-server.containerfile",
+				LocalImage:    "localhost/phonemon-server:latest",
+				Service:       "pm-pm.service",
+				SourceRepoVar: "phone_mon_repo",
+				SubtreeVersions: []config.UpdateSubtreeVersionSpec{
+					{BuildArg: "SERVER_VERSION", Paths: []string{"server"}},
+					{BuildArg: "ANDROID_VERSION", Paths: []string{"android"}},
+				},
+			}},
+		},
+	}
+
+	tsServer := time.Date(2026, 12, 24, 15, 30, 0, 0, time.UTC).Unix()
+	tsAndroid := time.Date(2026, 12, 25, 9, 15, 0, 0, time.UTC).Unix()
+	tsLinux := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC).Unix()
+	runner := &sourceBuildMockRunner{
+		rev:        "abcdef1234567890",
+		stateFiles: make(map[string][]byte),
+		subtreeLogs: map[string]string{
+			"server":  fmt.Sprintf("%d abcdef1234567890\n", tsServer),
+			"android": fmt.Sprintf("%d 1234567890abcdef\n", tsAndroid),
+		},
+	}
+
+	wantServerVer := "2026.12.24_1530-abcdef1"
+	wantAndroidVer := "2026.12.25_0915-1234567"
+
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: homeDir}
+	upd := &Updater{
+		Runner: runner,
+		Now:    func() time.Time { return time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC) },
+		Out:    io.Discard,
+	}
+
+	res, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("UpdateStack failed: %v", err)
+	}
+	if len(res) != 1 || res[0].Action != "updated" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	joinedArgs := strings.Join(runner.lastBuildArgs, " ")
+	for _, wantArg := range []string{
+		"--build-arg SOURCE_COMMIT=abcdef1",
+		"--build-arg BUILD_VERSION=2026.12.26_0000-abcdef1",
+		"--build-arg SERVER_VERSION=" + wantServerVer,
+		"--build-arg ANDROID_VERSION=" + wantAndroidVer,
+	} {
+		if !strings.Contains(joinedArgs, wantArg) {
+			t.Fatalf("podman build args %q missing %q", joinedArgs, wantArg)
+		}
+	}
+	if !strings.Contains(res[0].Digest, "sub:SERVER_VERSION="+wantServerVer) ||
+		!strings.Contains(res[0].Digest, "sub:ANDROID_VERSION="+wantAndroidVer) {
+		t.Fatalf("digest %q missing subtree version parts", res[0].Digest)
+	}
+
+	// Second run on unchanged subtree_versions is up-to-date.
+	res2, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("second UpdateStack failed: %v", err)
+	}
+	if len(res2) != 1 || res2[0].Action != "up-to-date" {
+		t.Fatalf("expected up-to-date on unchanged subtree_versions, got %+v", res2)
+	}
+
+	// Editing subtree_versions (even with identical repo HEAD commit) invalidates fingerprint and triggers rebuild.
+	st.Update.Builds[0].SubtreeVersions = append(st.Update.Builds[0].SubtreeVersions, config.UpdateSubtreeVersionSpec{
+		BuildArg: "LINUX_VERSION",
+		Paths:    []string{"desktop", "install-linux.sh"},
+	})
+	runner.subtreeLogs["desktop,install-linux.sh"] = fmt.Sprintf("%d fedcba0987654321\n", tsLinux)
+	wantLinuxVer := "2026.12.25_1200-fedcba0"
+
+	res3, err := upd.UpdateStack(context.Background(), st, user, Options{
+		StateDir: stateDir,
+		HostVars: map[string]string{"phone_mon_repo": srcRepo},
+	})
+	if err != nil {
+		t.Fatalf("third UpdateStack failed: %v", err)
+	}
+	if len(res3) != 1 || res3[0].Action != "updated" {
+		t.Fatalf("expected rebuild when subtree_versions changes, got %+v", res3)
+	}
+	if !strings.Contains(res3[0].Digest, "sub:LINUX_VERSION="+wantLinuxVer) {
+		t.Fatalf("digest %q missing updated subtree version", res3[0].Digest)
+	}
+	if !strings.Contains(strings.Join(runner.lastBuildArgs, " "), "--build-arg LINUX_VERSION="+wantLinuxVer) {
+		t.Fatalf("podman build args %v missing LINUX_VERSION", runner.lastBuildArgs)
 	}
 }

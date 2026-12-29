@@ -509,6 +509,30 @@ func validateRelativePath(p string) error {
 	return nil
 }
 
+func validateSubtreePath(p string) error {
+	if err := validateRelativePath(p); err != nil {
+		return err
+	}
+	if strings.HasPrefix(p, "-") {
+		return fmt.Errorf("path cannot start with '-': %q", p)
+	}
+	if strings.HasPrefix(p, ":") {
+		return fmt.Errorf("path cannot start with ':': %q", p)
+	}
+	if hasControlChars(p) {
+		return fmt.Errorf("path contains control characters: %q", p)
+	}
+	if strings.ContainsAny(p, "~|&()") {
+		return fmt.Errorf("path contains reserved fileset characters: %q", p)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return fmt.Errorf("path cannot contain '..': %q", p)
+		}
+	}
+	return nil
+}
+
 // Validate validates stack manifest invariants, source files, and network static IPs.
 func (s *Stack) Validate() error {
 	if !validStackRe.MatchString(s.Name) {
@@ -807,6 +831,10 @@ func (s *Stack) validateUpdateBuilds() error {
 			}
 		}
 		seenArgs := make(map[string]struct{})
+		if b.SourceRepoVar != "" {
+			seenArgs["SOURCE_COMMIT"] = struct{}{}
+			seenArgs["BUILD_VERSION"] = struct{}{}
+		}
 		if b.BaseImage != nil {
 			if b.BaseImage.Repo == "" || b.BaseImage.TagPattern == "" || b.BaseImage.BuildArg == "" {
 				return fmt.Errorf("update.builds %s base_image requires repo, tag_pattern, and build_arg", b.LocalImage)
@@ -819,6 +847,9 @@ func (s *Stack) validateUpdateBuilds() error {
 			}
 			if _, err := regexp.Compile(b.BaseImage.TagPattern); err != nil {
 				return fmt.Errorf("update.builds %s invalid base_image tag_pattern: %w", b.LocalImage, err)
+			}
+			if _, dup := seenArgs[b.BaseImage.BuildArg]; dup {
+				return fmt.Errorf("update.builds %s duplicate build_arg %q", b.LocalImage, b.BaseImage.BuildArg)
 			}
 			seenArgs[b.BaseImage.BuildArg] = struct{}{}
 		}
@@ -833,7 +864,7 @@ func (s *Stack) validateUpdateBuilds() error {
 				return fmt.Errorf("update.builds %s subtree_versions %s requires at least one path", b.LocalImage, sv.BuildArg)
 			}
 			for _, p := range sv.Paths {
-				if err := validateRelativePath(p); err != nil {
+				if err := validateSubtreePath(p); err != nil {
 					return fmt.Errorf("update.builds %s subtree_versions %s path %q: %w", b.LocalImage, sv.BuildArg, p, err)
 				}
 			}
