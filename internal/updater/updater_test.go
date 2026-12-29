@@ -1136,3 +1136,65 @@ func TestUpdaterDispatchesGitHubReleases(t *testing.T) {
 		t.Fatalf("gotGitHubRepo = %q, want immich-app/immich", sel.gotGitHubRepo)
 	}
 }
+
+type countingSelector struct {
+	cand  oci.Candidate
+	err   error
+	calls int
+}
+
+func (s *countingSelector) SelectEligible(_ context.Context, _, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	s.calls++
+	return s.cand, s.err
+}
+
+func TestUpdaterCachesSharedImageSelectionAcrossStacks(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("7", 64)
+	sel := &countingSelector{
+		cand: oci.Candidate{
+			Repo:   "ghcr.io/tailscale/tailscale",
+			Tag:    "v1.90.0",
+			Digest: digest,
+		},
+	}
+	makeStack := func(name, service string) *config.Stack {
+		return &config.Stack{
+			Name: name,
+			Update: config.UpdateSpec{
+				Mode:       "delayed",
+				MinAgeDays: 7,
+				Images: []config.UpdateImageSpec{{
+					Repo:       "ghcr.io/tailscale/tailscale",
+					LocalImage: "ghcr.io/tailscale/tailscale:stable",
+					TagPattern: `^v[0-9]+\.[0-9]+\.[0-9]+$`,
+					Service:    service,
+				}},
+			},
+		}
+	}
+
+	var buf bytes.Buffer
+	r := &mockUpdaterRunner{localID: "old-id", serviceActive: true}
+	u := New(r, sel, &buf)
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+
+	for _, tc := range []struct {
+		name    string
+		service string
+	}{
+		{name: "gw", service: "gw-ts.service"},
+		{name: "vw", service: "vw-ts.service"},
+		{name: "immich", service: "immich-ts.service"},
+	} {
+		res, err := u.UpdateStack(context.Background(), makeStack(tc.name, tc.service), rootUser, Options{
+			StateDir: t.TempDir(),
+			DryRun:   true,
+		})
+		if err != nil || len(res) != 1 || res[0].Action != "would-update" {
+			t.Fatalf("stack %s: unexpected result (%+v, %v)", tc.name, res, err)
+		}
+	}
+	if sel.calls != 1 {
+		t.Fatalf("expected 1 registry lookup across 3 stacks, got %d", sel.calls)
+	}
+}

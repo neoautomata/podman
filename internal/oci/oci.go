@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -21,6 +22,9 @@ import (
 const (
 	defaultMaxTagsToInspect = 20
 	maxTagListPages         = 20
+	defaultMaxRetries       = 4
+	defaultBaseRetryDelay   = 2 * time.Second
+	defaultMaxRetryDelay    = 60 * time.Second
 	maxResponseBytes        = 8 << 20 // 8 MiB response safety cap.
 	maxTokenResponseBytes   = 1 << 20 // 1 MiB token response safety cap.
 	defaultGitHubAPIBase    = "https://api.github.com"
@@ -68,6 +72,15 @@ type Client struct {
 	TargetArch       string
 	MaxTagsToInspect int
 	GitHubAPIBase    string
+
+	maxRetries     int
+	baseRetryDelay time.Duration
+	maxRetryDelay  time.Duration
+	sleep          func(context.Context, time.Duration) error
+	now            func() time.Time
+
+	tokenMu sync.Mutex
+	tokens  map[string]string
 }
 
 // NewClient returns an OCI client configured for the current host architecture.
@@ -114,6 +127,138 @@ func (c *Client) scheme() string {
 		return c.Scheme
 	}
 	return "https"
+}
+
+func (c *Client) retryLimit() int {
+	if c.maxRetries > 0 {
+		return c.maxRetries
+	}
+	return defaultMaxRetries
+}
+
+func (c *Client) baseDelay() time.Duration {
+	if c.baseRetryDelay > 0 {
+		return c.baseRetryDelay
+	}
+	return defaultBaseRetryDelay
+}
+
+func (c *Client) maxDelay() time.Duration {
+	if c.maxRetryDelay > 0 {
+		return c.maxRetryDelay
+	}
+	return defaultMaxRetryDelay
+}
+
+func (c *Client) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) wait(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) getToken(key string) string {
+	if key == "" {
+		return ""
+	}
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	return c.tokens[key]
+}
+
+func (c *Client) setToken(key, token string) {
+	if key == "" {
+		return
+	}
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	if c.tokens == nil {
+		c.tokens = make(map[string]string)
+	}
+	c.tokens[key] = token
+}
+
+type registryStatusError struct {
+	url        string
+	statusCode int
+}
+
+func (e *registryStatusError) Error() string {
+	return fmt.Sprintf("registry GET %s returned status %d", e.url, e.statusCode)
+}
+
+func isRateLimited(err error) bool {
+	var statusErr *registryStatusError
+	return errors.As(err, &statusErr) && statusErr.statusCode == http.StatusTooManyRequests
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(header)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func computeRetryDelay(attempt int, retryAfter string, now time.Time, base, maxDelay time.Duration) time.Duration {
+	if d, ok := parseRetryAfter(retryAfter, now); ok {
+		if d <= 0 {
+			return base
+		}
+		if d > maxDelay {
+			return maxDelay
+		}
+		return d
+	}
+	shift := attempt
+	if shift > 10 {
+		shift = 10
+	}
+	d := base << shift
+	if d <= 0 || d > maxDelay {
+		return maxDelay
+	}
+	return d
+}
+
+func drainAndClose(body io.ReadCloser) {
+	// Ignore drain and close errors because the caller discards this response.
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
 }
 
 // ParseRepo splits an image repository into registry host and repository path.
@@ -176,12 +321,11 @@ func (c *Client) SelectEligible(ctx context.Context, repo, tagPattern string, mi
 		return Candidate{}, err
 	}
 
-	tokens := make(map[string]string)
-	tags, err := c.listTags(ctx, host, repoPath, tokens)
+	tags, err := c.listTags(ctx, host, repoPath)
 	if err != nil {
 		return Candidate{}, fmt.Errorf("list tags for %s: %w", repo, err)
 	}
-	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now, tokens)
+	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now)
 }
 
 // SelectEligibleWithGitHubReleases discovers candidate tags from GitHub Releases
@@ -203,11 +347,10 @@ func (c *Client) SelectEligibleWithGitHubReleases(ctx context.Context, repo, git
 	if err != nil {
 		return Candidate{}, fmt.Errorf("list GitHub releases for %s: %w", githubRepo, err)
 	}
-	tokens := make(map[string]string)
-	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now, tokens)
+	return c.selectEligibleFromTags(ctx, repo, host, repoPath, tagPattern, re, tags, minAge, now)
 }
 
-func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPath, tagPattern string, re *regexp.Regexp, tags []string, minAge time.Duration, now time.Time, tokens map[string]string) (Candidate, error) {
+func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPath, tagPattern string, re *regexp.Regexp, tags []string, minAge time.Duration, now time.Time) (Candidate, error) {
 
 	var matched []semverTag
 	for _, t := range tags {
@@ -242,10 +385,16 @@ func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPat
 		if err := ctx.Err(); err != nil {
 			return Candidate{}, err
 		}
-		digest, created, inspectErr := c.inspectTag(ctx, host, repoPath, sv.raw, tokens)
+		digest, created, inspectErr := c.inspectTag(ctx, host, repoPath, sv.raw)
 		if inspectErr != nil {
 			if err := ctx.Err(); err != nil {
 				return Candidate{}, err
+			}
+			if isRateLimited(inspectErr) {
+				if inspected == 0 {
+					return Candidate{}, fmt.Errorf("failed to inspect any candidate tags for %s: %w", repo, inspectErr)
+				}
+				return Candidate{}, fmt.Errorf("inspect %s:%s: %w", repo, sv.raw, inspectErr)
 			}
 			lastErr = inspectErr
 			continue
@@ -262,7 +411,7 @@ func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPat
 				Digest:  digest,
 				Created: created,
 			}
-			cand.NewerMajorTag = c.findNewerMajorTag(ctx, host, repoPath, tagPattern, tags, minAge, now, limit, tokens)
+			cand.NewerMajorTag = c.findNewerMajorTag(ctx, host, repoPath, tagPattern, tags, minAge, now, limit)
 			return cand, nil
 		}
 	}
@@ -273,7 +422,7 @@ func (c *Client) selectEligibleFromTags(ctx context.Context, repo, host, repoPat
 	return Candidate{}, fmt.Errorf("no tag for %s met minimum age %s", repo, minAge)
 }
 
-func (c *Client) findNewerMajorTag(ctx context.Context, host, repoPath, tagPattern string, tags []string, minAge time.Duration, now time.Time, limit int, tokens map[string]string) string {
+func (c *Client) findNewerMajorTag(ctx context.Context, host, repoPath, tagPattern string, tags []string, minAge time.Duration, now time.Time, limit int) string {
 	m := pinnedMajorRe.FindStringSubmatch(tagPattern)
 	if len(m) != 3 {
 		return ""
@@ -315,8 +464,14 @@ func (c *Client) findNewerMajorTag(ctx context.Context, host, repoPath, tagPatte
 			return ""
 		}
 		// Ignore inspection errors on this advisory check so they never fail a valid update.
-		digest, created, inspectErr := c.inspectTag(ctx, host, repoPath, sv.raw, tokens)
-		if inspectErr != nil || !validDigestRe.MatchString(digest) {
+		digest, created, inspectErr := c.inspectTag(ctx, host, repoPath, sv.raw)
+		if inspectErr != nil {
+			if isRateLimited(inspectErr) {
+				return ""
+			}
+			continue
+		}
+		if !validDigestRe.MatchString(digest) {
 			continue
 		}
 		if now.Sub(created) >= minAge {
@@ -390,16 +545,28 @@ func (c *Client) listGitHubReleaseTags(ctx context.Context, githubRepo string) (
 		base = defaultGitHubAPIBase
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=100", base, url.PathEscape(owner), url.PathEscape(name))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "podctl")
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "podctl")
 
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, err
+		resp, err = c.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if isRetryableStatus(resp.StatusCode) && attempt < c.retryLimit() {
+			delay := computeRetryDelay(attempt, resp.Header.Get("Retry-After"), c.currentTime(), c.baseDelay(), c.maxDelay())
+			drainAndClose(resp.Body)
+			if err := c.wait(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		break
 	}
 	defer func() {
 		// Ignore close error after reading the response body.
@@ -426,14 +593,14 @@ func (c *Client) listGitHubReleaseTags(ctx context.Context, githubRepo string) (
 	return tags, nil
 }
 
-func (c *Client) listTags(ctx context.Context, host, repoPath string, tokens map[string]string) ([]string, error) {
+func (c *Client) listTags(ctx context.Context, host, repoPath string) ([]string, error) {
 	scheme := c.scheme()
 	tokenKey := host + "/" + repoPath
 	nextURL := fmt.Sprintf("%s://%s/v2/%s/tags/list?n=1000", scheme, host, repoPath)
 	var allTags []string
 
 	for page := 0; page < maxTagListPages && nextURL != ""; page++ {
-		body, headers, err := c.doRegistryGET(ctx, nextURL, "application/json", tokenKey, tokens)
+		body, headers, err := c.doRegistryGET(ctx, nextURL, "application/json", tokenKey)
 		if err != nil {
 			return nil, err
 		}
@@ -530,11 +697,11 @@ type imageConfigBlob struct {
 	Created string `json:"created"`
 }
 
-func (c *Client) inspectTag(ctx context.Context, host, repoPath, tag string, tokens map[string]string) (string, time.Time, error) {
+func (c *Client) inspectTag(ctx context.Context, host, repoPath, tag string) (string, time.Time, error) {
 	scheme := c.scheme()
 	tokenKey := host + "/" + repoPath
 	manifestURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, host, repoPath, url.PathEscape(tag))
-	body, headers, err := c.doRegistryGET(ctx, manifestURL, acceptManifestHeader, tokenKey, tokens)
+	body, headers, err := c.doRegistryGET(ctx, manifestURL, acceptManifestHeader, tokenKey)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -571,7 +738,7 @@ func (c *Client) inspectTag(ctx context.Context, host, repoPath, tag string, tok
 			return "", time.Time{}, fmt.Errorf("invalid platform digest %q for %s", platDigest, tag)
 		}
 		platURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, host, repoPath, platDigest)
-		platBody, platHeaders, err := c.doRegistryGET(ctx, platURL, acceptManifestHeader, tokenKey, tokens)
+		platBody, platHeaders, err := c.doRegistryGET(ctx, platURL, acceptManifestHeader, tokenKey)
 		if err != nil {
 			return "", time.Time{}, err
 		}
@@ -594,7 +761,7 @@ func (c *Client) inspectTag(ctx context.Context, host, repoPath, tag string, tok
 	}
 
 	blobURL := fmt.Sprintf("%s://%s/v2/%s/blobs/%s", scheme, host, repoPath, targetManifest.Config.Digest)
-	blobBody, _, err := c.doRegistryGET(ctx, blobURL, "application/json", tokenKey, tokens)
+	blobBody, _, err := c.doRegistryGET(ctx, blobURL, "application/json", tokenKey)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -615,70 +782,64 @@ func (c *Client) inspectTag(ctx context.Context, host, repoPath, tag string, tok
 	return selectedDigest, created, nil
 }
 
-func (c *Client) doRegistryGET(ctx context.Context, rawURL, accept, tokenKey string, tokens map[string]string) ([]byte, http.Header, error) {
+func (c *Client) doRegistryGET(ctx context.Context, rawURL, accept, tokenKey string) ([]byte, http.Header, error) {
 	httpClient := c.httpClient()
+	refreshedAuth := false
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	if tokens != nil && tokenKey != "" {
-		if tok := tokens[tokenKey]; tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		challenge := resp.Header.Get("Www-Authenticate")
-		// Ignore drain error because the client discards the response before retry.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		// Ignore close error because the client discards the response before retry.
-		_ = resp.Body.Close()
-
-		token, tokenErr := c.fetchBearerToken(ctx, challenge)
-		if tokenErr != nil {
-			return nil, nil, fmt.Errorf("registry auth failed: %w", tokenErr)
-		}
-		if tokens != nil && tokenKey != "" {
-			tokens[tokenKey] = token
-		}
-		retryReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, nil, err
 		}
 		if accept != "" {
-			retryReq.Header.Set("Accept", accept)
+			req.Header.Set("Accept", accept)
 		}
-		retryReq.Header.Set("Authorization", "Bearer "+token)
-		resp, err = httpClient.Do(retryReq)
+		if tok := c.getToken(tokenKey); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, nil, err
 		}
-	}
 
-	defer func() {
+		if resp.StatusCode == http.StatusUnauthorized && !refreshedAuth {
+			challenge := resp.Header.Get("Www-Authenticate")
+			drainAndClose(resp.Body)
+
+			token, tokenErr := c.fetchBearerToken(ctx, challenge)
+			if tokenErr != nil {
+				return nil, nil, fmt.Errorf("registry auth failed: %w", tokenErr)
+			}
+			c.setToken(tokenKey, token)
+			refreshedAuth = true
+			attempt--
+			continue
+		}
+
+		if isRetryableStatus(resp.StatusCode) && attempt < c.retryLimit() {
+			delay := computeRetryDelay(attempt, resp.Header.Get("Retry-After"), c.currentTime(), c.baseDelay(), c.maxDelay())
+			drainAndClose(resp.Body)
+			if err := c.wait(ctx, delay); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			statusCode := resp.StatusCode
+			drainAndClose(resp.Body)
+			return nil, nil, &registryStatusError{url: rawURL, statusCode: statusCode}
+		}
+
+		body, err := readBodyLimited(resp.Body, maxResponseBytes)
 		// Ignore close error after reading the full response body.
 		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Ignore drain error because the client returns the HTTP status error.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, nil, fmt.Errorf("registry GET %s returned status %d", rawURL, resp.StatusCode)
+		if err != nil {
+			return nil, nil, err
+		}
+		return body, resp.Header, nil
 	}
-	body, err := readBodyLimited(resp.Body, maxResponseBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	return body, resp.Header, nil
 }
 
 func (c *Client) fetchBearerToken(ctx context.Context, challenge string) (string, error) {
@@ -707,13 +868,26 @@ func (c *Client) fetchBearerToken(ctx context.Context, challenge string) (string
 	}
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", err
+	tokenURL := u.String()
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err = c.httpClient().Do(req)
+		if err != nil {
+			return "", err
+		}
+		if isRetryableStatus(resp.StatusCode) && attempt < c.retryLimit() {
+			delay := computeRetryDelay(attempt, resp.Header.Get("Retry-After"), c.currentTime(), c.baseDelay(), c.maxDelay())
+			drainAndClose(resp.Body)
+			if err := c.wait(ctx, delay); err != nil {
+				return "", err
+			}
+			continue
+		}
+		break
 	}
 	defer func() {
 		// Ignore close error after reading the auth token response.

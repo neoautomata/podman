@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/podctl/podctl/internal/config"
@@ -56,6 +57,56 @@ type Updater struct {
 	ModuleSelector gomod.Selector
 	Now            func() time.Time
 	Out            io.Writer
+
+	cacheMu    sync.Mutex
+	imageCache map[imageCacheKey]oci.Candidate
+}
+
+type imageCacheKey struct {
+	repo       string
+	githubRepo string
+	tagPattern string
+	minAge     time.Duration
+}
+
+func (u *Updater) selectImage(ctx context.Context, repo, githubRepo, tagPattern string, minAge time.Duration, now time.Time) (oci.Candidate, error) {
+	key := imageCacheKey{
+		repo:       repo,
+		githubRepo: githubRepo,
+		tagPattern: tagPattern,
+		minAge:     minAge,
+	}
+	u.cacheMu.Lock()
+	if cand, ok := u.imageCache[key]; ok {
+		u.cacheMu.Unlock()
+		return cand, nil
+	}
+	u.cacheMu.Unlock()
+
+	var (
+		cand oci.Candidate
+		err  error
+	)
+	if githubRepo != "" {
+		if rs, ok := u.Selector.(oci.ReleaseSelector); ok {
+			cand, err = rs.SelectEligibleWithGitHubReleases(ctx, repo, githubRepo, tagPattern, minAge, now)
+		} else {
+			cand, err = u.Selector.SelectEligible(ctx, repo, tagPattern, minAge, now)
+		}
+	} else {
+		cand, err = u.Selector.SelectEligible(ctx, repo, tagPattern, minAge, now)
+	}
+	if err != nil {
+		return oci.Candidate{}, err
+	}
+
+	u.cacheMu.Lock()
+	if u.imageCache == nil {
+		u.imageCache = make(map[imageCacheKey]oci.Candidate)
+	}
+	u.imageCache[key] = cand
+	u.cacheMu.Unlock()
+	return cand, nil
 }
 
 // New returns an Updater with default clock and Go module proxy client.
@@ -180,19 +231,7 @@ func (u *Updater) updateOneImage(
 		return res, false, err
 	}
 
-	var (
-		cand oci.Candidate
-		err  error
-	)
-	if img.GitHubRepo != "" {
-		if rs, ok := u.Selector.(oci.ReleaseSelector); ok {
-			cand, err = rs.SelectEligibleWithGitHubReleases(ctx, img.Repo, img.GitHubRepo, img.TagPattern, minAge, now)
-		} else {
-			cand, err = u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
-		}
-	} else {
-		cand, err = u.Selector.SelectEligible(ctx, img.Repo, img.TagPattern, minAge, now)
-	}
+	cand, err := u.selectImage(ctx, img.Repo, img.GitHubRepo, img.TagPattern, minAge, now)
 	if err != nil {
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
@@ -301,7 +340,7 @@ func (u *Updater) updateOneBuild(
 	var digestParts []string
 
 	if build.BaseImage != nil {
-		cand, err := u.Selector.SelectEligible(ctx, build.BaseImage.Repo, build.BaseImage.TagPattern, minAge, now)
+		cand, err := u.selectImage(ctx, build.BaseImage.Repo, "", build.BaseImage.TagPattern, minAge, now)
 		if err != nil {
 			res.Action = "error"
 			res.ErrorDetail = err.Error()

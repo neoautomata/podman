@@ -354,7 +354,7 @@ func TestListTagsUnquotedNextRelPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
-	tags, err := c.listTags(context.Background(), u.Host, "org/app", make(map[string]string))
+	tags, err := c.listTags(context.Background(), u.Host, "org/app")
 	if err != nil {
 		t.Fatalf("listTags failed: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestListTagsRejectsTooManyPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
-	if _, err := c.listTags(context.Background(), u.Host, "org/app", make(map[string]string)); err == nil {
+	if _, err := c.listTags(context.Background(), u.Host, "org/app"); err == nil {
 		t.Fatal("expected error when tags list exceeds maxTagListPages")
 	}
 }
@@ -425,10 +425,10 @@ func TestInspectTagRejectsInvalidDigests(t *testing.T) {
 		TargetArch: "amd64",
 	}
 
-	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v1.0.0", nil); err == nil {
+	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v1.0.0"); err == nil {
 		t.Fatal("expected error for invalid platform digest")
 	}
-	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v2.0.0", nil); err == nil {
+	if _, _, err := c.inspectTag(context.Background(), u.Host, "org/app", "v2.0.0"); err == nil {
 		t.Fatal("expected error for invalid config digest")
 	}
 	if badPathCalled.Load() {
@@ -713,5 +713,250 @@ func TestClientSelectEligibleWithGitHubReleases(t *testing.T) {
 
 	if _, err := c.SelectEligibleWithGitHubReleases(context.Background(), host+"/immich-app/immich-server", "badrepo", `^v4\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now); err == nil {
 		t.Fatal("expected error for invalid githubRepo")
+	}
+}
+
+func TestParseRetryAfterAndComputeRetryDelay(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		header     string
+		wantDelay  time.Duration
+		wantParsed bool
+	}{
+		{name: "empty", header: "", wantDelay: 0, wantParsed: false},
+		{name: "seconds", header: "5", wantDelay: 5 * time.Second, wantParsed: true},
+		{name: "zero_seconds", header: "0", wantDelay: 0, wantParsed: true},
+		{name: "negative_seconds", header: "-3", wantDelay: 0, wantParsed: false},
+		{name: "http_date_future", header: "Tue, 29 Dec 2026 12:00:12 GMT", wantDelay: 12 * time.Second, wantParsed: true},
+		{name: "http_date_past", header: "Tue, 29 Dec 2026 11:59:50 GMT", wantDelay: 0, wantParsed: true},
+		{name: "invalid", header: "not-a-delay", wantDelay: 0, wantParsed: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tc.header, now)
+			if ok != tc.wantParsed || got != tc.wantDelay {
+				t.Fatalf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.header, got, ok, tc.wantDelay, tc.wantParsed)
+			}
+		})
+	}
+
+	base := 2 * time.Second
+	maxDelay := 30 * time.Second
+	if d := computeRetryDelay(0, "7", now, base, maxDelay); d != 7*time.Second {
+		t.Fatalf("expected Retry-After 7s, got %v", d)
+	}
+	if d := computeRetryDelay(0, "120", now, base, maxDelay); d != maxDelay {
+		t.Fatalf("expected Retry-After capped at %v, got %v", maxDelay, d)
+	}
+	if d := computeRetryDelay(0, "0", now, base, maxDelay); d != base {
+		t.Fatalf("expected zero Retry-After to use base %v, got %v", base, d)
+	}
+	if d := computeRetryDelay(0, "", now, base, maxDelay); d != 2*time.Second {
+		t.Fatalf("expected attempt 0 backoff 2s, got %v", d)
+	}
+	if d := computeRetryDelay(2, "", now, base, maxDelay); d != 8*time.Second {
+		t.Fatalf("expected attempt 2 backoff 8s, got %v", d)
+	}
+	if d := computeRetryDelay(6, "", now, base, maxDelay); d != maxDelay {
+		t.Fatalf("expected large attempt backoff capped at %v, got %v", maxDelay, d)
+	}
+}
+
+func TestClientRetriesRateLimitedRequests(t *testing.T) {
+	const (
+		digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		cfg    = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	var ghHits, tokenHits, blobHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/immich-app/immich/releases":
+			if ghHits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			writeResponse(t, w, `[{"tag_name":"v4.0.1","draft":false}]`)
+		case "/token":
+			if tokenHits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			writeResponse(t, w, `{"token":"tok-1"}`)
+		case "/v2/immich-app/immich-server/manifests/v4.0.1":
+			if r.Header.Get("Authorization") != "Bearer tok-1" {
+				w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry",scope="repository:immich-app/immich-server:pull"`, srv.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", digest)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg)
+		case "/v2/immich-app/immich-server/blobs/" + cfg:
+			if blobHits.Add(1) <= 2 {
+				w.Header().Set("Retry-After", "4")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			writeResponse(t, w, `{"created":"2026-12-20T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var delays []time.Duration
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{
+		HTTPClient:     srv.Client(),
+		Scheme:         "http",
+		GitHubAPIBase:  srv.URL,
+		maxRetries:     3,
+		baseRetryDelay: time.Second,
+		maxRetryDelay:  10 * time.Second,
+		sleep: func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
+			return nil
+		},
+		now: func() time.Time { return now },
+	}
+
+	cand, err := c.SelectEligibleWithGitHubReleases(context.Background(), host+"/immich-app/immich-server", "immich-app/immich", `^v4\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now)
+	if err != nil {
+		t.Fatalf("SelectEligibleWithGitHubReleases failed: %v", err)
+	}
+	if cand.Tag != "v4.0.1" || cand.Digest != digest {
+		t.Fatalf("unexpected candidate: %+v", cand)
+	}
+	if got := blobHits.Load(); got != 3 {
+		t.Fatalf("expected 3 blob attempts, got %d", got)
+	}
+	if len(delays) != 4 {
+		t.Fatalf("expected 4 backoff sleeps (1 github + 1 token + 2 blob), got %v", delays)
+	}
+	if delays[0] != 3*time.Second || delays[1] != time.Second || delays[2] != 4*time.Second || delays[3] != 4*time.Second {
+		t.Fatalf("unexpected retry delays: %v", delays)
+	}
+}
+
+func TestClientStopsInspectingOnPersistentRateLimit(t *testing.T) {
+	const (
+		digest1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		digest2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		cfg1    = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+		cfg2    = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	)
+
+	var v400ManifestHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/immich-app/immich-server/tags/list":
+			writeResponse(t, w, `{"tags":["v4.0.1","v4.0.0"]}`)
+		case "/v2/immich-app/immich-server/manifests/v4.0.1":
+			w.Header().Set("Docker-Content-Digest", digest1)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg1)
+		case "/v2/immich-app/immich-server/manifests/v4.0.0":
+			v400ManifestHits.Add(1)
+			w.Header().Set("Docker-Content-Digest", digest2)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg2)
+		case "/v2/immich-app/immich-server/blobs/" + cfg1:
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{
+		HTTPClient: srv.Client(),
+		Scheme:     "http",
+		maxRetries: 2,
+		sleep:      func(context.Context, time.Duration) error { return nil },
+	}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	_, err := c.SelectEligible(context.Background(), host+"/immich-app/immich-server", `^v4\.[0-9]+\.[0-9]+$`, 7*24*time.Hour, now)
+	if err == nil || !strings.Contains(err.Error(), "status 429") {
+		t.Fatalf("expected status 429 error, got %v", err)
+	}
+	if got := v400ManifestHits.Load(); got != 0 {
+		t.Fatalf("expected loop to stop after persistent 429, but v4.0.0 was requested %d times", got)
+	}
+}
+
+func TestClientRetryHonorsContextCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{
+		HTTPClient: srv.Client(),
+		Scheme:     "http",
+		maxRetries: 3,
+		sleep: func(ctx context.Context, _ time.Duration) error {
+			cancel()
+			return ctx.Err()
+		},
+	}
+
+	_, err := c.SelectEligible(ctx, host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, time.Hour, time.Now())
+	if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("expected context canceled error, got %v", err)
+	}
+}
+
+func TestClientReusesCachedBearerTokenAcrossCalls(t *testing.T) {
+	const (
+		digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		cfg    = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	)
+
+	var tokenHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokenHits.Add(1)
+			writeResponse(t, w, `{"token":"cached-tok"}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer cached-tok" {
+			w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry",scope="repository:org/app:pull"`, srv.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/org/app/tags/list":
+			writeResponse(t, w, `{"tags":["v1.0.0"]}`)
+		case "/v2/org/app/manifests/v1.0.0":
+			w.Header().Set("Docker-Content-Digest", digest)
+			writeResponsef(t, w, `{"config":{"digest":"%s"}}`, cfg)
+		case "/v2/org/app/blobs/" + cfg:
+			writeResponse(t, w, `{"created":"2026-12-01T00:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 2; i++ {
+		if _, err := c.SelectEligible(context.Background(), host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, 24*time.Hour, now); err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
+	}
+	if got := tokenHits.Load(); got != 1 {
+		t.Fatalf("expected 1 bearer token fetch across 2 calls, got %d", got)
 	}
 }
