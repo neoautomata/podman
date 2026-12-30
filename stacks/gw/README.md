@@ -54,6 +54,11 @@ On `auth.{$SITE_DOMAIN}`, `templates/Caddyfile.tmpl` validates `redirect_url` an
 Escaping literal dots in `site_domain` prevents lookalike domains from matching the open-redirect regex.
 `post_auth_redirect` is a host-only `HttpOnly; Secure; SameSite=Lax` cookie (`Max-Age=300`) with no `Domain` attribute.
 
+> [!IMPORTANT]
+> `gw-ts.container` advertises `tag:gw`.
+> Allow `tag:gw` to reach each installed backend stack's upstream ports in your Tailscale ACL policy (see each stack's `README.md` for exact ports).
+> Allow authorized tailnet peers to reach `tag:gw:80`, `tag:gw:443`, and `tag:gw:53` (if using `gw-dns` for split DNS).
+
 ## Deployment and Updates
 
 Stage users, host variables, secrets, and units first:

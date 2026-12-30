@@ -32,8 +32,9 @@ Store the host adapter path (for example `/dev/serial/by-id/usb-...`) when `podc
 | `z2m.{$SITE_DOMAIN}`  | Google auth (`google_auth_admin`) | Google auth (`google_auth_admin`) | None (Caddy `google_auth_admin` only) |
 
 > [!IMPORTANT]
-> `iot-ts.container` advertises `tag:iot`.
+> `iot-ts.container.tmpl` advertises `tag:iot`.
 > Restrict `tag:iot:8085` strictly to `tag:gw` in your Tailscale ACL policy so tailnet peers cannot reach the unauthenticated Zigbee2MQTT web frontend directly.
+> Allow `tag:gw` to reach `tag:iot:9001` for `mqtt.{$SITE_DOMAIN}` WebSocket traffic, and restrict `tag:iot:1883` to authorized tailnet MQTT clients.
 
 ## Deployment and Mosquitto Passwords
 
