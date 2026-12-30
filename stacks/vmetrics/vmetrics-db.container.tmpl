@@ -17,13 +17,12 @@ DropCapability=ALL
 
 # Storage
 Volume=vmetrics-metrics-data.volume:/storage:Z
-# Host-only scrape configuration outside this public repository.
-Volume={{.Home}}/config/scrape-config.yaml:/scrape.yaml:ro,Z
+Volume={{.Home}}/config/scrape:/etc/scrape:ro,Z
 Volume={{.Home}}/config/ts-resolv.conf:/etc/resolv.conf:ro,Z
 
 # Arguments
 Exec=\
-  -promscrape.config=/scrape.yaml \
+  -promscrape.config=/etc/scrape/scrape.yml \
   -storageDataPath=/storage \
   -httpListenAddr=[::]:8428 \
   -selfScrapeInterval=1m \

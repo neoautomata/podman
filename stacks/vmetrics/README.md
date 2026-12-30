@@ -47,7 +47,18 @@ This stack runs VictoriaMetrics, an internet-isolated VictoriaLogs server, `vmal
 To alert from a secondary VPS when the primary host stops responding, add a `webhook_configs` URL under the `watchdog` receiver in `templates/alertmanager.yml.tmpl`.
 Point that URL to a self-hosted Healthchecks or Uptime Kuma push endpoint on the VPS.
 
-## Host Variables, Secrets, and Host-Only Files
+## Scrape Configuration Management
+
+`vmetrics-db` loads `/home/vmetrics/config/scrape/scrape.yml` (managed by this repository).
+That file defines internal scrape jobs (`vmetrics-logs`, `vmetrics-alert`, `vmetrics-alertmanager`, `vmetrics-karma`, `vmetrics-kthxbye`, and `grafana`) and imports two modular directories via `scrape_config_files`:
+
+- `drops/*.yml`: Managed by `[drop_slots.scrape]` (`render = false`). Any stack can drop scrape jobs into `vmetrics` using `[[drops]]` with `slot = "scrape"`. `podctl apply` checks the config with `victoria-metrics-prod -promscrape.config.dryRun` and reloads `vmetrics-db` via `POST /-/reload`.
+- `custom/*.yml`: Unmanaged host-local directory for private scrape targets (such as `node_exporter` hosts) outside this repository. Place `.yml` files owned by `vmetrics:vmetrics` here and reload `vmetrics-db` (`podctl exec vmetrics vmetrics-db wget -qO- --post-data= http://127.0.0.1:8428/-/reload`).
+
+> [!NOTE]
+> Files inside `drops/*.yml` and `custom/*.yml` must contain a top-level YAML list of jobs (`- job_name: ...`) without a `scrape_configs:` wrapper.
+
+## Host Variables and Secrets
 
 `podctl apply vmetrics` prompts for:
 
@@ -55,10 +66,6 @@ Point that URL to a self-hosted Healthchecks or Uptime Kuma push endpoint on the
 - `site_domain` (host variable in `/etc/podctl/vars.toml`): Primary site domain used for `vmalert` and Alertmanager external URLs.
 - `tailnet_domain` (host variable in `/etc/podctl/vars.toml`): Tailscale MagicDNS suffix used to reach `notify.<tailnet_domain>:8082`.
 - `vmetrics_ts_authkey` (Podman secret): Tailscale auth key for `vmetrics`.
-
-Place one private file outside this repository before starting `vmetrics`:
-
-- `/home/vmetrics/config/scrape-config.yaml` (`0644`, owned by `vmetrics:vmetrics`): Prometheus scrape configuration mounted read-only at `/scrape.yaml` inside `vmetrics-db`.
 
 ## Authentication and Network Isolation
 
@@ -94,20 +101,15 @@ ACL intent:
 
 ## Deployment
 
-Apply `gw` and `notify` first.
-Stage `vmetrics` before starting it so you can place `scrape-config.yaml` and prepare volume data:
+Apply `gw` and `notify` first, then apply `vmetrics`:
 
 ```bash
-sudo podctl apply --no-start vmetrics
+podctl apply vmetrics
 ```
 
-`podctl` prompts for `vmetrics_ts_authkey`, `gw_tailscale_ip`, `site_domain`, and `tailnet_domain`, creates user `vmetrics`, and installs units and `gw` drops.
+`podctl` prompts for `vmetrics_ts_authkey`, `gw_tailscale_ip`, `site_domain`, and `tailnet_domain`, creates user `vmetrics`, installs units, alert rules, scrape config, and `gw` drops, and starts the stack.
 
-Copy `/home/vmetrics/config/scrape-config.yaml` with `vmetrics:vmetrics` ownership, then start the stack:
-
-```bash
-sudo podctl apply vmetrics
-```
+Add any private host scrape jobs (such as `node_exporter` targets) under `/home/vmetrics/config/scrape/custom/*.yml` owned by `vmetrics:vmetrics`, then reload `vmetrics-db`.
 
 ## Updates
 

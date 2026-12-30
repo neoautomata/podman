@@ -94,6 +94,27 @@ on_change = "restart"
 render = false
 
 [[templates]]
+src = "templates/.keep"
+dest = "config/scrape/drops/.keep"
+mode = "0644"
+on_change = "none"
+render = false
+
+[[templates]]
+src = "templates/.keep"
+dest = "config/scrape/custom/.keep"
+mode = "0644"
+on_change = "none"
+render = false
+
+[[templates]]
+src = "templates/scrape.yml"
+dest = "config/scrape/scrape.yml"
+mode = "0644"
+on_change = "restart"
+render = false
+
+[[templates]]
 src = "templates/serve.json"
 dest = "config/serve.json"
 mode = "0644"
@@ -112,6 +133,13 @@ file_mode = "0644"
 render = false
 validate_cmd = ["podman", "exec", "vmetrics-alert", "/vmalert-prod", "-rule=/etc/alerts/drops/*.yml", "-rule=/etc/alerts/templates/*.yml", "-rule=/etc/alerts/custom/*.yml", "-dryRun"]
 reload_cmd = ["podman", "exec", "vmetrics-alert", "wget", "-qO-", "--post-data=", "http://127.0.0.1:8880/-/reload"]
+
+[drop_slots.scrape]
+dir = "config/scrape/drops"
+file_mode = "0644"
+render = false
+validate_cmd = ["podman", "exec", "vmetrics-db", "/victoria-metrics-prod", "-promscrape.config=/etc/scrape/scrape.yml", "-promscrape.config.dryRun"]
+reload_cmd = ["podman", "exec", "vmetrics-db", "wget", "-qO-", "--post-data=", "http://127.0.0.1:8428/-/reload"]
 
 [[drops]]
 target_stack = "gw"

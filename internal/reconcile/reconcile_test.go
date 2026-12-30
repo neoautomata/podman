@@ -846,7 +846,7 @@ func TestApplyRealGWAndVWStacks(t *testing.T) {
 		t.Fatalf("unexpected vw portal-links drop:\n%s\nerr=%v", string(vwLinksDrop), err)
 	}
 	vmDBUnit, err := os.ReadFile(filepath.Join(homes, "vmetrics", ".config", "containers", "systemd", "vmetrics-db.container"))
-	if err != nil || !strings.Contains(string(vmDBUnit), "Volume="+filepath.Join(homes, "vmetrics", "config", "scrape-config.yaml")+":/scrape.yaml:ro,Z") {
+	if err != nil || !strings.Contains(string(vmDBUnit), "Volume="+filepath.Join(homes, "vmetrics", "config", "scrape")+":/etc/scrape:ro,Z") {
 		t.Fatalf("unexpected vmetrics-db.container:\n%s\nerr=%v", string(vmDBUnit), err)
 	}
 	vmDrop, err := os.ReadFile(filepath.Join(homes, "gw", "config", "services", "vmetrics.caddy"))
