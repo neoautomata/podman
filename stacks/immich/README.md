@@ -31,12 +31,15 @@ Because `@external` requires a client certificate or `google_auth`, `gw` blocks 
 
 ### Mobile App Client Certificate Setup
 
-The Immich Android and iOS apps support mutual TLS via an in-app `.p12` or `.pfx` bundle:
+The Immich mobile app supports mutual TLS using a `.p12` or `.pfx` client certificate bundle.
+On Android, the app selects the certificate from the Android system credential store.
 
-1. Issue a client certificate signed by the `gw` private CA with `CN=immich.<site_domain>` and export it as a password-protected `.p12` bundle.
+1. Issue a client certificate signed by the `gw` private CA with `CN=immich.<site_domain>`.
+1. Export the certificate and key as a password-protected `.p12` bundle.
 1. Transfer the `.p12` file to the mobile device.
-1. Open the Immich app and go to **Settings -> Advanced -> SSL Client Certificate**.
-1. Import the `.p12` file and enter its password.
+1. On Android, install the `.p12` file into the system user credentials.
+1. Open **Settings -> Advanced -> SSL Client Certificate** in the Immich app.
+1. Select the installed certificate on Android, or import the `.p12` file on iOS.
 
 ## Host Media Storage (`data_dir`)
 
