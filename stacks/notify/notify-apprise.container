@@ -12,6 +12,8 @@ Pull=missing
 Pod=notify.pod
 
 # Security and capabilities
+# Run as non-root www-data (33:33) so apprise-api skips useradd and /etc/shadow writes.
+User=33:33
 NoNewPrivileges=true
 DropCapability=ALL
 
