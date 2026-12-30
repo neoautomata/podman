@@ -18,6 +18,7 @@ DropCapability=ALL
 # Storage
 Volume=vmetrics-alertmanager-data.volume:/alertmanager:Z
 Volume={{.Home}}/config/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro,Z
+Volume={{.Home}}/config/ts-resolv.conf:/etc/resolv.conf:ro,Z
 
 # Arguments
 Exec=\

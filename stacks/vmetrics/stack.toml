@@ -99,6 +99,13 @@ dest = "config/serve.json"
 mode = "0644"
 on_change = "restart"
 
+[[templates]]
+src = "templates/ts-resolv.conf"
+dest = "config/ts-resolv.conf"
+mode = "0644"
+on_change = "restart"
+render = false
+
 [drop_slots.alerts]
 dir = "config/alerts/drops"
 file_mode = "0644"

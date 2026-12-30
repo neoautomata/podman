@@ -8,6 +8,7 @@ This stack runs VictoriaMetrics, an internet-isolated VictoriaLogs server, `vmal
 - `vmetrics.pod`: Shared pod namespace for `vmetrics-ts`, `vmetrics-db`, `vmetrics-alert`, `vmetrics-alertmanager`, `vmetrics-karma`, `vmetrics-kthxbye`, and `vmetrics-grafana`, attached to `podman` and `vmetrics-internal.network` (`10.89.105.2`).
 - `vmetrics-ts.container.tmpl`: Tailscale sidecar (`TS_HOSTNAME=vmetrics`, health check on `127.0.0.1:8080`). It forwards Tailscale TCP port `9428` to `vmetrics-logs` using `TS_SERVE_CONFIG=/config/serve.json`.
 - `templates/serve.json`: Tailscale Serve TCP forwarding config rendered to `~vmetrics/config/serve.json`.
+- `templates/ts-resolv.conf`: Tailscale MagicDNS resolver (`nameserver 100.100.100.100`) mounted at `/etc/resolv.conf` inside `vmetrics-db` and `vmetrics-alertmanager` so they resolve `*.<tailnet_domain>` names without affecting `vmetrics-ts` bootstrap DNS.
 - `vmetrics-db.container.tmpl`: VictoriaMetrics server (`docker.io/victoriametrics/victoria-metrics:latest`, port `8428`, 10-year retention).
 - `vmetrics-logs.container`: VictoriaLogs server (`docker.io/victoriametrics/victoria-logs:latest`, `10.89.105.10`, port `9428`, 31-day retention) attached only to `vmetrics-internal.network`. Point Grafana's VictoriaLogs datasource to `http://10.89.105.10:9428`.
 - `vmetrics-alert.container.tmpl`: `vmalert` alerting engine (`docker.io/victoriametrics/vmalert:latest`, port `8880`). It loads rules from `~vmetrics/config/alerts/{drops,templates,custom}/*.yml` and sends firing alerts to Alertmanager (`http://127.0.0.1:9093`).
