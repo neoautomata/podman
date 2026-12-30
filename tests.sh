@@ -722,6 +722,46 @@ with open(dst, "w", encoding="utf-8") as fh:
       fail "caddy validate failed on base gw Caddyfile"
     fi
 
+    # Verify google_portal blocks Google accounts that do not receive authp/user.
+    adapted_json="$caddy_dir/caddy-adapted.json"
+    if ! ADMIN_EMAIL="admin@example.test" \
+      BASE_DOMAIN="example.test" \
+      SITE_DOMAIN="home.example.test" \
+      TAILNET_DOMAIN="tail0000.ts.net" \
+      PARENT_EMAILS_REGEX='^parent@example\.test$' \
+      KID_EMAILS_REGEX='^kid@example\.test$' \
+      TRUSTED_PROXIES="100.64.0.0/10 192.168.1.0/24" \
+      LOCAL_IP_CIDRS="192.168.1.0/24 10.0.0.0/8" \
+      REMOTE_IP_CIDRS="100.64.0.0/10" \
+      CLOUDFLARE_API_TOKEN="$dummy_cf_token" \
+      GOOGLE_CLIENT_ID="google-test-id" \
+      GOOGLE_CLIENT_SECRET="google-test-secret" \
+      JWT_SHARED_KEY="$dummy_jwt_key" \
+      caddy adapt --config "$caddy_dir/Caddyfile" --adapter caddyfile >"$adapted_json" 2>"$caddy_log"; then
+      cat "$caddy_log" >&2
+      fail "caddy adapt failed on base gw Caddyfile"
+    fi
+    python3 - "$adapted_json" <<'PY' || fail "google_portal missing default-deny block transform"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = json.load(fh)
+portals = doc["apps"]["security"]["config"]["authentication_portals"]
+gp = next(p for p in portals if p["name"] == "google_portal")
+transforms = gp["user_transformer_configs"]
+block_idx = [
+    i for i, t in enumerate(transforms)
+    if t.get("matchers") == ["no match role authp/user"] and t.get("actions") == ["block"]
+]
+if not block_idx:
+    raise SystemExit("missing no-match-role authp/user block transform")
+role_grant_indices = [
+    i for i, t in enumerate(transforms)
+    if "action add role authp/user" in t.get("actions", [])
+]
+if not role_grant_indices or block_idx[0] <= max(role_grant_indices):
+    raise SystemExit("block transform must appear after all authp/user grant transforms")
+PY
+
     # Validate with vw, pm, iot route, portal-link, and sample http-service drops installed.
     for tmpl_pair in \
       "$REPO_DIR/stacks/vw/drops/vw.caddy.tmpl:$caddy_dir/services/vw.caddy" \

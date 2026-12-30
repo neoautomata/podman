@@ -47,12 +47,15 @@ Plaintext HTTP routes must redirect to HTTPS on Tailscale and the internet.
 - `google_auth_parent`: Allows `authp/admin` and `authp/parent`.
 - `google_auth_admin`: Allows `authp/admin` only.
 
+`google_portal` grants `authp/user` only to accounts matching `ADMIN_EMAIL`, `PARENT_EMAILS_REGEX`, or `KID_EMAILS_REGEX`.
+A final `transform user` rule (`no match role authp/user` with `block`) rejects every other Google account before issuing a portal token.
+
 Built-in `gw` sub-domains use these access rules:
 
-| Sub-domain            | Portal Link Role  | Allowed Roles (Caddy Policy) | Local (LAN)   | Tailscale     | Internet                    |
-| --------------------- | ----------------- | ---------------------------- | ------------- | ------------- | --------------------------- |
-| `auth.{$SITE_DOMAIN}` | Built-in portal   | All Google OAuth users       | Google portal | Google portal | Google portal               |
-| `gw.{$SITE_DOMAIN}`   | All authenticated | `google_auth` (all users)    | None          | None          | Google auth (`google_auth`) |
+| Sub-domain            | Portal Link Role  | Allowed Roles (Caddy Policy)                                              | Local (LAN)   | Tailscale     | Internet                    |
+| --------------------- | ----------------- | ------------------------------------------------------------------------- | ------------- | ------------- | --------------------------- |
+| `auth.{$SITE_DOMAIN}` | Built-in portal   | `ADMIN_EMAIL`, `PARENT_EMAILS_REGEX`, `KID_EMAILS_REGEX` (others blocked) | Google portal | Google portal | Google portal               |
+| `gw.{$SITE_DOMAIN}`   | All authenticated | `google_auth` (all users)                                                 | None          | None          | Google auth (`google_auth`) |
 
 On `auth.{$SITE_DOMAIN}`, `templates/Caddyfile.tmpl` validates `redirect_url` and the `post_auth_redirect` cookie with `{{replace .HostVars.site_domain "." "\\."}}`.
 Escaping literal dots in `site_domain` prevents lookalike domains from matching the open-redirect regex.

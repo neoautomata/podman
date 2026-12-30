@@ -212,11 +212,15 @@ func TestUpdaterPullTagRestartAndRollback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir1, "vw-vw.service.state")); err == nil {
 		t.Fatal("state file must not be written when pull fails")
 	}
+	if strings.Contains(buf.String(), "[INFO] Restarting") {
+		t.Fatalf("unexpected restart log on pull failure: %q", buf.String())
+	}
 
 	// 2. Restart failure rolls back to prev-id and does not write failed state.
 	stateDir2 := t.TempDir()
 	r2 := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", restartFailOnce: true, serviceActive: true}
-	u2 := New(r2, sel, &buf)
+	var buf2 bytes.Buffer
+	u2 := New(r2, sel, &buf2)
 	rbResults, err := u2.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &sevenDays, StateDir: stateDir2})
 	if err == nil {
 		t.Fatal("expected error on restart failure")
@@ -233,14 +237,24 @@ func TestUpdaterPullTagRestartAndRollback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir2, "vw-vw.service.state")); err == nil {
 		t.Fatal("state file must not be written after rollback")
 	}
+	if !strings.Contains(buf2.String(), "[INFO] Restarting vw/vw-vw.service\n") {
+		t.Fatalf("expected initial restart log, got %q", buf2.String())
+	}
+	if !strings.Contains(buf2.String(), "[INFO] Restarting vw/vw-vw.service with previous image\n") {
+		t.Fatalf("expected rollback restart log, got %q", buf2.String())
+	}
 
 	// 3. Successful update + idempotent rerun.
 	stateDir3 := t.TempDir()
 	r3 := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
-	u3 := New(r3, sel, &buf)
+	var buf3 bytes.Buffer
+	u3 := New(r3, sel, &buf3)
 	results, err := u3.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &sevenDays, StateDir: stateDir3})
 	if err != nil || len(results) != 1 || results[0].Action != "updated" {
 		t.Fatalf("update failed: results=%+v err=%v", results, err)
+	}
+	if !strings.Contains(buf3.String(), "[INFO] Restarting vw/vw-vw.service\n") {
+		t.Fatalf("expected restart log on update, got %q", buf3.String())
 	}
 
 	results2, err := u3.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &sevenDays, StateDir: stateDir3})

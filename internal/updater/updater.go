@@ -647,6 +647,7 @@ func (u *Updater) restartServiceOrRollback(
 			res.ErrorDetail = joined.Error()
 			return false, res, joined
 		}
+		u.logf("[INFO] Restarting %s/%s with previous image\n", stackName, service)
 		if _, rbRestartErr := u.Runner.RunAsUser(rbCtx, user, execx.RunOptions{}, "systemctl", restartArgs...); rbRestartErr != nil {
 			u.logf("[ERROR] Rollback restart failed for %s/%s: %v\n", stackName, service, rbRestartErr)
 			rbErr := fmt.Errorf("rollback restart %s: %w", service, rbRestartErr)

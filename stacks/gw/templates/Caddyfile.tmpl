@@ -41,6 +41,12 @@
 				action add role authp/kid
 			}
 
+			# Block Google accounts that do not match any configured user rule.
+			transform user {
+				no match role authp/user
+				block
+			}
+
 			ui {
 				auto_redirect_url redirect_url
 				links {
