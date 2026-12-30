@@ -91,13 +91,6 @@ sudo podctl apply brd
 sudo podctl status brd
 ```
 
-> [!NOTE]
-> If `brd-data.volume` ran previously without `UserNS=keep-id`, reset its ownership to `brd:brd` (`0:0` in `podman unshare`) once before starting `brd`:
->
-> ```bash
-> sudo runuser -u brd -- podman unshare chown -R 0:0 "$(sudo runuser -u brd -- podman volume inspect brd-data --format '{{.Mountpoint}}')"
-> ```
-
 ## Updating `brd`
 
 Pull and rebuild immediately when new commits exist in `brd`:

@@ -17,6 +17,7 @@ DropCapability=ALL
 
 # Arguments
 Exec=\
+  -listen=127.0.0.1:8082 \
   -alertmanager.uri=http://127.0.0.1:9093 \
   -interval=1m \
   -extend-if-expiring-in=6m \
