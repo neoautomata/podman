@@ -343,6 +343,7 @@ func TestUpdateStackSourceBuild(t *testing.T) {
 	// Second run on the same commit is up-to-date.
 	res2, err := upd.UpdateStack(context.Background(), st, user, Options{
 		StateDir: stateDir,
+		Force:    true,
 		HostVars: map[string]string{"phone_mon_repo": srcRepo},
 	})
 	if err != nil {
@@ -814,6 +815,7 @@ func TestUpdateStackSourceBuildSubtreeVersions(t *testing.T) {
 	// Second run on unchanged subtree_versions is up-to-date.
 	res2, err := upd.UpdateStack(context.Background(), st, user, Options{
 		StateDir: stateDir,
+		Force:    true,
 		HostVars: map[string]string{"phone_mon_repo": srcRepo},
 	})
 	if err != nil {
@@ -833,6 +835,7 @@ func TestUpdateStackSourceBuildSubtreeVersions(t *testing.T) {
 
 	res3, err := upd.UpdateStack(context.Background(), st, user, Options{
 		StateDir: stateDir,
+		Force:    true,
 		HostVars: map[string]string{"phone_mon_repo": srcRepo},
 	})
 	if err != nil {

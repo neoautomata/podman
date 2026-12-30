@@ -479,7 +479,7 @@ _podctl_completions() {
         return 0
       fi
       if [[ "$cur" == -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -W "--min-age-days --pull-timeout --build-timeout --help" -- "$cur")
+        mapfile -t COMPREPLY < <(compgen -W "--min-age-days --pull-timeout --build-timeout --force --help" -- "$cur")
         return 0
       fi
       if [[ ${#pos[@]} -eq 0 ]]; then

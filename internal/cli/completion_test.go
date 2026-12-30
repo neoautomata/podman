@@ -24,7 +24,7 @@ func TestCompletionBashCommand(t *testing.T) {
 		"_podctl_complete_dynamic()",
 		"complete -F _podctl_completions podctl",
 		"update:--pull-timeout|update:--build-timeout",
-		"--min-age-days --pull-timeout --build-timeout --help",
+		"--min-age-days --pull-timeout --build-timeout --force --help",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("completion script missing %q", want)

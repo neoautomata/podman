@@ -26,16 +26,20 @@ const (
 	DefaultPullTimeout = 5 * time.Minute
 	// DefaultBuildTimeout bounds each podman build for custom Containerfile updates.
 	DefaultBuildTimeout = 15 * time.Minute
+	// DefaultCheckInterval skips repeat upstream checks during update run within one hour.
+	DefaultCheckInterval = time.Hour
 )
 
 // Options controls an update run.
 type Options struct {
-	MinAgeDays   *int
-	DryRun       bool
-	StateDir     string
-	PullTimeout  time.Duration
-	BuildTimeout time.Duration
-	HostVars     map[string]string
+	MinAgeDays    *int
+	DryRun        bool
+	Force         bool
+	CheckInterval time.Duration
+	StateDir      string
+	PullTimeout   time.Duration
+	BuildTimeout  time.Duration
+	HostVars      map[string]string
 }
 
 // Result summarizes one image update check or execution.
@@ -146,6 +150,13 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	if buildTimeout == 0 {
 		buildTimeout = DefaultBuildTimeout
 	}
+	checkInterval := opts.CheckInterval
+	if checkInterval < 0 {
+		return nil, fmt.Errorf("check interval must be non-negative: %s", checkInterval)
+	}
+	if checkInterval == 0 {
+		checkInterval = DefaultCheckInterval
+	}
 	minAge := time.Duration(minAgeDays) * 24 * time.Hour
 	nowFn := u.Now
 	if nowFn == nil {
@@ -168,7 +179,7 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	allTrackedActive := true
 	activeServices := make(map[string]bool)
 	for _, img := range st.Update.Images {
-		res, restarted, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, now, stateDir, opts.DryRun)
+		res, restarted, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, checkInterval, now, stateDir, opts.DryRun, opts.Force)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
@@ -182,7 +193,7 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 		}
 	}
 	for _, build := range st.Update.Builds {
-		res, restarted, err := u.updateOneBuild(ctx, st, user, build, minAge, buildTimeout, now, stateDir, opts.HostVars, opts.DryRun)
+		res, restarted, err := u.updateOneBuild(ctx, st, user, build, minAge, buildTimeout, checkInterval, now, stateDir, opts.HostVars, opts.DryRun, opts.Force)
 		results = append(results, res)
 		if err != nil {
 			errs = append(errs, err)
@@ -258,9 +269,11 @@ func (u *Updater) updateOneImage(
 	img config.UpdateImageSpec,
 	minAge time.Duration,
 	pullTimeout time.Duration,
+	checkInterval time.Duration,
 	now time.Time,
 	stateDir string,
 	dryRun bool,
+	force bool,
 ) (Result, bool, error) {
 	res := Result{
 		Stack:   stackName,
@@ -273,6 +286,15 @@ func (u *Updater) updateOneImage(
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
 		return res, false, err
+	}
+
+	checkFile := filepath.Join(stateDir, img.Service+".checked")
+	if !dryRun && !force && checkInterval > 0 {
+		if skip, elapsed := u.shouldSkipRecentCheck(checkFile, checkInterval, now); skip && u.localImageExists(ctx, user, img.LocalImage) {
+			res.Action = "skipped-recent"
+			u.logf("[INFO] Skipping %s/%s (checked %s ago; pass --force to check now)\n", stackName, img.Service, elapsed.Truncate(time.Second))
+			return res, false, nil
+		}
 	}
 
 	cand, err := u.selectImage(ctx, img.Repo, img.GitHubRepo, img.TagPattern, minAge, now)
@@ -289,6 +311,9 @@ func (u *Updater) updateOneImage(
 	stateFile := filepath.Join(stateDir, img.Service+".state")
 	if u.isAlreadyCurrent(ctx, user, img.LocalImage, cand.Tag, cand.Digest, stateFile) {
 		res.Action = "up-to-date"
+		if !dryRun {
+			u.recordLastCheck(ctx, user, checkFile, now)
+		}
 		u.logf("[INFO] %s/%s already uses %s:%s\n", stackName, img.Service, img.Repo, cand.Tag)
 		return res, false, nil
 	}
@@ -343,6 +368,7 @@ func (u *Updater) updateOneImage(
 	}
 
 	res.Action = "updated"
+	u.recordLastCheck(ctx, user, checkFile, now)
 	u.logf("[INFO] Updated %s/%s to %s:%s\n", stackName, img.Service, img.Repo, cand.Tag)
 	return res, restarted, nil
 }
@@ -354,10 +380,12 @@ func (u *Updater) updateOneBuild(
 	build config.UpdateBuildSpec,
 	minAge time.Duration,
 	buildTimeout time.Duration,
+	checkInterval time.Duration,
 	now time.Time,
 	stateDir string,
 	hostVars map[string]string,
 	dryRun bool,
+	force bool,
 ) (Result, bool, error) {
 	stackName := st.Name
 	res := Result{
@@ -377,6 +405,15 @@ func (u *Updater) updateOneBuild(
 		res.Action = "error"
 		res.ErrorDetail = err.Error()
 		return res, false, err
+	}
+
+	checkFile := filepath.Join(stateDir, build.Service+".checked")
+	if !dryRun && !force && checkInterval > 0 {
+		if skip, elapsed := u.shouldSkipRecentCheck(checkFile, checkInterval, now); skip && u.localImageExists(ctx, user, build.LocalImage) {
+			res.Action = "skipped-recent"
+			u.logf("[INFO] Skipping %s/%s (checked %s ago; pass --force to check now)\n", stackName, build.Service, elapsed.Truncate(time.Second))
+			return res, false, nil
+		}
 	}
 
 	var buildArgs []string
@@ -479,6 +516,9 @@ func (u *Updater) updateOneBuild(
 	stateFile := filepath.Join(stateDir, build.Service+".state")
 	if u.isBuildAlreadyCurrent(ctx, user, build.LocalImage, fingerprint, stateFile) {
 		res.Action = "up-to-date"
+		if !dryRun {
+			u.recordLastCheck(ctx, user, checkFile, now)
+		}
 		u.logf("[INFO] %s/%s already uses %s\n", stackName, build.Service, targetSummary)
 		return res, false, nil
 	}
@@ -596,6 +636,7 @@ func (u *Updater) updateOneBuild(
 	}
 
 	res.Action = "updated"
+	u.recordLastCheck(ctx, user, checkFile, now)
 	u.logf("[INFO] Rebuilt %s/%s with %s\n", stackName, build.Service, targetSummary)
 	return res, restarted, nil
 }
@@ -751,6 +792,38 @@ func (u *Updater) warnNewerMajor(stackName, service, repo, newerMajorTag string)
 	}
 	u.logf("[WARN] Newer major tag %s is available for %s/%s (%s). Update tag_pattern and local_image in stacks/%s/stack.toml. Then run: sudo podctl apply %s && sudo podctl update run %s\n",
 		newerMajorTag, stackName, service, repo, stackName, stackName, stackName)
+}
+
+func (u *Updater) localImageExists(ctx context.Context, user execx.TargetUser, localImage string) bool {
+	_, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "image", "inspect", localImage)
+	return err == nil
+}
+
+func (u *Updater) shouldSkipRecentCheck(checkFile string, interval time.Duration, now time.Time) (bool, time.Duration) {
+	data, _, exists, err := fsutil.ReadFileNoFollowLimited(checkFile, maxStateFileBytes)
+	if err != nil {
+		u.logf("[WARN] Cannot read check timestamp %s: %v\n", checkFile, err)
+		return false, 0
+	}
+	if !exists {
+		return false, 0
+	}
+	lastChecked, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data)))
+	if err != nil {
+		return false, 0
+	}
+	elapsed := now.Sub(lastChecked)
+	if elapsed >= 0 && elapsed < interval {
+		return true, elapsed
+	}
+	return false, 0
+}
+
+func (u *Updater) recordLastCheck(ctx context.Context, user execx.TargetUser, checkFile string, now time.Time) {
+	stamp := now.UTC().Format(time.RFC3339) + "\n"
+	if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, checkFile, []byte(stamp), 0o600); err != nil {
+		u.logf("[WARN] Cannot write check timestamp %s: %v\n", checkFile, err)
+	}
 }
 
 func (u *Updater) logf(format string, args ...any) {

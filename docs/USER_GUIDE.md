@@ -324,6 +324,8 @@ To bootstrap a stack that uses `source_repo_var` on a new host:
 1. Run `sudo podctl apply <stack>` to start the stack services.
 
 When you run `podctl update run` (or `podctl update check`) without stack arguments, `podctl` updates only installed stacks whose persisted `update_mode` in `/var/lib/podctl/state/<stack>.json` is `delayed`.
+During `podctl update run`, `podctl` records a per-service `.checked` timestamp and skips repeat upstream checks for 1 hour when the local image already exists.
+Pass `--force` to ignore the 1-hour interval and query upstream immediately.
 Pass explicit stack names to check or update specific stacks regardless of persisted `update_mode`.
 
 - **`delayed` (default)**: Installs one host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` when any stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` in Go. It selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure. When every tracked service is active, `podctl` runs `podman image prune --all --force` for that stack user. When any tracked service is inactive, it runs `podman image prune --force` to prune only dangling images.

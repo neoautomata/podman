@@ -839,22 +839,23 @@ func (a *App) runSecretCmd(ctx context.Context, args []string, hostCfg config.Ho
 }
 
 func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.HostConfig, prov *sysuser.Provisioner, store *state.Store, jsonOut bool) error {
-	topFS := a.newFlagSet("update", "podctl update <check|run> [--min-age-days N] [stack...]")
+	topFS := a.newFlagSet("update", "podctl update <check|run> [--min-age-days N] [--force] [stack...]")
 	if err := topFS.Parse(args); err != nil {
 		return err
 	}
 	pos := topFS.Args()
 	if len(pos) < 1 {
-		return errors.New("usage: podctl update <check|run> [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [stack...]")
+		return errors.New("usage: podctl update <check|run> [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [--force] [stack...]")
 	}
 	sub := pos[0]
 	if sub != "check" && sub != "run" {
 		return fmt.Errorf("unknown update subcommand: %s", sub)
 	}
-	fs := a.newFlagSet("update "+sub, fmt.Sprintf("podctl update %s [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [stack...]", sub))
+	fs := a.newFlagSet("update "+sub, fmt.Sprintf("podctl update %s [--min-age-days N] [--pull-timeout DUR] [--build-timeout DUR] [--force] [stack...]", sub))
 	minAge := fs.Int("min-age-days", 0, "Override minimum release age in days")
 	pullTimeout := fs.Duration("pull-timeout", updater.DefaultPullTimeout, "Timeout for each podman image pull")
 	buildTimeout := fs.Duration("build-timeout", updater.DefaultBuildTimeout, "Timeout for each podman image build")
+	force := fs.Bool("force", false, "Ignore the 1-hour check interval and query upstream immediately")
 	if err := fs.Parse(pos[1:]); err != nil {
 		return err
 	}
@@ -943,6 +944,7 @@ func (a *App) runUpdateCmd(ctx context.Context, args []string, hostCfg config.Ho
 		res, updErr := upd.UpdateStack(ctx, st, user, updater.Options{
 			MinAgeDays:   minAgePtr,
 			DryRun:       sub == "check",
+			Force:        *force,
 			PullTimeout:  *pullTimeout,
 			BuildTimeout: *buildTimeout,
 			HostVars:     stackVars,

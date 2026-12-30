@@ -257,7 +257,7 @@ func TestUpdaterPullTagRestartAndRollback(t *testing.T) {
 		t.Fatalf("expected restart log on update, got %q", buf3.String())
 	}
 
-	results2, err := u3.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &sevenDays, StateDir: stateDir3})
+	results2, err := u3.UpdateStack(context.Background(), st, rootUser, Options{MinAgeDays: &sevenDays, StateDir: stateDir3, Force: true})
 	if err != nil || len(results2) != 1 || results2[0].Action != "up-to-date" {
 		t.Fatalf("expected up-to-date on rerun: results=%+v err=%v", results2, err)
 	}
@@ -320,7 +320,7 @@ func TestUpdaterOptionsNonRootDryRunAndFailureModes(t *testing.T) {
 	}
 	// Verify state-file idempotency path when localDigest does not match digest string directly.
 	rNonRoot.localDigest = "sha256:different-repodigest"
-	rerunRes, err := uNonRoot.UpdateStack(context.Background(), baseStack("vw-vw.service"), nonRootUser, Options{})
+	rerunRes, err := uNonRoot.UpdateStack(context.Background(), baseStack("vw-vw.service"), nonRootUser, Options{Force: true})
 	if err != nil || len(rerunRes) != 1 || rerunRes[0].Action != "up-to-date" {
 		t.Fatalf("expected up-to-date via state file: results=%+v err=%v", rerunRes, err)
 	}
@@ -687,7 +687,7 @@ func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
 
 	// 3. Re-running with unchanged versions is up-to-date and does not rebuild.
 	r.calls = nil
-	res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, Force: true})
 	if err != nil || len(res2) != 1 || res2[0].Action != "up-to-date" {
 		t.Fatalf("expected up-to-date on second run, got (%+v, %v)", res2, err)
 	}
@@ -700,7 +700,7 @@ func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
 	r.restartCount = 0
 	r.restartFailOnce = true
 	r.calls = nil
-	res3, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	res3, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, Force: true})
 	if err == nil || len(res3) != 1 || res3[0].Action != "rolled-back" {
 		t.Fatalf("expected rolled-back on restart failure, got (%+v, %v)", res3, err)
 	}
@@ -713,6 +713,7 @@ func TestUpdaterBuildLifecycleAndRollback(t *testing.T) {
 	r.buildStall = true
 	res4, err := u.UpdateStack(context.Background(), st, rootUser, Options{
 		StateDir:     stateDir,
+		Force:        true,
 		BuildTimeout: 25 * time.Millisecond,
 	})
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || len(res4) != 1 || res4[0].Action != "error" {
@@ -920,7 +921,7 @@ func TestUpdaterPrunesUnusedImagesAfterSuccessfulUpdate(t *testing.T) {
 		}
 
 		r.calls = nil
-		res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		res2, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, Force: true})
 		if err != nil || len(res2) != 1 || res2[0].Action != "up-to-date" {
 			t.Fatalf("expected up-to-date rerun, got res=%+v err=%v", res2, err)
 		}
@@ -1150,7 +1151,7 @@ func TestUpdaterWarnsOnNewerMajorTag(t *testing.T) {
 		// Up-to-date live run still warns about the newer major tag.
 		var upToDateRunBuf bytes.Buffer
 		uRun2 := New(r, sel, &upToDateRunBuf)
-		runRes2, err := uRun2.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+		runRes2, err := uRun2.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, Force: true})
 		if err != nil || len(runRes2) != 1 || runRes2[0].Action != "up-to-date" || runRes2[0].NewerMajorTag != "18.0.0" {
 			t.Fatalf("unexpected up-to-date run result: res=%+v err=%v", runRes2, err)
 		}
@@ -1353,5 +1354,115 @@ func TestUpdaterNilNowDefaultsToTimeNow(t *testing.T) {
 	res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir(), DryRun: true})
 	if err != nil || len(res) != 1 || res[0].Action != "would-update" {
 		t.Fatalf("UpdateStack with nil Now failed: res=%+v err=%v", res, err)
+	}
+}
+
+type cooldownCountingSelector struct {
+	cand  oci.Candidate
+	err   error
+	calls int
+}
+
+func (c *cooldownCountingSelector) SelectEligible(_ context.Context, _, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	c.calls++
+	if c.err != nil {
+		return oci.Candidate{}, c.err
+	}
+	return c.cand, nil
+}
+
+func TestUpdaterCheckIntervalCooldownAndForce(t *testing.T) {
+	const digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	stateDir := t.TempDir()
+	now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+
+	sel := &cooldownCountingSelector{cand: oci.Candidate{
+		Repo:   "docker.io/vaultwarden/server",
+		Tag:    "1.34.0",
+		Digest: digest,
+	}}
+	r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+	var out bytes.Buffer
+	u := &Updater{
+		Runner:   r,
+		Selector: sel,
+		Now:      func() time.Time { return now },
+		Out:      &out,
+	}
+
+	// 1. First live run queries upstream and records .checked timestamp.
+	res1, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(res1) != 1 || res1[0].Action != "updated" {
+		t.Fatalf("first run failed: res=%+v err=%v", res1, err)
+	}
+	if sel.calls != 1 {
+		t.Fatalf("expected 1 selector call, got %d", sel.calls)
+	}
+
+	// 2. Second live run within 1 hour skips upstream check completely.
+	now = now.Add(30 * time.Minute)
+	u2 := &Updater{Runner: r, Selector: sel, Now: func() time.Time { return now }, Out: &out}
+	res2, err := u2.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(res2) != 1 || res2[0].Action != "skipped-recent" {
+		t.Fatalf("expected skipped-recent within 1h: res=%+v err=%v", res2, err)
+	}
+	if sel.calls != 1 {
+		t.Fatalf("expected 0 additional selector calls during cooldown, got %d", sel.calls)
+	}
+
+	// 3. DryRun (update check) ignores cooldown and queries upstream.
+	uDry := &Updater{Runner: r, Selector: sel, Now: func() time.Time { return now }, Out: &out}
+	resDry, err := uDry.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, DryRun: true})
+	if err != nil || len(resDry) != 1 || resDry[0].Action != "up-to-date" {
+		t.Fatalf("expected dry run to bypass cooldown: res=%+v err=%v", resDry, err)
+	}
+	if sel.calls != 2 {
+		t.Fatalf("expected selector called on DryRun, got %d", sel.calls)
+	}
+
+	// 4. Force=true ignores cooldown and queries upstream immediately.
+	uForce := &Updater{Runner: r, Selector: sel, Now: func() time.Time { return now }, Out: &out}
+	resForce, err := uForce.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir, Force: true})
+	if err != nil || len(resForce) != 1 || resForce[0].Action != "up-to-date" {
+		t.Fatalf("expected Force to bypass cooldown: res=%+v err=%v", resForce, err)
+	}
+	if sel.calls != 3 {
+		t.Fatalf("expected selector called with Force=true, got %d", sel.calls)
+	}
+
+	// 5. After 1 hour elapses from the last check, live run queries upstream again.
+	now = now.Add(time.Hour)
+	uAfter := &Updater{Runner: r, Selector: sel, Now: func() time.Time { return now }, Out: &out}
+	resAfter, err := uAfter.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(resAfter) != 1 || resAfter[0].Action != "up-to-date" {
+		t.Fatalf("expected check after 1h: res=%+v err=%v", resAfter, err)
+	}
+	if sel.calls != 4 {
+		t.Fatalf("expected selector called after 1h, got %d", sel.calls)
+	}
+
+	// 6. Missing local image bypasses cooldown even within 1 hour.
+	rMissing := &mockUpdaterRunner{localID: "", serviceActive: true}
+	uMissing := &Updater{Runner: rMissing, Selector: sel, Now: func() time.Time { return now }, Out: &out}
+	resMissing, err := uMissing.UpdateStack(context.Background(), st, rootUser, Options{StateDir: stateDir})
+	if err != nil || len(resMissing) != 1 || resMissing[0].Action != "updated" {
+		t.Fatalf("expected missing local image to bypass cooldown: res=%+v err=%v", resMissing, err)
+	}
+	if sel.calls != 5 {
+		t.Fatalf("expected selector called when local image missing, got %d", sel.calls)
 	}
 }
