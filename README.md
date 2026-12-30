@@ -105,12 +105,16 @@ Run the full unit and integration test suite:
 
 ## Gateway Authentication Options
 
-Stacks exposed through `gw` can protect routes with four authentication patterns:
+Every internet-exposed HTTPS route through `gw` must require a verified mTLS client certificate or Google OAuth2.
+The only exceptions are the `auth` OAuth2 portal itself and Layer 4 SSH endpoints that enforce SSH key authentication.
+Unauthenticated Caddy routes are allowed only on `@localnet` or `@tailnet`.
 
-- **No authentication**: Allow requests directly on trusted networks (`@localnet`, `@tailnet`) or on public endpoints.
+Stacks exposed through `gw` combine four authentication patterns:
+
+- **Trusted-network access**: Allow requests without Caddy authentication on `@localnet` or `@tailnet` only.
 - **Client certificate (mTLS)**: Check a private-CA certificate from `/data/certs/private-ca.crt` and match `{http.request.tls.client.subject}` via `vars_regexp`.
 - **Google OAuth2**: Require `google_auth` (all roles), `google_auth_parent` (`authp/admin` and `authp/parent`), or `google_auth_admin` (`authp/admin` only).
-- **Combined rules**: Mix network matchers, path prefixes, mTLS bypasses, and Google OAuth2 policies per route. See each stack's `README.md` for its exact rules.
+- **Combined rules**: Mix network matchers, path prefixes, mTLS bypasses, and Google OAuth2 policies per route. See each stack's `README.md` for its sub-domain access table.
 
 ## Security Model
 

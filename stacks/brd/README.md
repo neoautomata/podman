@@ -33,17 +33,18 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 
 `drops/brd.caddy` and `drops/brd-http.caddy` route traffic over Tailscale (`brd:80`) with these rules:
 
-| Route                                                                       | LAN / Tailscale                    | Internet                           | Upstream Header                                                                                   |
-| --------------------------------------------------------------------------- | ---------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `https://brd.{$SITE_DOMAIN}/edit*`, `/update*`, `/newtoken*`, `/savetoken*` | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) | `X-WEBAUTH-USER` set from `{header.X-Token-User-Email}`                                           |
-| `https://brd.{$SITE_DOMAIN}` (other paths)                                  | No Caddy auth                      | Google auth (`google_auth`)        | Strips `X-WEBAUTH-USER` on LAN and Tailscale, sets from `{header.X-Token-User-Email}` on Internet |
-| `http://brd.{$SITE_DOMAIN}/img`, `/img.sha`, `/img2`, `/img2.sha`           | No Caddy auth (`@localnet` only)   | Permanent redirect to HTTPS        | Strips `X-WEBAUTH-USER`                                                                           |
-| `http://brd.{$SITE_DOMAIN}` (other paths)                                   | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        | None                                                                                              |
+| Sub-domain                                                                  | Portal Link Role | Allowed Roles (Caddy Policy)             | Local (LAN)                        | Tailscale                          | Internet                           |
+| --------------------------------------------------------------------------- | ---------------- | ---------------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- |
+| `https://brd.{$SITE_DOMAIN}/edit*`, `/update*`, `/newtoken*`, `/savetoken*` | `authp/user`     | `google_auth_parent` (`admin`, `parent`) | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) |
+| `https://brd.{$SITE_DOMAIN}` (other paths)                                  | `authp/user`     | `google_auth` (all users)                | None (read-only)                   | None (read-only)                   | Google auth (`google_auth`)        |
+| `http://brd.{$SITE_DOMAIN}/img`, `/img.sha`, `/img2`, `/img2.sha`           | `authp/user`     | None (LAN only)                          | None (read-only)                   | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        |
+| `http://brd.{$SITE_DOMAIN}` (other paths)                                   | `authp/user`     | None (redirect)                          | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        | Permanent redirect to HTTPS        |
 
 ACL intent:
 
 - Plaintext HTTP serves only the four e-paper display image and hash endpoints on `@localnet`. All other paths and non-LAN traffic redirect to HTTPS.
-- Editing and token endpoints (`/edit*`, `/update*`, `/newtoken*`, `/savetoken*`) require `google_auth_parent` on every network to prevent unauthorized changes.
+- Editing and token endpoints (`/edit*`, `/update*`, `/newtoken*`, `/savetoken*`) require `google_auth_parent` on every network and set `X-WEBAUTH-USER` from `{header.X-Token-User-Email}`.
+- External read-only routes require `google_auth` and set `X-WEBAUTH-USER` from `{header.X-Token-User-Email}`.
 - Unauthenticated LAN and Tailscale routes strip `X-WEBAUTH-USER` so clients cannot spoof gateway identity headers.
 
 > [!IMPORTANT]

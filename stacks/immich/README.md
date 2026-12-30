@@ -19,9 +19,9 @@ This stack runs Immich with isolated internal networks and a Tailscale sidecar m
 
 `drops/immich.caddy.tmpl` renders `^CN=immich\.{{replace .HostVars.site_domain "." "\\."}}(,|$)` from `site_domain`.
 
-| Endpoint                        | LAN / Tailscale | Internet with Client Cert             | Internet without Client Cert |
-| ------------------------------- | --------------- | ------------------------------------- | ---------------------------- |
-| `https://immich.{$SITE_DOMAIN}` | No `gw` auth    | `CN=immich.<site_domain>` (no OAuth2) | Google auth (`google_auth`)  |
+| Sub-domain                      | Portal Link Role | Allowed Roles (Caddy Policy)           | Local (LAN)                 | Tailscale                   | Internet                                                                          |
+| ------------------------------- | ---------------- | -------------------------------------- | --------------------------- | --------------------------- | --------------------------------------------------------------------------------- |
+| `https://immich.{$SITE_DOMAIN}` | `authp/user`     | `google_auth` (all users) or mTLS cert | None at Caddy (Immich auth) | None at Caddy (Immich auth) | mTLS (`CN=immich.<site_domain>`) or Google auth (`google_auth`), plus Immich auth |
 
 Because `@external` requires a client certificate or `google_auth`, `gw` blocks unauthenticated public `/share/*` links externally by default.
 

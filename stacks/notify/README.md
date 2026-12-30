@@ -12,7 +12,7 @@ This stack runs a self-hosted notification hub with Apprise API, an Alertmanager
 - `templates/ntfy-server.yml.tmpl`: `ntfy` server configuration rendered to `~notify/config/ntfy-server.yml`.
 - `templates/bridge.py`: Alertmanager-to-Apprise bridge script copied verbatim (`render = false`) to `~notify/config/bridge.py`.
 - `notify-ts-state.volume`, `notify-apprise-config.volume`, `notify-ntfy-cache.volume`, and `notify-ntfy-auth.volume`: Persistent storage volumes for Tailscale, Apprise configurations, `ntfy` message cache, and `ntfy` user authentication.
-- `drops/notify.caddy`: Caddy HTTPS routes for `ntfy.{$SITE_DOMAIN}` and `apprise.{$SITE_DOMAIN}` dropped into `gw`.
+- `drops/notify.caddy.tmpl`: Caddy HTTPS route template for `ntfy.{$SITE_DOMAIN}` and `apprise.{$SITE_DOMAIN}` dropped into `gw`.
 - `drops/notify-links.caddy`: Admin portal links for Apprise and `ntfy`.
 
 ## Host Variables and Secrets
@@ -24,11 +24,22 @@ This stack runs a self-hosted notification hub with Apprise API, an Alertmanager
 
 ## Authentication and Network Isolation
 
-| Route                                                       | LAN / Tailscale (`@localnet`, `@tailnet`) | Internet                          | Application Auth                                             |
-| ----------------------------------------------------------- | ----------------------------------------- | --------------------------------- | ------------------------------------------------------------ |
-| `ntfy.{$SITE_DOMAIN}`                                       | No Caddy auth                             | No Caddy auth                     | `ntfy` user and token auth (`auth-default-access: deny-all`) |
-| `apprise.{$SITE_DOMAIN}` (`POST /notify`, `POST /notify/*`) | No Caddy auth                             | Google auth (`google_auth_admin`) | Apprise configuration key                                    |
-| `apprise.{$SITE_DOMAIN}` (other paths and Web UI)           | Google auth (`google_auth_admin`)         | Google auth (`google_auth_admin`) | None                                                         |
+`drops/notify.caddy.tmpl` renders `(^|,)CN=ntfy\.{{replace .HostVars.site_domain "." "\\."}}(,|$)` from `site_domain`.
+
+| Sub-domain                                                  | Portal Link Role | Allowed Roles (Caddy Policy)               | Local (LAN)                                | Tailscale                                  | Internet                                                                              |
+| ----------------------------------------------------------- | ---------------- | ------------------------------------------ | ------------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `ntfy.{$SITE_DOMAIN}`                                       | `authp/admin`    | `google_auth_admin` (`admin`) or mTLS cert | None at Caddy (`ntfy` user and token auth) | None at Caddy (`ntfy` user and token auth) | mTLS (`CN=ntfy.<site_domain>`) or Google auth (`google_auth_admin`), plus `ntfy` auth |
+| `apprise.{$SITE_DOMAIN}` (`POST /notify`, `POST /notify/*`) | `authp/admin`    | `google_auth_admin` (`admin`)              | None at Caddy (Apprise config key)         | None at Caddy (Apprise config key)         | Google auth (`google_auth_admin`) + Apprise config key                                |
+| `apprise.{$SITE_DOMAIN}` (other paths and Web UI)           | `authp/admin`    | `google_auth_admin` (`admin`)              | Google auth (`google_auth_admin`)          | Google auth (`google_auth_admin`)          | Google auth (`google_auth_admin`)                                                     |
+
+### Mobile App Client Certificate Setup
+
+The `ntfy` Android app supports mutual TLS via a `.p12` (PKCS#12) client certificate bundle:
+
+1. Issue a client certificate signed by the `gw` private CA with `CN=ntfy.<site_domain>` and export it as a password-protected `.p12` bundle.
+1. Transfer the `.p12` file to the mobile device.
+1. Open the `ntfy` app and go to **Settings -> Advanced -> Manage certificates -> Add client certificates**.
+1. Import the `.p12` file and enter its password.
 
 > [!IMPORTANT]
 > `notify-ts.container` advertises `tag:notify`.
@@ -53,7 +64,7 @@ This stack runs a self-hosted notification hub with Apprise API, an Alertmanager
 1. Open `https://apprise.<site_domain>` in your browser, create a configuration with key `alerts`, and add your targets (one per line):
 
    ```text
-   ntfy://admin:<ntfy_token>@127.0.0.1:8081/alerts
+   ntfy://<ntfy_token>@127.0.0.1:8081/alerts
    tgram://<bot_token>/<chat_id>
    ```
 

@@ -32,10 +32,13 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `mone
 
 `drops/mt.caddy` routes traffic over Tailscale (`mt:80`) with these rules:
 
-| Route                                          | LAN / Tailscale                    | Internet                           | Upstream Header                                                                                   |
-| ---------------------------------------------- | ---------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `https://mt.{$SITE_DOMAIN}/admin*`, `/update*` | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) | `X-WEBAUTH-USER` set from `{header.X-Token-User-Email}`                                           |
-| `https://mt.{$SITE_DOMAIN}` (other paths)      | No Caddy auth                      | Google auth (`google_auth`)        | Strips `X-WEBAUTH-USER` on LAN and Tailscale, sets from `{header.X-Token-User-Email}` on Internet |
+| Sub-domain                                     | Portal Link Role | Allowed Roles (Caddy Policy)             | Local (LAN)                        | Tailscale                          | Internet                           |
+| ---------------------------------------------- | ---------------- | ---------------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- |
+| `https://mt.{$SITE_DOMAIN}/admin*`, `/update*` | `authp/user`     | `google_auth_parent` (`admin`, `parent`) | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) |
+| `https://mt.{$SITE_DOMAIN}` (other paths)      | `authp/user`     | `google_auth` (all users)                | None (read-only)                   | None (read-only)                   | Google auth (`google_auth`)        |
+
+Authenticated routes set `X-WEBAUTH-USER` from `{header.X-Token-User-Email}`.
+Unauthenticated LAN and Tailscale routes strip `X-WEBAUTH-USER` so clients cannot spoof gateway identity headers.
 
 > [!IMPORTANT]
 > `mt.container` sets `MONEYTRACKER_TRUSTED_PROXY_TAGS=tag:gw` so `moneytracker` accepts `X-WEBAUTH-USER` only from `gw`.

@@ -18,10 +18,10 @@ This stack runs Forgejo on an internet-isolated internal network with a Tailscal
 
 `drops/fj.caddy` protects the web UI with `gw` authentication on external networks, and `drops/fj-l4.caddy` forwards Git SSH on port `3522`:
 
-| Endpoint                       | LAN / Tailscale | Internet                    |
-| ------------------------------ | --------------- | --------------------------- |
-| `https://fj.{$SITE_DOMAIN}`    | No `gw` auth    | Google auth (`google_auth`) |
-| `ssh://fj.{$SITE_DOMAIN}:3522` | SSH key only    | SSH key only                |
+| Sub-domain                     | Portal Link Role | Allowed Roles (Caddy Policy) | Local (LAN)                  | Tailscale                    | Internet                                   |
+| ------------------------------ | ---------------- | ---------------------------- | ---------------------------- | ---------------------------- | ------------------------------------------ |
+| `https://fj.{$SITE_DOMAIN}`    | `authp/user`     | `google_auth` (all users)    | None at Caddy (Forgejo auth) | None at Caddy (Forgejo auth) | Google auth (`google_auth`) + Forgejo auth |
+| `ssh://fj.{$SITE_DOMAIN}:3522` | None             | SSH key only (Layer 4)       | SSH key only                 | SSH key only                 | SSH key only                               |
 
 Forgejo's built-in Go SSH server (`START_SSH_SERVER=true`) accepts only SSH public keys registered in Forgejo and denies interactive shell access.
 To accept Git SSH over the internet, forward TCP port `3522` from the WireGuard VPS to `gw-wg` on port `3522`.

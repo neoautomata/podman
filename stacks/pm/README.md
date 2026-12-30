@@ -42,10 +42,10 @@ It also prompts for four Podman secrets:
 
 `drops/pm.caddy.tmpl` renders into `pm.caddy` via `[[drops]]` and splits routes between client-certificate mTLS and Google OAuth2:
 
-| Path                         | LAN / Tailscale                    | Internet                           |
-| ---------------------------- | ---------------------------------- | ---------------------------------- |
-| `/ingest/v1`, `/ingest/v1/*` | Client cert only (no Google auth)  | Client cert only (no Google auth)  |
-| `/` and `/api/v1/*`          | Google auth (`google_auth_parent`) | Google auth (`google_auth_parent`) |
+| Sub-domain                                            | Portal Link Role | Allowed Roles (Caddy Policy)             | Local (LAN)                              | Tailscale                                | Internet                                 |
+| ----------------------------------------------------- | ---------------- | ---------------------------------------- | ---------------------------------------- | ---------------------------------------- | ---------------------------------------- |
+| `https://pm.{$SITE_DOMAIN}/ingest/v1`, `/ingest/v1/*` | `authp/parent`   | mTLS cert only (`CN=pm.<site_domain>`)   | mTLS (`CN=pm.<site_domain>`), else `403` | mTLS (`CN=pm.<site_domain>`), else `403` | mTLS (`CN=pm.<site_domain>`), else `403` |
+| `https://pm.{$SITE_DOMAIN}` (other paths)             | `authp/parent`   | `google_auth_parent` (`admin`, `parent`) | Google auth (`google_auth_parent`)       | Google auth (`google_auth_parent`)       | Google auth (`google_auth_parent`)       |
 
 Ingest requests require a verified private-CA client certificate matching `CN=pm.<site_domain>`.
 `drops/pm.caddy.tmpl` renders `(^|,)CN=pm\.{{replace .HostVars.site_domain "." "\\."}}(,|$)` from the `site_domain` host variable.

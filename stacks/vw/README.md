@@ -15,9 +15,9 @@ This stack runs VaultWarden and a Tailscale sidecar in a rootless Podman pod man
 
 `drops/vw.caddy.tmpl` combines network checks, mTLS client certificates, and Google OAuth2:
 
-| Route               | LAN / Tailscale | Internet (with `CN=vw.<site_domain>` cert) | Internet (no matching cert) |
-| ------------------- | --------------- | ------------------------------------------ | --------------------------- |
-| `vw.{$SITE_DOMAIN}` | No auth         | Client cert only (bypasses Google auth)    | Google auth (`google_auth`) |
+| Sub-domain          | Portal Link Role | Allowed Roles (Caddy Policy)           | Local (LAN)                      | Tailscale                        | Internet                                                                           |
+| ------------------- | ---------------- | -------------------------------------- | -------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------- |
+| `vw.{$SITE_DOMAIN}` | `authp/user`     | `google_auth` (all users) or mTLS cert | None at Caddy (VaultWarden auth) | None at Caddy (VaultWarden auth) | mTLS (`CN=vw.<site_domain>`) or Google auth (`google_auth`), plus VaultWarden auth |
 
 Mobile and desktop sync clients present a private-CA certificate with `CN=vw.<site_domain>` so they sync over the internet without Google OAuth2 redirects.
 `drops/vw.caddy.tmpl` renders `^CN=vw\.{{replace .HostVars.site_domain "." "\\."}}(,|$)` from the `site_domain` host variable.

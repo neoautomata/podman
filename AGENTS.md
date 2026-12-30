@@ -37,6 +37,7 @@ This document describes the architecture, conventions, and verification steps fo
 1. **No root writes inside user-owned directories**: Always check ancestor paths with `fsutil.ValidateNoSymlinkAncestors`. Write target-user files through `fsutil.WriteFileAsUser`, which streams bytes over stdin to `runuser`.
 1. **Dependency injection over globals**: Accept `execx.Runner`, `oci.Selector`, `reconcile.Prompter`, `io.Writer`, and clocks as struct fields so all packages stay testable in isolation.
 1. **Zero unexplained ignored errors**: Check every error, or add a comment explaining why ignoring it is safe.
+1. **Internet route protection**: Require a verified mTLS client certificate or Google OAuth2 on every internet-exposed HTTPS route in `gw` (except the `auth` portal itself). Document each stack's sub-domains, roles, and per-network authentication rules in its `README.md`.
 1. **Controlled Technical English (ASD-STE100)**: Keep comments, errors, help text, and documentation short, active-voice, and free of semicolons and marketing adjectives.
 
 ## Required Verification Before Finishing

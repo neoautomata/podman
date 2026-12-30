@@ -726,6 +726,7 @@ with open(dst, "w", encoding="utf-8") as fh:
     for tmpl_pair in \
       "$REPO_DIR/stacks/vw/drops/vw.caddy.tmpl:$caddy_dir/services/vw.caddy" \
       "$REPO_DIR/stacks/immich/drops/immich.caddy.tmpl:$caddy_dir/services/immich.caddy" \
+      "$REPO_DIR/stacks/notify/drops/notify.caddy.tmpl:$caddy_dir/services/notify.caddy" \
       "$REPO_DIR/stacks/pm/drops/pm.caddy.tmpl:$caddy_dir/services/pm.caddy"; do
       python3 -c '
 import sys
@@ -750,7 +751,6 @@ with open(dst, "w", encoding="utf-8") as fh:
     cp "$REPO_DIR/stacks/iot/drops/iot-links.caddy" "$caddy_dir/portal-links/iot.caddy"
     cp "$REPO_DIR/stacks/mt/drops/mt.caddy" "$caddy_dir/services/mt.caddy"
     cp "$REPO_DIR/stacks/mt/drops/mt-links.caddy" "$caddy_dir/portal-links/mt.caddy"
-    cp "$REPO_DIR/stacks/notify/drops/notify.caddy" "$caddy_dir/services/notify.caddy"
     cp "$REPO_DIR/stacks/notify/drops/notify-links.caddy" "$caddy_dir/portal-links/notify.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics.caddy" "$caddy_dir/services/vmetrics.caddy"
     cp "$REPO_DIR/stacks/vmetrics/drops/vmetrics-http.caddy" "$caddy_dir/http-services/vmetrics.caddy"

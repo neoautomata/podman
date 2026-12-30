@@ -26,10 +26,10 @@ Store the host adapter path (for example `/dev/serial/by-id/usb-...`) when `podc
 
 `drops/iot.caddy` protects both endpoints with `gw` authorization policies:
 
-| Route                 | LAN / Tailscale                   | Internet                          | Application Auth                      |
-| --------------------- | --------------------------------- | --------------------------------- | ------------------------------------- |
-| `mqtt.{$SITE_DOMAIN}` | No Caddy auth                     | Google auth (`google_auth_admin`) | Mosquitto username and password       |
-| `z2m.{$SITE_DOMAIN}`  | Google auth (`google_auth_admin`) | Google auth (`google_auth_admin`) | None (Caddy `google_auth_admin` only) |
+| Sub-domain            | Portal Link Role | Allowed Roles (Caddy Policy)  | Local (LAN)                       | Tailscale                         | Internet                                           |
+| --------------------- | ---------------- | ----------------------------- | --------------------------------- | --------------------------------- | -------------------------------------------------- |
+| `mqtt.{$SITE_DOMAIN}` | None             | `google_auth_admin` (`admin`) | None at Caddy (Mosquitto auth)    | None at Caddy (Mosquitto auth)    | Google auth (`google_auth_admin`) + Mosquitto auth |
+| `z2m.{$SITE_DOMAIN}`  | `authp/admin`    | `google_auth_admin` (`admin`) | Google auth (`google_auth_admin`) | Google auth (`google_auth_admin`) | Google auth (`google_auth_admin`)                  |
 
 > [!IMPORTANT]
 > `iot-ts.container.tmpl` advertises `tag:iot`.

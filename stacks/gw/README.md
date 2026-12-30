@@ -37,18 +37,22 @@ Other stacks drop snippets into five slots under `/home/gw/`:
 
 ## Authentication and Authorization Policies
 
+Every internet-exposed HTTPS route through `gw` must require a verified private-CA client certificate or Google OAuth2.
+The only exceptions are the `auth` OAuth2 portal itself and Layer 4 SSH endpoints that enforce SSH key authentication.
+Plaintext HTTP routes must redirect to HTTPS on Tailscale and the internet.
+
 `templates/Caddyfile.tmpl` defines three `caddy-security` policies for use in service routes:
 
 - `google_auth`: Allows `authp/admin`, `authp/user`, `authp/parent`, and `authp/kid`.
 - `google_auth_parent`: Allows `authp/admin` and `authp/parent`.
 - `google_auth_admin`: Allows `authp/admin` only.
 
-Built-in `gw` endpoints use these authentication rules:
+Built-in `gw` sub-domains use these access rules:
 
-| Endpoint              | LAN / Tailscale | Internet                    |
-| --------------------- | --------------- | --------------------------- |
-| `auth.{$SITE_DOMAIN}` | Google portal   | Google portal               |
-| `gw.{$SITE_DOMAIN}`   | No auth         | Google auth (`google_auth`) |
+| Sub-domain            | Portal Link Role  | Allowed Roles (Caddy Policy) | Local (LAN)   | Tailscale     | Internet                    |
+| --------------------- | ----------------- | ---------------------------- | ------------- | ------------- | --------------------------- |
+| `auth.{$SITE_DOMAIN}` | Built-in portal   | All Google OAuth users       | Google portal | Google portal | Google portal               |
+| `gw.{$SITE_DOMAIN}`   | All authenticated | `google_auth` (all users)    | None          | None          | Google auth (`google_auth`) |
 
 On `auth.{$SITE_DOMAIN}`, `templates/Caddyfile.tmpl` validates `redirect_url` and the `post_auth_redirect` cookie with `{{replace .HostVars.site_domain "." "\\."}}`.
 Escaping literal dots in `site_domain` prevents lookalike domains from matching the open-redirect regex.
