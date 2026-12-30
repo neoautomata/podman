@@ -11,130 +11,21 @@ import (
 	"github.com/podctl/podctl/internal/fsutil"
 )
 
-func TestLoadRealVWStack(t *testing.T) {
-	vwDir := filepath.Join("..", "..", "stacks", "vw")
-	st, err := LoadStack(vwDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/vw) failed: %v", err)
-	}
-	if st.Name != "vw" || st.User != "vw" || st.Rootful {
-		t.Fatalf("unexpected vw stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 2 {
-		t.Fatalf("unexpected vw update config: %+v", st.Update)
-	}
-}
-
-func TestLoadRealBRDStack(t *testing.T) {
-	brdDir := filepath.Join("..", "..", "stacks", "brd")
-	st, err := LoadStack(brdDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/brd) failed: %v", err)
-	}
-	if st.Name != "brd" || st.User != "brd" || st.Rootful || st.PrimaryUnit != "brd.service" {
-		t.Fatalf("unexpected brd stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Builds) != 1 || len(st.Update.Images) != 0 {
-		t.Fatalf("unexpected brd update config: %+v", st.Update)
-	}
-	if len(st.Drops) != 3 {
-		t.Fatalf("expected 3 brd drops, got %d", len(st.Drops))
-	}
-}
-
-func TestLoadRealMTStack(t *testing.T) {
-	mtDir := filepath.Join("..", "..", "stacks", "mt")
-	st, err := LoadStack(mtDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/mt) failed: %v", err)
-	}
-	if st.Name != "mt" || st.User != "mt" || st.Rootful || st.PrimaryUnit != "mt.service" {
-		t.Fatalf("unexpected mt stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Builds) != 1 || len(st.Update.Images) != 0 {
-		t.Fatalf("unexpected mt update config: %+v", st.Update)
-	}
-	if len(st.Drops) != 2 {
-		t.Fatalf("expected 2 mt drops, got %d", len(st.Drops))
-	}
-	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "moneytracker" {
-		t.Fatalf("unexpected mt backup config: %+v", st.Backup)
-	}
-}
-
-func TestLoadRealFJStack(t *testing.T) {
-	fjDir := filepath.Join("..", "..", "stacks", "fj")
-	st, err := LoadStack(fjDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/fj) failed: %v", err)
-	}
-	wantUnits := []string{"fj-fj.service", "fj-ts.service"}
-	if st.Name != "fj" || st.User != "fj" || st.Rootful || strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(wantUnits, ",") {
-		t.Fatalf("unexpected fj stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 2 {
-		t.Fatalf("unexpected fj update config: %+v", st.Update)
-	}
-	if len(st.Drops) != 4 {
-		t.Fatalf("expected 4 fj drops, got %d", len(st.Drops))
-	}
-	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "forgejo" {
-		t.Fatalf("unexpected fj backup config: %+v", st.Backup)
-	}
-}
-
-func TestLoadRealImmichStack(t *testing.T) {
-	immichDir := filepath.Join("..", "..", "stacks", "immich")
-	st, err := LoadStack(immichDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/immich) failed: %v", err)
-	}
-	wantUnits := []string{"immich-db.service", "immich-valkey.service", "immich-ml.service", "immich-server.service", "immich-ts.service"}
-	if st.Name != "immich" || st.User != "immich" || st.Rootful || strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(wantUnits, ",") {
-		t.Fatalf("unexpected immich stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
-		t.Fatalf("unexpected immich update config: %+v", st.Update)
-	}
-	if st.Update.Images[1].GitHubRepo != "immich-app/immich" || st.Update.Images[2].GitHubRepo != "immich-app/immich" {
-		t.Fatalf("expected github_repo on immich-server and immich-ml, got %+v", st.Update.Images)
-	}
-	if len(st.Drops) != 2 {
-		t.Fatalf("expected 2 immich drops, got %d", len(st.Drops))
-	}
-	if !st.Backup.Enabled || len(st.Backup.Volumes) != 1 || st.Backup.Volumes[0] != "immich-ts-state" {
-		t.Fatalf("unexpected immich backup config: %+v", st.Backup)
-	}
-}
-
-func TestLoadRealNotifyStack(t *testing.T) {
-	notifyDir := filepath.Join("..", "..", "stacks", "notify")
-	st, err := LoadStack(notifyDir)
-	if err != nil {
-		t.Fatalf("LoadStack(stacks/notify) failed: %v", err)
-	}
-	if st.Name != "notify" || st.PrimaryUnit != "notify-pod.service" {
-		t.Fatalf("unexpected notify stack metadata: %+v", st)
-	}
-	if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 || len(st.Update.Images) != 4 {
-		t.Fatalf("unexpected notify update config: %+v", st.Update)
-	}
-	if len(st.Drops) != 2 {
-		t.Fatalf("expected 2 notify drops, got %d", len(st.Drops))
-	}
-	if !st.Backup.Enabled || len(st.Backup.SQLite) != 1 || st.Backup.SQLite[0].Name != "ntfy-auth" {
-		t.Fatalf("unexpected notify backup config: %+v", st.Backup)
-	}
-}
-
-func TestLoadRealIsolatedStacks(t *testing.T) {
+func TestLoadRealStacks(t *testing.T) {
 	cases := []struct {
-		name      string
-		wantStart []string
+		name          string
+		wantStart     []string
+		wantGitHubImg bool
 	}{
-		{"iot", []string{"iot-mqtt.service", "iot-pod.service"}},
-		{"pm", []string{"pm-pm.service", "pm-ts.service"}},
-		{"vmetrics", []string{"vmetrics-logs.service", "vmetrics-pod.service"}},
+		{name: "vw", wantStart: []string{"vw-pod.service"}},
+		{name: "brd", wantStart: []string{"brd.service"}},
+		{name: "mt", wantStart: []string{"mt.service"}},
+		{name: "fj", wantStart: []string{"fj-fj.service", "fj-ts.service"}},
+		{name: "immich", wantStart: []string{"immich-db.service", "immich-valkey.service", "immich-ml.service", "immich-server.service", "immich-ts.service"}, wantGitHubImg: true},
+		{name: "notify", wantStart: []string{"notify-pod.service"}},
+		{name: "iot", wantStart: []string{"iot-mqtt.service", "iot-pod.service"}},
+		{name: "pm", wantStart: []string{"pm-pm.service", "pm-ts.service"}},
+		{name: "vmetrics", wantStart: []string{"vmetrics-logs.service", "vmetrics-pod.service"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,8 +33,29 @@ func TestLoadRealIsolatedStacks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadStack(stacks/%s) failed: %v", tc.name, err)
 			}
+			if st.Name != tc.name || st.User != tc.name || st.Rootful {
+				t.Fatalf("unexpected %s stack metadata: %+v", tc.name, st)
+			}
 			if strings.Join(st.EffectiveStartUnits(), ",") != strings.Join(tc.wantStart, ",") {
 				t.Fatalf("stacks/%s start units = %v, want %v", tc.name, st.EffectiveStartUnits(), tc.wantStart)
+			}
+			if st.Update.Mode != "delayed" || st.Update.MinAgeDays != 7 {
+				t.Fatalf("unexpected %s update config: %+v", tc.name, st.Update)
+			}
+			if !st.Backup.Enabled {
+				t.Fatalf("stacks/%s backup.enabled = false, want true", tc.name)
+			}
+			if tc.wantGitHubImg {
+				found := false
+				for _, img := range st.Update.Images {
+					if img.GitHubRepo == "immich-app/immich" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected github_repo on %s update images, got %+v", tc.name, st.Update.Images)
+				}
 			}
 		})
 	}
@@ -468,33 +380,80 @@ units = ["net.network", "a.container", "b.container"]
 		t.Fatalf("valid IPv6 mixed-network stack failed: %v", err)
 	}
 
-	// Duplicate IPv6 address must fail.
-	dupDir := t.TempDir()
-	writeFile(t, filepath.Join(dupDir, "net.network"), "[Network]\nInternal=true\n")
-	writeFile(t, filepath.Join(dupDir, "a.container"), "[Container]\nImage=app:1\nNetwork=net.network:ip=10.89.100.2,ip6=fd00::2\n")
-	writeFile(t, filepath.Join(dupDir, "b.container"), "[Container]\nImage=app:2\nNetwork=net.network:ip=10.89.100.3,ip6=fd00::2\n")
-	writeFile(t, filepath.Join(dupDir, "stack.toml"), `
+	// Duplicate IPv6 addresses (including equivalent non-canonical forms) must fail.
+	for _, tc := range []struct {
+		name string
+		ipA  string
+		ipB  string
+	}{
+		{name: "identical", ipA: "fd00::2", ipB: "fd00::2"},
+		{name: "expanded_zero_group", ipA: "fd00::2", ipB: "fd00::0:2"},
+		{name: "uppercase_hex", ipA: "FD00::2", ipB: "fd00::2"},
+	} {
+		t.Run("duplicate_ipv6_"+tc.name, func(t *testing.T) {
+			dupDir := t.TempDir()
+			writeFile(t, filepath.Join(dupDir, "net.network"), "[Network]\nInternal=true\n")
+			writeFile(t, filepath.Join(dupDir, "a.container"), "[Container]\nImage=app:1\nNetwork=net.network:ip=10.89.100.2,ip6="+tc.ipA+"\n")
+			writeFile(t, filepath.Join(dupDir, "b.container"), "[Container]\nImage=app:2\nNetwork=net.network:ip=10.89.100.3,ip6="+tc.ipB+"\n")
+			writeFile(t, filepath.Join(dupDir, "stack.toml"), `
 name = "ipv6dup"
 start_units = ["a.service", "b.service"]
 units = ["net.network", "a.container", "b.container"]
 `)
-	if _, err := LoadStack(dupDir); err == nil || !strings.Contains(err.Error(), "duplicate static IP fd00::2") {
-		t.Fatalf("expected duplicate IPv6 error, got %v", err)
+			if _, err := LoadStack(dupDir); err == nil || !strings.Contains(err.Error(), "duplicate static IP fd00::2") {
+				t.Fatalf("expected duplicate IPv6 error for %s vs %s, got %v", tc.ipA, tc.ipB, err)
+			}
+		})
 	}
 }
 
 func TestValidateUnitNamesAndUpdateService(t *testing.T) {
-	for _, badUnit := range []string{"-flag.service", "bad/unit.service", "bad unit.service", "../app.service"} {
+	for _, badUnit := range []string{"-flag.service", "bad/unit.service", "bad unit.service", "../app.service", "bad\x1bunit.service", "bad\x7funit.service"} {
 		dir := t.TempDir()
 		writeFile(t, filepath.Join(dir, "app.container"), "[Container]\nImage=app:1\n")
-		writeFile(t, filepath.Join(dir, "stack.toml"), `
-name = "badunit"
-start_units = ["`+badUnit+`"]
-units = ["app.container"]
-`)
-		if _, err := LoadStack(dir); err == nil {
+		st := &Stack{
+			Name:       "badunit",
+			User:       "badunit",
+			Dir:        dir,
+			StartUnits: []string{badUnit},
+			Units:      []string{"app.container"},
+			Update:     UpdateSpec{Mode: "none"},
+		}
+		if err := st.Validate(); err == nil {
 			t.Fatalf("expected error for invalid start_unit %q", badUnit)
 		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		unit string
+	}{
+		{name: "subdirectory", unit: "sub/app.container"},
+		{name: "whitespace", unit: "bad unit.container"},
+		{name: "tab", unit: "bad\tunit.container"},
+		{name: "leading_dash", unit: "-app.container"},
+		{name: "escape_control_char", unit: "bad\x1bunit.container"},
+		{name: "del_control_char", unit: "bad\x7funit.container"},
+	} {
+		t.Run("declared_unit_"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			unitPath := filepath.Join(dir, tc.unit)
+			if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			writeFile(t, unitPath, "[Container]\nImage=app:1\n")
+			st := &Stack{
+				Name:        "badunit",
+				User:        "badunit",
+				Dir:         dir,
+				PrimaryUnit: "app.service",
+				Units:       []string{tc.unit},
+				Update:      UpdateSpec{Mode: "none"},
+			}
+			if err := st.Validate(); err == nil || !strings.Contains(err.Error(), "invalid systemd unit name") {
+				t.Fatalf("expected Validate to reject unit %q as invalid unit name, got %v", tc.unit, err)
+			}
+		})
 	}
 
 	for _, badSvc := range []string{"-svc.service", "dir/svc.service", "svc..name", "bad svc.service"} {

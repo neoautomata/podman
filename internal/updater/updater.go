@@ -147,7 +147,11 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 		buildTimeout = DefaultBuildTimeout
 	}
 	minAge := time.Duration(minAgeDays) * 24 * time.Hour
-	now := u.Now().UTC()
+	nowFn := u.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
 
 	stateDir := opts.StateDir
 	if stateDir == "" {
@@ -161,7 +165,8 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 	var results []Result
 	var errs []error
 	updated := false
-	allUpdatedActive := true
+	allTrackedActive := true
+	activeServices := make(map[string]bool)
 	for _, img := range st.Update.Images {
 		res, restarted, err := u.updateOneImage(ctx, st.Name, user, img, minAge, pullTimeout, now, stateDir, opts.DryRun)
 		results = append(results, res)
@@ -169,8 +174,10 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 			errs = append(errs, err)
 		} else if res.Action == "updated" {
 			updated = true
-			if !restarted {
-				allUpdatedActive = false
+			if restarted {
+				activeServices[img.Service] = true
+			} else {
+				allTrackedActive = false
 			}
 		}
 	}
@@ -181,8 +188,10 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 			errs = append(errs, err)
 		} else if res.Action == "updated" {
 			updated = true
-			if !restarted {
-				allUpdatedActive = false
+			if restarted {
+				activeServices[build.Service] = true
+			} else {
+				allTrackedActive = false
 			}
 		}
 	}
@@ -190,21 +199,56 @@ func (u *Updater) UpdateStack(ctx context.Context, st *config.Stack, user execx.
 		return results, errors.Join(errs...)
 	}
 	if updated && !opts.DryRun {
-		if allUpdatedActive {
-			u.logf("[INFO] Pruning unused images for %s\n", st.Name)
-			// Assume all stack containers stay running and no rootful containers share UID 0.
-			// The --all flag removes tagged images of stopped services.
-			if _, pruneErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", "image", "prune", "--all", "--force"); pruneErr != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return results, ctxErr
-				}
-				u.logf("[WARN] Image prune failed for %s: %v\n", st.Name, pruneErr)
+		if allTrackedActive {
+			tracked := make([]string, 0, len(st.Update.Images)+len(st.Update.Builds))
+			for _, img := range st.Update.Images {
+				tracked = append(tracked, img.Service)
 			}
+			for _, build := range st.Update.Builds {
+				tracked = append(tracked, build.Service)
+			}
+			for _, svc := range tracked {
+				if activeServices[svc] {
+					continue
+				}
+				active, activeErr := u.isServiceActive(ctx, user, svc)
+				if activeErr != nil {
+					return results, activeErr
+				}
+				if !active {
+					allTrackedActive = false
+					break
+				}
+				activeServices[svc] = true
+			}
+		}
+		pruneArgs := []string{"image", "prune", "--force"}
+		if allTrackedActive {
+			u.logf("[INFO] Pruning unused images for %s\n", st.Name)
+			// Use --all only when every tracked service is active so stopped services keep tagged images.
+			pruneArgs = []string{"image", "prune", "--all", "--force"}
 		} else {
-			u.logf("[INFO] Skipping image prune for %s because an updated service is inactive\n", st.Name)
+			u.logf("[INFO] Pruning dangling images for %s because a tracked service is inactive\n", st.Name)
+		}
+		if _, pruneErr := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "podman", pruneArgs...); pruneErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return results, ctxErr
+			}
+			u.logf("[WARN] Image prune failed for %s: %v\n", st.Name, pruneErr)
 		}
 	}
 	return results, nil
+}
+
+func (u *Updater) isServiceActive(ctx context.Context, user execx.TargetUser, service string) (bool, error) {
+	activeArgs := execx.SystemctlArgs(user, "is-active", "--quiet", service)
+	if _, err := u.Runner.RunAsUser(ctx, user, execx.RunOptions{}, "systemctl", activeArgs...); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 func (u *Updater) updateOneImage(

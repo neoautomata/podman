@@ -1,7 +1,9 @@
 package sysuser
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,14 +11,17 @@ import (
 	"testing"
 
 	"github.com/podctl/podctl/internal/execx"
+	"github.com/podctl/podctl/internal/fsutil"
 )
 
 type fakeRunner struct {
-	calls       []string
-	passwdEntry map[string]string
-	groupsByUsr map[string]string
-	lingerYes   bool
-	homeBase    string
+	calls          []string
+	passwdEntry    map[string]string
+	groupsByUsr    map[string]string
+	lingerYes      bool
+	homeBase       string
+	getentExitCode int
+	getentErr      error
 }
 
 func (f *fakeRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
@@ -28,6 +33,9 @@ func (f *fakeRunner) Run(_ context.Context, _ execx.RunOptions, name string, arg
 	switch name {
 	case "getent":
 		if len(args) == 3 && args[0] == "passwd" && args[1] == "--" {
+			if f.getentErr != nil {
+				return execx.Result{ExitCode: f.getentExitCode}, f.getentErr
+			}
 			if entry, ok := f.passwdEntry[args[2]]; ok {
 				return execx.Result{Stdout: entry + "\n"}, nil
 			}
@@ -107,6 +115,15 @@ func TestInspectSubIDFile(t *testing.T) {
 	present, next, err = InspectSubIDFile(path, "vw", 1001)
 	if err != nil || present || next != 201000 {
 		t.Fatalf("malformed/small entries: present=%v next=%d err=%v", present, next, err)
+	}
+
+	// Oversized file fails with fsutil.ErrFileTooLarge.
+	oversized := bytes.Repeat([]byte("#\n"), (maxSubIDFileBytes/2)+1)
+	if err := os.WriteFile(path, oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := InspectSubIDFile(path, "vw", 1001); !errors.Is(err, fsutil.ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge for oversized subid file, got %v", err)
 	}
 }
 
@@ -463,17 +480,42 @@ func TestEnsureSupplementaryGroups(t *testing.T) {
 	})
 }
 
-func TestNewProvisioner(t *testing.T) {
+func TestEnsureRootful(t *testing.T) {
 	r := &fakeRunner{}
 	p := NewProvisioner(r)
-	if p.Runner != r {
-		t.Fatal("expected Runner to match input")
+	user, err := p.Ensure(context.Background(), "ignored", true)
+	if err != nil {
+		t.Fatalf("Ensure rootful failed: %v", err)
 	}
-	if p.SubUIDFile != "/etc/subuid" {
-		t.Fatalf("SubUIDFile = %q, want /etc/subuid", p.SubUIDFile)
+	want := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	if user != want {
+		t.Fatalf("Ensure rootful user = %+v, want %+v", user, want)
 	}
-	if p.SubGIDFile != "/etc/subgid" {
-		t.Fatalf("SubGIDFile = %q, want /etc/subgid", p.SubGIDFile)
+	if len(r.calls) != 0 {
+		t.Fatalf("expected no runner calls for rootful Ensure, got %v", r.calls)
+	}
+}
+
+func TestLookupNonExit2Error(t *testing.T) {
+	r := &fakeRunner{
+		getentExitCode: 3,
+		getentErr:      errors.New("database enumeration failed"),
+	}
+	p := NewProvisioner(r)
+
+	_, exists, err := p.Lookup(context.Background(), "vw")
+	if err == nil || exists {
+		t.Fatalf("Lookup non-exit-2: exists=%v err=%v, want error", exists, err)
+	}
+
+	r.calls = nil
+	if _, err := p.Ensure(context.Background(), "vw", false); err == nil {
+		t.Fatal("expected Ensure to propagate non-exit-2 Lookup error")
+	}
+	for _, call := range r.calls {
+		if strings.HasPrefix(call, "useradd ") {
+			t.Fatalf("Ensure must not invoke useradd after non-exit-2 Lookup error: %v", r.calls)
+		}
 	}
 }
 

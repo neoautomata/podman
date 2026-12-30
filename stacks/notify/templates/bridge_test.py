@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 import pathlib
+import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,7 @@ class BridgeTest(unittest.TestCase):
             "a/b",
             "key with space",
             "a?b=c",
+            "alerts\n",
         ):
             with self.assertRaises(ValueError):
                 bridge.sanitize_key(bad)
@@ -36,7 +38,7 @@ class BridgeTest(unittest.TestCase):
     def test_sanitize_tag(self) -> None:
         self.assertEqual(bridge.sanitize_tag(""), "")
         self.assertEqual(bridge.sanitize_tag("critical,infra"), "critical,infra")
-        for bad in ("../bad", "tag with space", "a;b"):
+        for bad in ("../bad", "tag with space", "a;b", "infra\n"):
             with self.assertRaises(ValueError):
                 bridge.sanitize_tag(bad)
 
@@ -169,12 +171,32 @@ class BridgeHTTPTest(unittest.TestCase):
         self.apprise_server.server_close()
 
     def _request(
-        self, method: str, path: str, body: bytes | None = None
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        port: int | None = None,
     ) -> tuple[int, str]:
-        conn = http.client.HTTPConnection("127.0.0.1", self.bridge_port, timeout=5)
+        target_port = self.bridge_port if port is None else port
+        conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=5)
         try:
             headers = {"Content-Type": "application/json"} if body is not None else {}
             conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8")
+            return resp.status, text
+        finally:
+            conn.close()
+
+    def _raw_post(
+        self, path: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, str]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.bridge_port, timeout=5)
+        try:
+            conn.putrequest("POST", path)
+            for name, value in (headers or {}).items():
+                conn.putheader(name, value)
+            conn.endheaders()
             resp = conn.getresponse()
             text = resp.read().decode("utf-8")
             return resp.status, text
@@ -187,6 +209,9 @@ class BridgeHTTPTest(unittest.TestCase):
         self.assertEqual(body, "ok\n")
 
         code, _ = self._request("GET", "/missing")
+        self.assertEqual(code, 404)
+
+        code, _ = self._request("POST", "/other", b"{}")
         self.assertEqual(code, 404)
 
     def test_post_forwards_alert_to_apprise(self) -> None:
@@ -212,7 +237,21 @@ class BridgeHTTPTest(unittest.TestCase):
         self.assertEqual(req_body["type"], "failure")
 
     def test_post_rejects_bad_inputs_and_propagates_502(self) -> None:
+        code, _ = self._raw_post("/")
+        self.assertEqual(code, 411)
+
+        code, _ = self._raw_post(
+            "/", {"Content-Length": str(bridge.MAX_BODY_BYTES + 1)}
+        )
+        self.assertEqual(code, 413)
+
         code, _ = self._request("POST", "/?key=..", b"{}")
+        self.assertEqual(code, 400)
+
+        code, _ = self._request("POST", "/?key=alerts%0A", b"{}")
+        self.assertEqual(code, 400)
+
+        code, _ = self._request("POST", "/?tag=infra%0A", b"{}")
         self.assertEqual(code, 400)
 
         code, _ = self._request("POST", "/", b"{not-json")
@@ -224,6 +263,37 @@ class BridgeHTTPTest(unittest.TestCase):
         self.apprise_status = 500
         code, _ = self._request("POST", "/", b'{"status":"firing","alerts":[]}')
         self.assertEqual(code, 502)
+
+    def test_post_returns_502_on_upstream_connection_refused(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+
+        handler_cls = type(
+            "RefusedBridgeHandler",
+            (bridge.BridgeHandler,),
+            {
+                "apprise_base_url": f"http://127.0.0.1:{closed_port}/notify",
+                "default_key": "alerts",
+                "karma_url": "",
+                "log_message": lambda _self, _fmt, *_args: None,
+            },
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            code, body = self._request(
+                "POST",
+                "/",
+                b'{"status":"firing","alerts":[]}',
+                port=server.server_port,
+            )
+            self.assertEqual(code, 502)
+            self.assertEqual(body, "apprise request failed\n")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

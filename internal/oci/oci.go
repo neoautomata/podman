@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -222,6 +223,9 @@ func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
+		if int64(secs) > math.MaxInt64/int64(time.Second) {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(v); err == nil {
@@ -256,8 +260,9 @@ func computeRetryDelay(attempt int, retryAfter string, now time.Time, base, maxD
 }
 
 func drainAndClose(body io.ReadCloser) {
-	// Ignore drain and close errors because the caller discards this response.
+	// Ignore drain error because the caller discards this response.
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	// Ignore close error because the caller discards this response.
 	_ = body.Close()
 }
 

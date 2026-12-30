@@ -141,10 +141,85 @@ func TestCompletionBashCommand(t *testing.T) {
 				invoke: `COMP_WORDS=(podctl exec vw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
 				want:   "vw-ts-custom",
 			},
+			{
+				name:   "secret rm completes first secret name",
+				invoke: `COMP_WORDS=(podctl secret rm vw ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_admin_token",
+			},
+			{
+				name:   "secret rm completes additional secret names",
+				invoke: `COMP_WORDS=(podctl secret rm vw vw_admin_token ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_ts_authkey",
+			},
+			{
+				name:   "secret set completes first secret name",
+				invoke: `COMP_WORDS=(podctl secret set vw ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_admin_token",
+			},
+			{
+				name:   "secret set returns empty after first secret name",
+				invoke: `COMP_WORDS=(podctl secret set vw vw_admin_token ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "secret inspect completes first secret name",
+				invoke: `COMP_WORDS=(podctl secret inspect vw ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_admin_token",
+			},
+			{
+				name:   "secret inspect returns empty after first secret name",
+				invoke: `COMP_WORDS=(podctl secret inspect vw vw_admin_token ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "volume inspect completes multiple volume names",
+				invoke: `COMP_WORDS=(podctl volume inspect vw vw_data ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_cache",
+			},
+			{
+				name:   "volume rm completes multiple volume names",
+				invoke: `COMP_WORDS=(podctl volume rm vw vw_data ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw_cache",
+			},
+			{
+				name:   "inspect completes multiple container names",
+				invoke: `COMP_WORDS=(podctl inspect vw vw-ts-custom ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw-ts-custom",
+			},
+			{
+				name:   "top completes container name at first positional after stack",
+				invoke: `COMP_WORDS=(podctl top vw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw-ts-custom",
+			},
+			{
+				name:   "top returns empty after container name",
+				invoke: `COMP_WORDS=(podctl top vw vw-ts-custom ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "port completes container name at first positional after stack",
+				invoke: `COMP_WORDS=(podctl port vw ""); COMP_CWORD=3; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "vw-ts-custom",
+			},
+			{
+				name:   "port returns empty after container name",
+				invoke: `COMP_WORDS=(podctl port vw vw-ts-custom ""); COMP_CWORD=4; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "container top returns empty after container name",
+				invoke: `COMP_WORDS=(podctl container top vw vw-ts-custom ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
+			{
+				name:   "container port returns empty after container name",
+				invoke: `COMP_WORDS=(podctl container port vw vw-ts-custom ""); COMP_CWORD=5; _podctl_completions; printf '%s\n' "${COMPREPLY[@]}"`,
+				want:   "",
+			},
 		}
 		for _, tc := range bashCases {
 			t.Run(tc.name, func(t *testing.T) {
-				harness := `source "$1"; _podctl_complete_dynamic() { case "$1" in services) printf 'vw-ts-unit\n' ;; containers) printf 'vw-ts-custom\n' ;; *) printf 'gw\nvw\n' ;; esac; }; ` + tc.invoke
+				harness := `source "$1"; _podctl_complete_dynamic() { case "$1" in services) printf 'vw-ts-unit\n' ;; containers) printf 'vw-ts-custom\n' ;; secrets) printf 'vw_admin_token\nvw_ts_authkey\n' ;; volumes) printf 'vw_data\nvw_cache\n' ;; *) printf 'gw\nvw\n' ;; esac; }; ` + tc.invoke
 				out, err := exec.Command(bashBin, "-c", harness, "_", scriptPath).CombinedOutput()
 				if err != nil {
 					t.Fatalf("bash completion harness failed: %v\n%s", err, out)

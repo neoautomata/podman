@@ -1,14 +1,18 @@
 package fsutil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/podctl/podctl/internal/execx"
 )
@@ -329,8 +333,21 @@ func TestWriteAndRemoveFileAsUser(t *testing.T) {
 		t.Fatalf("unexpected runner state: calls=%v stdin=%q", runner.calls, runner.stdin)
 	}
 
-	// Non-root unchanged file runs chmod without rewriting.
-	if err := os.WriteFile(userDst, []byte("user-data"), 0o600); err != nil {
+	// Non-root unchanged content and unchanged mode skips chmod.
+	if err := os.WriteFile(userDst, []byte("user-data"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	runner.calls = nil
+	changed, err = WriteFileAsUser(context.Background(), runner, nonRoot, userDst, []byte("user-data"), 0o640)
+	if err != nil || changed {
+		t.Fatalf("non-root WriteFileAsUser unchanged mode: changed=%v err=%v", changed, err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected no runner calls when mode matches, got %v", runner.calls)
+	}
+
+	// Non-root unchanged content with changed mode runs chmod without rewriting.
+	if err := os.Chmod(userDst, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runner.calls = nil
@@ -367,4 +384,268 @@ func TestWriteAndRemoveFileAsUser(t *testing.T) {
 	if err := RemoveFileAsUser(context.Background(), runner, nonRoot, fifo); err == nil {
 		t.Fatal("expected RemoveFileAsUser to reject FIFO")
 	}
+}
+
+func TestSHA256Hex(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []byte
+		want string
+	}{
+		{
+			name: "nil input",
+			in:   nil,
+			want: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		},
+		{
+			name: "empty slice",
+			in:   []byte(""),
+			want: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		},
+		{
+			name: "abc vector",
+			in:   []byte("abc"),
+			want: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		},
+		{
+			name: "hello world newline",
+			in:   []byte("hello world\n"),
+			want: "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SHA256Hex(tc.in); got != tc.want {
+				t.Fatalf("SHA256Hex(%q) = %s, want %s", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+type localBashRunner struct {
+	mu            sync.Mutex
+	calls         []string
+	overrideStdin io.Reader
+	startedPID    chan int
+}
+
+func (r *localBashRunner) LookPath(file string) (string, error) {
+	return exec.LookPath(file)
+}
+
+func (r *localBashRunner) Run(ctx context.Context, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, name)
+	stdin := opts.Stdin
+	if r.overrideStdin != nil {
+		stdin = r.overrideStdin
+	}
+	pidCh := r.startedPID
+	r.mu.Unlock()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if pidCh != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+
+	if err := cmd.Start(); err != nil {
+		return execx.Result{ExitCode: -1}, err
+	}
+	if pidCh != nil {
+		pidCh <- cmd.Process.Pid
+	}
+
+	err := cmd.Wait()
+	res := execx.Result{
+		Stdout: stdout.String(),
+		Stderr: stderr.String(),
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+		} else {
+			res.ExitCode = -1
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+func (r *localBashRunner) RunAsUser(ctx context.Context, _ execx.TargetUser, opts execx.RunOptions, name string, args ...string) (execx.Result, error) {
+	return r.Run(ctx, opts, name, args...)
+}
+
+func (r *localBashRunner) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
+func (r *localBashRunner) resetCalls() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = nil
+}
+
+func TestWriteFileAsUserRealBash(t *testing.T) {
+	tmp := t.TempDir()
+	nonRoot := execx.TargetUser{Name: "app", UID: 1001, GID: 1001, Home: tmp}
+	runner := &localBashRunner{}
+
+	t.Run("atomic write creates parent directories and sets mode", func(t *testing.T) {
+		runner.resetCalls()
+		dst := filepath.Join(tmp, "nested", "dir", "app.conf")
+		changed, err := WriteFileAsUser(context.Background(), runner, nonRoot, dst, []byte("hello\n"), 0o640)
+		if err != nil || !changed {
+			t.Fatalf("WriteFileAsUser: changed=%v err=%v", changed, err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || string(got) != "hello\n" {
+			t.Fatalf("read written file: data=%q err=%v", got, err)
+		}
+		info, err := os.Stat(dst)
+		if err != nil || info.Mode().Perm() != 0o640 {
+			t.Fatalf("file mode = %o, want 0640 (err=%v)", info.Mode().Perm(), err)
+		}
+		entries, err := os.ReadDir(filepath.Dir(dst))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "app.conf" {
+			t.Fatalf("unexpected directory entries after atomic write: %v", entries)
+		}
+	})
+
+	t.Run("unchanged content and mode skips chmod", func(t *testing.T) {
+		dst := filepath.Join(tmp, "nested", "dir", "app.conf")
+		runner.resetCalls()
+		changed, err := WriteFileAsUser(context.Background(), runner, nonRoot, dst, []byte("hello\n"), 0o640)
+		if err != nil || changed {
+			t.Fatalf("unchanged write: changed=%v err=%v", changed, err)
+		}
+		if got := runner.callCount(); got != 0 {
+			t.Fatalf("expected 0 runner calls when content and mode match, got %d", got)
+		}
+	})
+
+	t.Run("unchanged content with changed mode runs chmod", func(t *testing.T) {
+		dst := filepath.Join(tmp, "nested", "dir", "app.conf")
+		runner.resetCalls()
+		changed, err := WriteFileAsUser(context.Background(), runner, nonRoot, dst, []byte("hello\n"), 0o600)
+		if err != nil || changed {
+			t.Fatalf("mode-only update: changed=%v err=%v", changed, err)
+		}
+		if got := runner.callCount(); got != 1 {
+			t.Fatalf("expected 1 chmod call, got %d", got)
+		}
+		info, err := os.Stat(dst)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("file mode = %o, want 0600 (err=%v)", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("special filenames", func(t *testing.T) {
+		specialDir := filepath.Join(tmp, "special dir")
+		names := []string{
+			"-leading-dash.conf",
+			"spaces and 'quotes' $HOME.conf",
+		}
+		for _, name := range names {
+			dst := filepath.Join(specialDir, name)
+			changed, err := WriteFileAsUser(context.Background(), runner, nonRoot, dst, []byte(name), 0o600)
+			if err != nil || !changed {
+				t.Fatalf("WriteFileAsUser(%q): changed=%v err=%v", name, changed, err)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil || string(got) != name {
+				t.Fatalf("ReadFile(%q): data=%q err=%v", name, got, err)
+			}
+		}
+	})
+
+	t.Run("signal removes partial temp file", func(t *testing.T) {
+		sigDir := filepath.Join(tmp, "sigcleanup")
+		if err := os.MkdirAll(sigDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(sigDir, "target.conf")
+
+		pr, pw := io.Pipe()
+		sigRunner := &localBashRunner{
+			overrideStdin: pr,
+			startedPID:    make(chan int, 1),
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := WriteFileAsUser(context.Background(), sigRunner, nonRoot, dst, []byte("ignored"), 0o600)
+			errCh <- err
+		}()
+
+		pid := <-sigRunner.startedPID
+		// Write partial bytes so cat opens and writes to the temp file, then block waiting for EOF.
+		if _, err := pw.Write([]byte("partial")); err != nil {
+			t.Fatalf("write partial bytes: %v", err)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		foundTmp := false
+		for time.Now().Before(deadline) {
+			entries, err := os.ReadDir(sigDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.Contains(e.Name(), ".tmp.") {
+					if info, statErr := e.Info(); statErr == nil && info.Size() > 0 {
+						foundTmp = true
+						break
+					}
+				}
+			}
+			if foundTmp {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !foundTmp {
+			// Ignore close error on cleanup after timeout failure.
+			_ = pw.Close()
+			t.Fatal("timed out waiting for temp file creation")
+		}
+
+		if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+			// Ignore close error on cleanup after kill failure.
+			_ = pw.Close()
+			t.Fatalf("send SIGTERM to process group %d: %v", pid, err)
+		}
+		// Close pipe writer so any lingering reader unblocks.
+		if err := pw.Close(); err != nil {
+			t.Fatalf("close pipe writer: %v", err)
+		}
+
+		if err := <-errCh; err == nil {
+			t.Fatal("expected WriteFileAsUser to fail after SIGTERM")
+		}
+		// Ignore close error on read side of test pipe after command exit.
+		_ = pr.Close()
+
+		entries, err := os.ReadDir(sigDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("expected temp file removed on SIGTERM, remaining entries: %v", names)
+		}
+	})
 }

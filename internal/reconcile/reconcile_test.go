@@ -2404,3 +2404,219 @@ mode = "none"
 		t.Fatalf("alerts/override.yml = %q, want %q", string(gotOverrideDrop), "owner: prov\n")
 	}
 }
+
+func TestEnsureHostVarsValidatesExistingValues(t *testing.T) {
+	varsPath := filepath.Join(t.TempDir(), "vars.toml")
+	st := &config.Stack{
+		Name: "vw",
+		HostVars: []config.HostVarSpec{
+			{
+				Name:      "public_host",
+				Prompt:    "Public host",
+				Sensitive: true,
+				Pattern:   `^[a-z0-9.-]+$`,
+			},
+		},
+	}
+	eng := &Engine{}
+
+	t.Run("empty_existing_value_fails", func(t *testing.T) {
+		hv := &config.HostVars{
+			Global: map[string]string{},
+			Stacks: map[string]map[string]string{
+				"vw": {"public_host": ""},
+			},
+		}
+		for _, dryRun := range []bool{false, true} {
+			_, err := eng.ensureHostVars(context.Background(), st, hv, Options{
+				VarsPath: varsPath,
+				DryRun:   dryRun,
+			})
+			if err == nil {
+				t.Fatalf("expected error for empty host var (dryRun=%v)", dryRun)
+			}
+			for _, want := range []string{"public_host", "vw", varsPath} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q missing %q", err.Error(), want)
+				}
+			}
+		}
+	})
+
+	t.Run("pattern_mismatch_fails_without_leaking_value", func(t *testing.T) {
+		secretVal := "BAD HOST VALUE!"
+		hv := &config.HostVars{
+			Global: map[string]string{},
+			Stacks: map[string]map[string]string{
+				"vw": {"public_host": secretVal},
+			},
+		}
+		_, err := eng.ensureHostVars(context.Background(), st, hv, Options{VarsPath: varsPath})
+		if err == nil {
+			t.Fatal("expected error for pattern-violating host var")
+		}
+		for _, want := range []string{"public_host", "vw", varsPath} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), secretVal) {
+			t.Fatalf("error %q leaked sensitive value", err.Error())
+		}
+	})
+
+	t.Run("dry_run_missing_uses_placeholder", func(t *testing.T) {
+		hv := &config.HostVars{
+			Global: map[string]string{},
+			Stacks: map[string]map[string]string{},
+		}
+		got, err := eng.ensureHostVars(context.Background(), st, hv, Options{
+			VarsPath: varsPath,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error in dry-run with missing var: %v", err)
+		}
+		if got["public_host"] != "<missing:public_host>" {
+			t.Fatalf("got %q, want placeholder", got["public_host"])
+		}
+	})
+
+	t.Run("valid_existing_value_passes", func(t *testing.T) {
+		hv := &config.HostVars{
+			Global: map[string]string{},
+			Stacks: map[string]map[string]string{
+				"vw": {"public_host": "vault.example.test"},
+			},
+		}
+		got, err := eng.ensureHostVars(context.Background(), st, hv, Options{VarsPath: varsPath})
+		if err != nil {
+			t.Fatalf("unexpected error for valid host var: %v", err)
+		}
+		if got["public_host"] != "vault.example.test" {
+			t.Fatalf("got %q, want vault.example.test", got["public_host"])
+		}
+	})
+}
+
+func TestRemoveDeletesStateWhenReceiverReloadFails(t *testing.T) {
+	repo := buildTestRepo(t)
+	tmp := t.TempDir()
+	homes := filepath.Join(tmp, "homes")
+	stateDir := filepath.Join(tmp, "state")
+	varsPath := filepath.Join(tmp, "vars.toml")
+	systemdDir := filepath.Join(tmp, "systemd")
+
+	runner := newMockReconcileRunner(homes)
+	store := state.NewStore(stateDir)
+	eng := &Engine{
+		Runner: runner,
+		Provisioner: &sysuser.Provisioner{
+			Runner:     runner,
+			SubUIDFile: filepath.Join(tmp, "subuid"),
+			SubGIDFile: filepath.Join(tmp, "subgid"),
+		},
+		StateStore: store,
+		Prompter: mapPrompter{values: map[string]string{
+			"vw_admin_token": "super-secret-token",
+			"public_host":    "vault.example.test",
+		}},
+		Out: &bytes.Buffer{},
+	}
+
+	stacks, err := config.DiscoverStacks(repo)
+	if err != nil {
+		t.Fatalf("DiscoverStacks: %v", err)
+	}
+	if _, err := eng.Apply(context.Background(), stacks, allStackNames(stacks), Options{
+		BinPath:    "/usr/local/bin/podctl",
+		VarsPath:   varsPath,
+		SystemdDir: systemdDir,
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	runner.reloadFailFor["caddy:caddy"] = true
+	err = eng.Remove(context.Background(), stacks, "vw", false)
+	if err == nil {
+		t.Fatal("expected Remove to return receiver reload error")
+	}
+	if !strings.Contains(err.Error(), "removed stack vw state") || !strings.Contains(err.Error(), "reload") {
+		t.Fatalf("unexpected Remove error: %v", err)
+	}
+
+	loaded, loadErr := store.Load("vw")
+	if loadErr != nil {
+		t.Fatalf("StateStore.Load after Remove: %v", loadErr)
+	}
+	if loaded != nil {
+		t.Fatalf("expected state/vw.json to be deleted, but state still exists: %+v", loaded)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "vw.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected state/vw.json to be absent, got stat error: %v", statErr)
+	}
+}
+
+func TestApplyFileModeDriftAndSkipUnchanged(t *testing.T) {
+	tmp := t.TempDir()
+	runner := newMockReconcileRunner(tmp)
+	eng := &Engine{Runner: runner}
+	user := execx.TargetUser{Name: "app", UID: 1001, GID: 1001, Home: tmp}
+	dst := filepath.Join(tmp, "config.txt")
+	content := []byte("hello\n")
+
+	if err := os.WriteFile(dst, content, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Chmod(dst, 0o644); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+
+	action, err := eng.applyFile(context.Background(), user, dst, content, 0o644, false)
+	if err != nil {
+		t.Fatalf("applyFile unchanged: %v", err)
+	}
+	if action != "unchanged" {
+		t.Fatalf("action = %q, want unchanged", action)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected zero runner calls for unchanged file, got %v", runner.calls)
+	}
+
+	action, err = eng.applyFile(context.Background(), user, dst, content, 0o600, false)
+	if err != nil {
+		t.Fatalf("applyFile mode drift: %v", err)
+	}
+	if action != "update" {
+		t.Fatalf("action = %q, want update", action)
+	}
+	if len(runner.calls) == 0 {
+		t.Fatal("expected WriteFileAsUser call for mode drift")
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatalf("Stat after mode update: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	callsBefore := len(runner.calls)
+	action, err = eng.applyFile(context.Background(), user, dst, content, 0o644, true)
+	if err != nil {
+		t.Fatalf("applyFile dry-run mode drift: %v", err)
+	}
+	if action != "update" {
+		t.Fatalf("dry-run action = %q, want update", action)
+	}
+	if len(runner.calls) != callsBefore {
+		t.Fatalf("expected no runner calls during dry-run, got %v", runner.calls[callsBefore:])
+	}
+	info, err = os.Stat(dst)
+	if err != nil {
+		t.Fatalf("Stat after dry-run: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("dry-run modified file mode to %04o", info.Mode().Perm())
+	}
+}

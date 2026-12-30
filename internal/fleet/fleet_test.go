@@ -242,7 +242,15 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 		m := newTestManager(t, r)
 		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
-			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw.service",
+				Update: config.UpdateSpec{
+					Mode:   "delayed",
+					Images: []config.UpdateImageSpec{{Repo: "docker.io/vaultwarden/server"}},
+				},
+			},
 		}
 		if _, err := m.Status(context.Background(), stacks, nil); err == nil {
 			t.Fatal("expected systemctl error to propagate")
@@ -300,7 +308,15 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 		m := newTestManager(t, r)
 		markApplied(t, m, "vw", "vw")
 		stacks := map[string]*config.Stack{
-			"vw": {Name: "vw", User: "vw", PrimaryUnit: "vw.service", Update: config.UpdateSpec{Mode: "delayed"}},
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw.service",
+				Update: config.UpdateSpec{
+					Mode:   "delayed",
+					Images: []config.UpdateImageSpec{{Repo: "docker.io/vaultwarden/server"}},
+				},
+			},
 		}
 		got, err := m.Status(context.Background(), stacks, nil)
 		if err != nil {
@@ -308,6 +324,91 @@ func TestStatusTimerModesAndErrors(t *testing.T) {
 		}
 		if len(got) != 1 || got[0].Timer != "inactive" || got[0].TimerUnit != "podctl-update.timer" {
 			t.Fatalf("unexpected status on exit code 4: %+v", got)
+		}
+	})
+
+	t.Run("persisted podman mode overrides config delayed mode", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		m := newTestManager(t, r)
+		if err := m.StateStore.Save(state.StackState{Stack: "vw", User: "vw", UpdateMode: "podman"}); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw.service",
+				Update: config.UpdateSpec{
+					Mode:   "delayed",
+					Images: []config.UpdateImageSpec{{Repo: "docker.io/vaultwarden/server"}},
+				},
+			},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].TimerUnit != "podman-auto-update.timer" || got[0].Timer != "active" {
+			t.Fatalf("expected podman-auto-update.timer active, got %+v", got)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if strings.Contains(joined, "podctl-update.timer") {
+			t.Fatalf("did not expect podctl-update.timer query when persisted mode is podman:\n%s", joined)
+		}
+	})
+
+	t.Run("persisted none mode skips timer query", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		m := newTestManager(t, r)
+		if err := m.StateStore.Save(state.StackState{Stack: "vw", User: "vw", UpdateMode: "none"}); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw.service",
+				Update: config.UpdateSpec{
+					Mode:   "delayed",
+					Images: []config.UpdateImageSpec{{Repo: "docker.io/vaultwarden/server"}},
+				},
+			},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].TimerUnit != "" || got[0].Timer != "disabled" {
+			t.Fatalf("expected empty TimerUnit and disabled Timer, got %+v", got)
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "is-active") {
+			t.Fatalf("did not expect systemctl is-active call for persisted none mode:\n%s", strings.Join(r.calls, "\n"))
+		}
+	})
+
+	t.Run("delayed mode with zero update targets skips timer query", func(t *testing.T) {
+		r := &mockFleetRunner{}
+		m := newTestManager(t, r)
+		if err := m.StateStore.Save(state.StackState{Stack: "vw", User: "vw", UpdateMode: "delayed"}); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+		stacks := map[string]*config.Stack{
+			"vw": {
+				Name:        "vw",
+				User:        "vw",
+				PrimaryUnit: "vw.service",
+				Update:      config.UpdateSpec{Mode: "delayed"},
+			},
+		}
+		got, err := m.Status(context.Background(), stacks, nil)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if len(got) != 1 || got[0].TimerUnit != "" || got[0].Timer != "disabled" {
+			t.Fatalf("expected empty TimerUnit and disabled Timer, got %+v", got)
+		}
+		if strings.Contains(strings.Join(r.calls, "\n"), "is-active") {
+			t.Fatalf("did not expect systemctl is-active call when stack has no update targets:\n%s", strings.Join(r.calls, "\n"))
 		}
 	})
 
@@ -588,6 +689,34 @@ func TestLogsBuildsJournalctlArgs(t *testing.T) {
 		if err := m.Logs(context.Background(), st, badContainer, false, 10, "", &out, &errBuf); err == nil {
 			t.Fatalf("expected error for invalid container name %q", badContainer)
 		}
+	}
+
+	stNoContainers := &config.Stack{
+		Name:       "vw",
+		User:       "vw",
+		StartUnits: []string{"vw-kube.service", "vw-helper.service"},
+		Units:      []string{"vw.kube"},
+	}
+	if err := m.Logs(context.Background(), stNoContainers, "", false, 20, "", &out, &errBuf); err != nil {
+		t.Fatalf("Logs fallback to EffectiveStartUnits failed: %v", err)
+	}
+	wantFallback := "[vw] journalctl --no-pager --user -u vw-kube.service -u vw-helper.service -n 20"
+	if got := r.calls[len(r.calls)-1]; got != wantFallback {
+		t.Fatalf("unexpected fallback journalctl call:\ngot:  %s\nwant: %s", got, wantFallback)
+	}
+
+	callsBefore := len(r.calls)
+	stNoUnits := &config.Stack{
+		Name:  "vw",
+		User:  "vw",
+		Units: []string{"vw-internal.network"},
+	}
+	if err := m.Logs(context.Background(), stNoUnits, "", false, 20, "", &out, &errBuf); err == nil {
+		t.Fatal("expected error when stack has no container or start units")
+	}
+	if len(r.calls) != callsBefore+1 {
+		// Only getent lookup runs. The journalctl command must not run.
+		t.Fatalf("expected only user lookup without journalctl call, got calls: %v", r.calls[callsBefore:])
 	}
 }
 

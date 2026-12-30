@@ -928,3 +928,39 @@ func TestContainerCopyHostAndContainerDirections(t *testing.T) {
 		t.Fatalf("expected [] for empty ImageList, got %s", b)
 	}
 }
+
+func TestWriteAtomicFileFromReader(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "target.txt")
+
+	if err := writeAtomicFileFromReader(dst, strings.NewReader("first-version"), 0o600, nil); err != nil {
+		t.Fatalf("initial writeAtomicFileFromReader failed: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || string(data) != "first-version" {
+		t.Fatalf("read written file: data=%q err=%v", string(data), err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 mode, got %v err=%v", info.Mode().Perm(), err)
+	}
+
+	hookErr := errors.New("abort rename")
+	if err := writeAtomicFileFromReader(dst, strings.NewReader("second-version"), 0o640, func() error {
+		return hookErr
+	}); !errors.Is(err, hookErr) {
+		t.Fatalf("expected hookErr, got %v", err)
+	}
+	data, err = os.ReadFile(dst)
+	if err != nil || string(data) != "first-version" {
+		t.Fatalf("expected original content preserved after beforeRename error, got %q err=%v", string(data), err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "target.txt" {
+		t.Fatalf("expected no leftover temp files, got %v", entries)
+	}
+}

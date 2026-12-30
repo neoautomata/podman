@@ -180,8 +180,8 @@ func Sync(ctx context.Context, runner execx.Runner, repoPath, branch string, all
 		res.AfterRev = afterBranchRev
 
 		if beforeBranchRev != afterBranchRev || parentRev != afterBranchRev {
-			if _, err := runner.Run(ctx, opts, "jj", "new", "--", branch); err != nil {
-				return res, fmt.Errorf("jj new -- %s: %w", branch, err)
+			if _, err := runner.Run(ctx, opts, "jj", "new", "--", afterBranchRev); err != nil {
+				return res, fmt.Errorf("jj new -- %s: %w", afterBranchRev, err)
 			}
 		}
 		res.AnyChanged = res.BeforeRev != res.AfterRev

@@ -13,8 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY_BYTES = 1 << 20  # 1 MiB
 MAX_RESPONSE_BYTES = 65536
 REQUEST_TIMEOUT_SECS = 15
-VALID_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-VALID_TAG_RE = re.compile(r"^[A-Za-z0-9._,-]{1,128}$")
+VALID_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+VALID_TAG_RE = re.compile(r"^[A-Za-z0-9._,-]{1,128}\Z")
 
 
 def sanitize_key(raw_key: str) -> str:

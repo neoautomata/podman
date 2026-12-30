@@ -15,7 +15,7 @@ Store that local path in `/etc/podctl/vars.toml` when `podctl` prompts for `brd_
 
 ## Components
 
-- `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It mounts `~brd/config/config.json` read-only at `/config/config.json` and mounts `brd-data.volume` at `/data`. It sets `ShmSize=256m` for headless Chromium and injects `TS_AUTHKEY` from the `brd_ts_authkey` secret.
+- `brd.container.tmpl`: `brd` server built from `brd.containerfile` (`localhost/brd:latest`). It sets `UserNS=keep-id:uid=10001,gid=10001` so container UID `10001` maps to host user `brd` and reads `0600` `~brd/config/config.json`. It mounts `~brd/config/config.json` read-only at `/config/config.json` and `brd-data.volume` at `/data`. It sets `ShmSize=256m` for headless Chromium and injects `TS_AUTHKEY` from `brd_ts_authkey`.
 - `brd.containerfile`: Multi-stage build using `golang:1.27-alpine` and `alpine:3.25` with Chromium and fonts. The container runs as non-root user `app` (`10001:10001`) with `/data` owned by `10001:10001`.
 - `brd-data.volume`: Persistent storage volume for notes (`contents/`), Google OAuth2 files (`client_secret.json`, `token.json`), Tailscale `tsnet` state (`tailscale/`), and rendered display files (`screenshots/`, `imgs/`).
 - `drops/brd.caddy`: HTTPS Caddy route for `brd.{$SITE_DOMAIN}`, dropped into `gw`'s `services` slot.
@@ -90,6 +90,13 @@ Start the stack and check its status:
 sudo podctl apply brd
 sudo podctl status brd
 ```
+
+> [!NOTE]
+> If `brd-data.volume` ran previously without `UserNS=keep-id`, reset its ownership to `brd:brd` (`0:0` in `podman unshare`) once before starting `brd`:
+>
+> ```bash
+> sudo runuser -u brd -- podman unshare chown -R 0:0 "$(sudo runuser -u brd -- podman volume inspect brd-data --format '{{.Mountpoint}}')"
+> ```
 
 ## Updating `brd`
 

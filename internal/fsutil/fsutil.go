@@ -235,13 +235,15 @@ func WriteFileAtomic(dst string, data []byte, perm fs.FileMode) (bool, error) {
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("target path must be a regular file: %s", dst)
 		}
-		existing, _, exists, readErr := ReadFileNoFollowLimited(dst, int64(len(data)))
+		existing, existingPerm, exists, readErr := ReadFileNoFollowLimited(dst, int64(len(data)))
 		if readErr != nil && !errors.Is(readErr, ErrFileTooLarge) {
 			return false, readErr
 		}
 		if readErr == nil && exists && bytes.Equal(existing, data) {
-			if chmodErr := os.Chmod(dst, perm); chmodErr != nil {
-				return false, fmt.Errorf("set permissions on %s: %w", dst, chmodErr)
+			if existingPerm != perm.Perm() {
+				if chmodErr := os.Chmod(dst, perm.Perm()); chmodErr != nil {
+					return false, fmt.Errorf("set permissions on %s: %w", dst, chmodErr)
+				}
 			}
 			return false, nil
 		}
@@ -319,14 +321,16 @@ func WriteFileAsUser(ctx context.Context, runner execx.Runner, user execx.Target
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("target path must be a regular file: %s", dst)
 		}
-		existing, _, exists, readErr := ReadFileNoFollowLimited(dst, int64(len(data)))
+		existing, existingPerm, exists, readErr := ReadFileNoFollowLimited(dst, int64(len(data)))
 		if readErr != nil && !errors.Is(readErr, ErrFileTooLarge) {
 			return false, readErr
 		}
 		if readErr == nil && exists && bytes.Equal(existing, data) {
-			modeStr := fmt.Sprintf("%04o", perm.Perm())
-			if _, chmodErr := runner.RunAsUser(ctx, user, execx.RunOptions{}, "chmod", modeStr, "--", dst); chmodErr != nil {
-				return false, fmt.Errorf("set permissions on %s as %s: %w", dst, user.Name, chmodErr)
+			if existingPerm != perm.Perm() {
+				modeStr := fmt.Sprintf("%04o", perm.Perm())
+				if _, chmodErr := runner.RunAsUser(ctx, user, execx.RunOptions{}, "chmod", modeStr, "--", dst); chmodErr != nil {
+					return false, fmt.Errorf("set permissions on %s as %s: %w", dst, user.Name, chmodErr)
+				}
 			}
 			return false, nil
 		}
@@ -341,12 +345,18 @@ perm="$2"
 dst_dir="$(dirname -- "$dst")"
 dst_base="$(basename -- "$dst")"
 mkdir -p -- "$dst_dir"
+tmp_file=""
+trap 'if [[ -n "$tmp_file" ]]; then rm -f -- "$tmp_file" 2>/dev/null || true; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 tmp_file="$(mktemp "$dst_dir/.${dst_base}.tmp.XXXXXX")"
-trap 'rm -f -- "$tmp_file" 2>/dev/null || true' EXIT
 cat >"$tmp_file"
 chmod "$perm" -- "$tmp_file"
+sync -- "$tmp_file"
 mv -fT -- "$tmp_file" "$dst"
-trap - EXIT
+sync -- "$dst_dir"
+trap - EXIT INT TERM HUP
 `
 	_, err := runner.RunAsUser(ctx, user, execx.RunOptions{
 		Stdin: bytes.NewReader(data),

@@ -9,6 +9,7 @@ Image=ghcr.io/linuxserver/wireguard:latest
 Pull=missing
 Pod=gw.pod
 
+# This unit omits DropCapability=ALL because linuxserver/wireguard s6-overlay needs default capabilities to drop privileges.
 # Kernel WireGuard capability, TUN fallback device, and routing sysctl.
 NoNewPrivileges=true
 AddDevice=/dev/net/tun:/dev/net/tun

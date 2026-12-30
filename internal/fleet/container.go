@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/podctl/podctl/internal/config"
 	"github.com/podctl/podctl/internal/execx"
@@ -788,6 +789,11 @@ func writeAtomicFileFromReader(absPath string, r io.Reader, mode fs.FileMode, be
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		// Ignore close error because the deferred cleanup removes tmp and the sync error is primary.
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -800,5 +806,18 @@ func writeAtomicFileFromReader(absPath string, r io.Reader, mode fs.FileMode, be
 		return err
 	}
 	cleanup = false
+
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := dirFile.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+		// Ignore close error on directory sync failure because the sync error is primary.
+		_ = dirFile.Close()
+		return err
+	}
+	if err := dirFile.Close(); err != nil {
+		return err
+	}
 	return nil
 }

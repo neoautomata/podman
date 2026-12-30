@@ -75,13 +75,19 @@ func InjectPodmanAutoUpdate(unitContent []byte) ([]byte, error) {
 		if !inContainer {
 			continue
 		}
-		if k, _, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "AutoUpdate" {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if key == "AutoUpdate" {
 			return unitContent, nil
 		}
-		if line == "Pull=missing" && pullIdx == -1 {
+		if key == "Pull" && val == "missing" && pullIdx == -1 {
 			pullIdx = i
 		}
-		if strings.HasPrefix(line, "Image=") && imageIdx == -1 {
+		if key == "Image" && imageIdx == -1 {
 			imageIdx = i
 		}
 	}

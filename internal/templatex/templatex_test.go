@@ -154,4 +154,33 @@ func TestInjectPodmanAutoUpdate(t *testing.T) {
 	if string(crlfOut) != crlfWant {
 		t.Fatalf("unexpected CRLF output: %q, want %q", string(crlfOut), crlfWant)
 	}
+
+	// Match Image and Pull=missing with whitespace around '='.
+	wsCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "spaced Image without Pull",
+			src:  "[Container]\nImage = example/app:latest\nPod=app.pod\n",
+			want: "[Container]\nImage = example/app:latest\nAutoUpdate=registry\nPod=app.pod\n",
+		},
+		{
+			name: "spaced Pull=missing preferred over spaced Image",
+			src:  "[Container]\nImage = example/app:latest\nPull\t=\tmissing\nPod=app.pod\n",
+			want: "[Container]\nImage = example/app:latest\nPull\t=\tmissing\nAutoUpdate=registry\nPod=app.pod\n",
+		},
+	}
+	for _, tc := range wsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := InjectPodmanAutoUpdate([]byte(tc.src))
+			if err != nil {
+				t.Fatalf("InjectPodmanAutoUpdate failed: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", string(got), tc.want)
+			}
+		})
+	}
 }

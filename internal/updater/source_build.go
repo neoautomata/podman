@@ -351,7 +351,7 @@ func (u *Updater) stageBuildSecrets(
 			return nil, noop, fmt.Errorf("validate build secret file %s: %w", srcPath, err)
 		}
 		cleanSrc := filepath.Clean(srcPath)
-		data, _, exists, err := fsutil.ReadFileNoFollowLimited(cleanSrc, maxBuildSecretBytes)
+		data, perm, exists, err := fsutil.ReadFileNoFollowLimited(cleanSrc, maxBuildSecretBytes)
 		if err != nil {
 			cleanup()
 			return nil, noop, fmt.Errorf("read build secret file %s: %w", cleanSrc, err)
@@ -359,6 +359,9 @@ func (u *Updater) stageBuildSecrets(
 		if !exists {
 			cleanup()
 			return nil, noop, fmt.Errorf("build secret file not found: %s", cleanSrc)
+		}
+		if perm&0o077 != 0 {
+			u.logf("[WARN] Build secret file %s has mode %04o. Restrict it to 0600.\n", cleanSrc, perm)
 		}
 		dst := filepath.Join(secretDir, bsf.ID)
 		if _, err := fsutil.WriteFileAsUser(ctx, u.Runner, user, dst, data, 0o600); err != nil {

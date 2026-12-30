@@ -252,8 +252,10 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 		}
 
 		applied := true
+		var stState *state.StackState
 		if m.StateStore != nil {
-			stState, loadErr := m.StateStore.Load(st.Name)
+			var loadErr error
+			stState, loadErr = m.StateStore.Load(st.Name)
 			if loadErr != nil {
 				return nil, fmt.Errorf("load state for stack %s: %w", st.Name, loadErr)
 			}
@@ -291,19 +293,23 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 		}
 
 		t := stackTarget{stack: st, user: user}
+		effectiveMode := st.Update.Mode
+		if stState != nil && stState.UpdateMode != "" {
+			effectiveMode = stState.UpdateMode
+		}
 		timerName := ""
 		timerState := "disabled"
-		if st.Update.Mode != "none" {
+		if effectiveMode != "none" && (effectiveMode != "delayed" || st.Update.HasUpdateTargets()) {
 			timerName = "podctl-update.timer"
-			if st.Update.Mode == "podman" {
+			if effectiveMode == "podman" {
 				timerName = "podman-auto-update.timer"
 			}
-			if st.Update.Mode != "podman" && globalTimerChecked {
+			if effectiveMode != "podman" && globalTimerChecked {
 				timerState = globalTimerState
 			} else {
 				var tRes execx.Result
 				var tErr error
-				if st.Update.Mode == "podman" {
+				if effectiveMode == "podman" {
 					tRes, tErr = m.Runner.RunAsUser(ctx, user, execx.RunOptions{},
 						"systemctl", execx.SystemctlArgs(user, "is-active", timerName)...)
 				} else {
@@ -322,7 +328,7 @@ func (m *Manager) Status(ctx context.Context, allStacks map[string]*config.Stack
 				if s := execx.TrimOutput(tRes.Stdout); s != "" {
 					timerState = s
 				}
-				if st.Update.Mode != "podman" {
+				if effectiveMode != "podman" {
 					globalTimerChecked = true
 					globalTimerState = timerState
 				}
@@ -433,12 +439,23 @@ func (m *Manager) Logs(ctx context.Context, st *config.Stack, container string, 
 		}
 		args = append(args, "-u", unit)
 	} else {
+		unitCount := 0
 		for _, u := range st.Units {
 			unitName := strings.TrimSuffix(u, ".tmpl")
 			if strings.HasSuffix(unitName, ".container") {
 				svc := strings.TrimSuffix(unitName, ".container") + ".service"
 				args = append(args, "-u", svc)
+				unitCount++
 			}
+		}
+		if unitCount == 0 {
+			for _, u := range st.EffectiveStartUnits() {
+				args = append(args, "-u", u)
+				unitCount++
+			}
+		}
+		if unitCount == 0 {
+			return fmt.Errorf("stack %s defines no loggable units", st.Name)
 		}
 	}
 	if follow {

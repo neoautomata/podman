@@ -234,7 +234,7 @@ _podctl_completions() {
       elif [[ ${#pos[@]} -eq 1 ]]; then
         stacks="$(_podctl_complete_dynamic stacks)"
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
-      elif [[ ${#pos[@]} -ge 2 && ( "${pos[0]}" == "set" || "${pos[0]}" == "inspect" || "${pos[0]}" == "rm" ) ]]; then
+      elif [[ ( "${pos[0]}" == "rm" && ${#pos[@]} -ge 2 ) || ( ( "${pos[0]}" == "set" || "${pos[0]}" == "inspect" ) && ${#pos[@]} -eq 2 ) ]]; then
         local secrets=""
         secrets="$(_podctl_complete_dynamic secrets "${pos[1]}")"
         mapfile -t COMPREPLY < <(compgen -W "$secrets" -- "$cur")
@@ -260,7 +260,7 @@ _podctl_completions() {
       elif [[ ${#pos[@]} -eq 1 ]]; then
         stacks="$(_podctl_complete_dynamic stacks)"
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
-      elif [[ ${#pos[@]} -eq 2 && "${pos[0]}" != "create" ]]; then
+      elif [[ ( ( "${pos[0]}" == "inspect" || "${pos[0]}" == "rm" ) && ${#pos[@]} -ge 2 ) || ( ( "${pos[0]}" == "export" || "${pos[0]}" == "import" ) && ${#pos[@]} -eq 2 ) ]]; then
         local vols=""
         vols="$(_podctl_complete_dynamic volumes "${pos[1]}")"
         mapfile -t COMPREPLY < <(compgen -W "$vols" -- "$cur")
@@ -357,7 +357,7 @@ _podctl_completions() {
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
       fi
       ;;
-    inspect|top|port)
+    inspect)
       if [[ "$cur" == -* ]]; then
         mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
         return 0
@@ -366,6 +366,20 @@ _podctl_completions() {
         stacks="$(_podctl_complete_dynamic stacks)"
         mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
       elif [[ ${#pos[@]} -ge 1 ]]; then
+        local ctrs=""
+        ctrs="$(_podctl_complete_dynamic containers "${pos[0]}")"
+        mapfile -t COMPREPLY < <(compgen -W "$ctrs" -- "$cur")
+      fi
+      ;;
+    top|port)
+      if [[ "$cur" == -* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "--help" -- "$cur")
+        return 0
+      fi
+      if [[ ${#pos[@]} -eq 0 ]]; then
+        stacks="$(_podctl_complete_dynamic stacks)"
+        mapfile -t COMPREPLY < <(compgen -W "$stacks" -- "$cur")
+      elif [[ ${#pos[@]} -eq 1 ]]; then
         local ctrs=""
         ctrs="$(_podctl_complete_dynamic containers "${pos[0]}")"
         mapfile -t COMPREPLY < <(compgen -W "$ctrs" -- "$cur")
@@ -447,6 +461,12 @@ _podctl_completions() {
           mapfile -t COMPREPLY < <(compgen -W "$ctrs" -- "$cur")
         elif [[ "${pos[0]}" == "cp" ]]; then
           mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+        elif [[ "${pos[0]}" == "top" || "${pos[0]}" == "port" ]]; then
+          if [[ ${#pos[@]} -eq 2 ]]; then
+            local ctrs=""
+            ctrs="$(_podctl_complete_dynamic containers "${pos[1]}")"
+            mapfile -t COMPREPLY < <(compgen -W "$ctrs" -- "$cur")
+          fi
         else
           local ctrs=""
           ctrs="$(_podctl_complete_dynamic containers "${pos[1]}")"

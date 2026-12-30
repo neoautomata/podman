@@ -42,6 +42,7 @@ func (s *stubSelector) SelectEligible(_ context.Context, _, _ string, minAge tim
 type mockUpdaterRunner struct {
 	calls              []string
 	localDigest        string
+	localDigests       map[string]string
 	localID            string
 	pullFails          bool
 	pullStallRepo      string
@@ -54,6 +55,7 @@ type mockUpdaterRunner struct {
 	restartAlways      bool
 	restartCount       int
 	serviceActive      bool
+	serviceActiveMap   map[string]bool
 	isActiveExitCode   int
 	isActiveErr        error
 	pruneErr           error
@@ -88,6 +90,11 @@ func (m *mockUpdaterRunner) Run(ctx context.Context, opts execx.RunOptions, name
 						return execx.Result{ExitCode: 1}, errors.New("inspect failed")
 					}
 					return execx.Result{Stdout: m.localID + "\n"}, nil
+				}
+				if m.localDigests != nil && len(args) >= 5 {
+					if d, ok := m.localDigests[args[4]]; ok {
+						return execx.Result{Stdout: d + "\n"}, nil
+					}
 				}
 				return execx.Result{Stdout: m.localDigest + "\n"}, nil
 			}
@@ -138,6 +145,15 @@ func (m *mockUpdaterRunner) Run(ctx context.Context, opts execx.RunOptions, name
 		if sub == "is-active" {
 			if m.isActiveErr != nil {
 				return execx.Result{ExitCode: m.isActiveExitCode}, m.isActiveErr
+			}
+			if m.serviceActiveMap != nil && len(args) > 0 {
+				svc := args[len(args)-1]
+				if active, ok := m.serviceActiveMap[svc]; ok {
+					if active {
+						return execx.Result{}, nil
+					}
+					return execx.Result{ExitCode: 3}, errors.New("inactive")
+				}
 			}
 			if m.serviceActive {
 				return execx.Result{}, nil
@@ -919,7 +935,7 @@ func TestUpdaterPrunesUnusedImagesAfterSuccessfulUpdate(t *testing.T) {
 		}
 	})
 
-	t.Run("skips prune when updated service is inactive", func(t *testing.T) {
+	t.Run("prunes only dangling images when updated service is inactive", func(t *testing.T) {
 		r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: false}
 		var buf bytes.Buffer
 		u := New(r, sel, &buf)
@@ -927,11 +943,96 @@ func TestUpdaterPrunesUnusedImagesAfterSuccessfulUpdate(t *testing.T) {
 		if err != nil || len(res) != 1 || res[0].Action != "updated" {
 			t.Fatalf("inactive service update failed: res=%+v err=%v", res, err)
 		}
-		if strings.Contains(strings.Join(r.calls, "\n"), "podman image prune") {
-			t.Fatalf("inactive service update must skip prune: %v", r.calls)
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "podman image prune --force") {
+			t.Fatalf("inactive service update must run dangling-only prune, got:\n%s", joined)
 		}
-		if !strings.Contains(buf.String(), "Skipping image prune") {
-			t.Fatalf("expected skip log message, got %q", buf.String())
+		if strings.Contains(joined, "podman image prune --all") {
+			t.Fatalf("inactive service update must not pass --all to prune, got:\n%s", joined)
+		}
+		if !strings.Contains(buf.String(), "Pruning dangling images") {
+			t.Fatalf("expected dangling prune log message, got %q", buf.String())
+		}
+	})
+
+	t.Run("multi-service stack drops --all when up-to-date service is inactive", func(t *testing.T) {
+		const (
+			digestA = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+			digestB = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		)
+		multiStack := &config.Stack{
+			Name: "multi",
+			Update: config.UpdateSpec{
+				Mode:       "delayed",
+				MinAgeDays: 7,
+				Images: []config.UpdateImageSpec{
+					{
+						Repo:       "docker.io/example/svc-a",
+						LocalImage: "docker.io/example/svc-a:latest",
+						TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+						Service:    "multi-a.service",
+					},
+					{
+						Repo:       "docker.io/example/svc-b",
+						LocalImage: "docker.io/example/svc-b:latest",
+						TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+						Service:    "multi-b.service",
+					},
+				},
+			},
+		}
+		multiSel := &mapSelector{
+			cands: map[string]oci.Candidate{
+				"docker.io/example/svc-a": {Repo: "docker.io/example/svc-a", Tag: "2.0.0", Digest: digestA},
+				"docker.io/example/svc-b": {Repo: "docker.io/example/svc-b", Tag: "1.0.0", Digest: digestB},
+			},
+		}
+
+		// Service A updates (active), Service B is up-to-date (inactive) -> dangling-only prune.
+		rInactiveB := &mockUpdaterRunner{
+			localID: "prev-id",
+			localDigests: map[string]string{
+				"docker.io/example/svc-a:latest": "sha256:old-a",
+				"docker.io/example/svc-b:latest": digestB,
+			},
+			serviceActiveMap: map[string]bool{
+				"multi-a.service": true,
+				"multi-b.service": false,
+			},
+		}
+		var bufInactive bytes.Buffer
+		uInactive := New(rInactiveB, multiSel, &bufInactive)
+		res, err := uInactive.UpdateStack(context.Background(), multiStack, rootUser, Options{StateDir: t.TempDir()})
+		if err != nil || len(res) != 2 || res[0].Action != "updated" || res[1].Action != "up-to-date" {
+			t.Fatalf("unexpected multi-service result: res=%+v err=%v", res, err)
+		}
+		joined := strings.Join(rInactiveB.calls, "\n")
+		if !strings.Contains(joined, "podman image prune --force") {
+			t.Fatalf("expected dangling-only prune, got:\n%s", joined)
+		}
+		if strings.Contains(joined, "podman image prune --all") {
+			t.Fatalf("must not pass --all when up-to-date service is inactive, got:\n%s", joined)
+		}
+
+		// Service A updates (active), Service B is up-to-date (active) -> full --all prune.
+		rActiveB := &mockUpdaterRunner{
+			localID: "prev-id",
+			localDigests: map[string]string{
+				"docker.io/example/svc-a:latest": "sha256:old-a",
+				"docker.io/example/svc-b:latest": digestB,
+			},
+			serviceActiveMap: map[string]bool{
+				"multi-a.service": true,
+				"multi-b.service": true,
+			},
+		}
+		uActive := New(rActiveB, multiSel, &bytes.Buffer{})
+		res2, err := uActive.UpdateStack(context.Background(), multiStack, rootUser, Options{StateDir: t.TempDir()})
+		if err != nil || len(res2) != 2 || res2[0].Action != "updated" || res2[1].Action != "up-to-date" {
+			t.Fatalf("unexpected all-active multi-service result: res=%+v err=%v", res2, err)
+		}
+		if !strings.Contains(strings.Join(rActiveB.calls, "\n"), "podman image prune --all --force") {
+			t.Fatalf("expected --all prune when every tracked service is active, got:\n%s", strings.Join(rActiveB.calls, "\n"))
 		}
 	})
 
@@ -1196,5 +1297,47 @@ func TestUpdaterCachesSharedImageSelectionAcrossStacks(t *testing.T) {
 	}
 	if sel.calls != 1 {
 		t.Fatalf("expected 1 registry lookup across 3 stacks, got %d", sel.calls)
+	}
+}
+
+type mapSelector struct {
+	cands map[string]oci.Candidate
+}
+
+func (m *mapSelector) SelectEligible(_ context.Context, repo, _ string, _ time.Duration, _ time.Time) (oci.Candidate, error) {
+	cand, ok := m.cands[repo]
+	if !ok {
+		return oci.Candidate{}, errors.New("not found")
+	}
+	return cand, nil
+}
+
+func TestUpdaterNilNowDefaultsToTimeNow(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("9", 64)
+	st := &config.Stack{
+		Name: "vw",
+		Update: config.UpdateSpec{
+			Mode:       "delayed",
+			MinAgeDays: 7,
+			Images: []config.UpdateImageSpec{{
+				Repo:       "docker.io/vaultwarden/server",
+				LocalImage: "docker.io/vaultwarden/server:latest",
+				TagPattern: `^[0-9]+\.[0-9]+\.[0-9]+$`,
+				Service:    "vw-vw.service",
+			}},
+		},
+	}
+	rootUser := execx.TargetUser{Name: "root", UID: 0, GID: 0, Home: "/root"}
+	sel := &stubSelector{cand: oci.Candidate{
+		Repo:   "docker.io/vaultwarden/server",
+		Tag:    "1.34.0",
+		Digest: digest,
+	}}
+	r := &mockUpdaterRunner{localID: "prev-id", localDigest: "sha256:old", serviceActive: true}
+	// Construct Updater directly with Now == nil.
+	u := &Updater{Runner: r, Selector: sel}
+	res, err := u.UpdateStack(context.Background(), st, rootUser, Options{StateDir: t.TempDir(), DryRun: true})
+	if err != nil || len(res) != 1 || res[0].Action != "would-update" {
+		t.Fatalf("UpdateStack with nil Now failed: res=%+v err=%v", res, err)
 	}
 }

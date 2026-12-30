@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -516,7 +517,7 @@ func ParseFileMode(modeStr string, fallback fs.FileMode) (fs.FileMode, error) {
 }
 
 func validateUnitName(unit string) error {
-	if unit == "" || strings.HasPrefix(unit, "-") || strings.Contains(unit, "/") || strings.Contains(unit, "..") || strings.ContainsAny(unit, " \t\r\n") {
+	if unit == "" || strings.HasPrefix(unit, "-") || strings.Contains(unit, "/") || strings.Contains(unit, "..") || hasControlChars(unit) || strings.ContainsFunc(unit, unicode.IsSpace) {
 		return fmt.Errorf("invalid systemd unit name: %q", unit)
 	}
 	return nil
@@ -626,6 +627,9 @@ func (s *Stack) Validate() error {
 
 	for _, u := range s.Units {
 		if err := validateRelativePath(u); err != nil {
+			return fmt.Errorf("unit %q: %w", u, err)
+		}
+		if err := validateUnitName(u); err != nil {
 			return fmt.Errorf("unit %q: %w", u, err)
 		}
 		if _, err := os.Stat(filepath.Join(s.Dir, u)); err != nil {
@@ -969,9 +973,13 @@ func parseContainerNetworks(content string) containerNetworkSpec {
 }
 
 func recordStaticIP(seenIPs map[string]string, netName, ip, unit string) error {
-	key := netName + "|" + ip
+	canonicalIP := ip
+	if addr, err := netip.ParseAddr(ip); err == nil {
+		canonicalIP = addr.String()
+	}
+	key := netName + "|" + canonicalIP
 	if prev, dup := seenIPs[key]; dup {
-		return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", ip, netName, prev, unit)
+		return fmt.Errorf("duplicate static IP %s on network %s in %s and %s", canonicalIP, netName, prev, unit)
 	}
 	seenIPs[key] = unit
 	return nil

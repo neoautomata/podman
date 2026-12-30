@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -148,46 +149,51 @@ func TestDetectAndSyncGitAndJJ(t *testing.T) {
 	}
 	sawNew := false
 	for _, c := range rJJ.calls {
-		if c == "jj new -- main" {
+		if c == "jj new -- jj222" {
 			sawNew = true
 		}
 	}
 	if !sawNew {
-		t.Fatalf("expected jj new -- main, got calls: %v", rJJ.calls)
+		t.Fatalf("expected jj new -- jj222, got calls: %v", rJJ.calls)
 	}
 }
 
 func TestSyncJJSlashBranchQuotesRevset(t *testing.T) {
-	jjDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	rJJ := &mockVCSRunner{
-		jjBefore: "jj111",
-		jjParent: "jj111",
-		jjAfter:  "jj222",
-		diffOut:  "M stacks/vw/stack.toml\n",
-	}
-	res, err := Sync(context.Background(), rJJ, jjDir, "release/v1", false)
-	if err != nil || !res.AnyChanged || res.GoChanged {
-		t.Fatalf("unexpected jj sync result for slash branch: %+v err=%v", res, err)
-	}
-	wantLog := `jj log -r bookmarks(exact:"release/v1") --no-graph -T commit_id ++ "\n"`
-	logCount := 0
-	sawNew := false
-	for _, c := range rJJ.calls {
-		if c == wantLog {
-			logCount++
-		}
-		if c == "jj new -- release/v1" {
-			sawNew = true
-		}
-	}
-	if logCount != 2 {
-		t.Fatalf("expected 2 quoted jj log calls (%s), got %d in calls: %v", wantLog, logCount, rJJ.calls)
-	}
-	if !sawNew {
-		t.Fatalf("expected jj new -- release/v1, got calls: %v", rJJ.calls)
+	branches := []string{"release/v1", "main-", "release@1"}
+	for _, branch := range branches {
+		t.Run(branch, func(t *testing.T) {
+			jjDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(jjDir, ".jj"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rJJ := &mockVCSRunner{
+				jjBefore: "jj111",
+				jjParent: "jj111",
+				jjAfter:  "jj222",
+				diffOut:  "M stacks/vw/stack.toml\n",
+			}
+			res, err := Sync(context.Background(), rJJ, jjDir, branch, false)
+			if err != nil || !res.AnyChanged || res.GoChanged {
+				t.Fatalf("unexpected jj sync result for branch %q: %+v err=%v", branch, res, err)
+			}
+			wantLog := fmt.Sprintf(`jj log -r bookmarks(exact:%q) --no-graph -T commit_id ++ "\n"`, branch)
+			logCount := 0
+			sawNew := false
+			for _, c := range rJJ.calls {
+				if c == wantLog {
+					logCount++
+				}
+				if c == "jj new -- jj222" {
+					sawNew = true
+				}
+			}
+			if logCount != 2 {
+				t.Fatalf("expected 2 quoted jj log calls (%s), got %d in calls: %v", wantLog, logCount, rJJ.calls)
+			}
+			if !sawNew {
+				t.Fatalf("expected jj new -- jj222, got calls: %v", rJJ.calls)
+			}
+		})
 	}
 }
 
@@ -729,4 +735,79 @@ func (m *subtreeMockRunner) Run(_ context.Context, opts execx.RunOptions, name s
 		return execx.Result{}, m.err
 	}
 	return execx.Result{Stdout: m.stdout}, nil
+}
+
+func TestDetectAndSyncRealGitRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		// Skip this real-git integration test when the host omits the git binary.
+		t.Skip("git binary not available")
+	}
+
+	ctx := context.Background()
+	runner := execx.NewOSRunner()
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		fullArgs := append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)
+		res, err := runner.Run(ctx, execx.RunOptions{Dir: dir}, "git", fullArgs...)
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\nstdout: %s\nstderr: %s", args, dir, err, res.Stdout, res.Stderr)
+		}
+	}
+
+	base := t.TempDir()
+	bareDir := filepath.Join(base, "origin.git")
+	producerDir := filepath.Join(base, "producer")
+	consumerDir := filepath.Join(base, "consumer")
+
+	runGit(base, "init", "--bare", "--initial-branch=main", bareDir)
+	runGit(base, "clone", bareDir, producerDir)
+	runGit(producerDir, "checkout", "-B", "main")
+
+	if err := os.WriteFile(filepath.Join(producerDir, "README.md"), []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(producerDir, "add", "README.md")
+	runGit(producerDir, "commit", "-m", "initial commit")
+	runGit(producerDir, "push", "-u", "origin", "main")
+
+	runGit(base, "clone", "--branch", "main", bareDir, consumerDir)
+	if got := Detect(consumerDir); got != KindGit {
+		t.Fatalf("Detect(%s) = %q, want %q", consumerDir, got, KindGit)
+	}
+
+	// Up-to-date sync reports no changes.
+	noopRes, err := Sync(ctx, runner, consumerDir, "main", false)
+	if err != nil {
+		t.Fatalf("Sync no-op failed: %v", err)
+	}
+	if noopRes.VCS != KindGit || noopRes.AnyChanged || noopRes.GoChanged || noopRes.BeforeRev != noopRes.AfterRev {
+		t.Fatalf("unexpected no-op sync result: %+v", noopRes)
+	}
+
+	// Push a Go source change from producer and verify Sync detects it.
+	if err := os.MkdirAll(filepath.Join(producerDir, "internal", "cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(producerDir, "internal", "cli", "cli.go"), []byte("package cli\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(producerDir, "add", "internal/cli/cli.go")
+	runGit(producerDir, "commit", "-m", "add go file")
+	runGit(producerDir, "push", "origin", "main")
+
+	updatedRes, err := Sync(ctx, runner, consumerDir, "main", false)
+	if err != nil {
+		t.Fatalf("Sync update failed: %v", err)
+	}
+	if updatedRes.VCS != KindGit || !updatedRes.AnyChanged || !updatedRes.GoChanged || updatedRes.BeforeRev == updatedRes.AfterRev {
+		t.Fatalf("unexpected updated sync result: %+v", updatedRes)
+	}
+
+	// Dirty working tree fails when allowDirty is false.
+	if err := os.WriteFile(filepath.Join(consumerDir, "README.md"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(ctx, runner, consumerDir, "main", false); err == nil || !strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("expected dirty working tree error, got %v", err)
+	}
 }

@@ -3,12 +3,21 @@ package gomod
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func writeTestResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if _, err := io.WriteString(w, body); err != nil {
+		t.Errorf("write test response: %v", err)
+	}
+}
 
 func TestEscapeModulePath(t *testing.T) {
 	tests := []struct {
@@ -126,5 +135,152 @@ func TestNewClient(t *testing.T) {
 	}
 	if err := c.HTTPClient.CheckRedirect(sameSchemeReq, five); err == nil {
 		t.Fatal("expected NewClient CheckRedirect to reject 5+ redirects")
+	}
+}
+
+func TestClientSelectEligibleErrorPaths(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		wantErr string
+	}{
+		{
+			name: "list_non_200",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				writeTestResponse(t, w, "upstream failure")
+			},
+			wantErr: "proxy HTTP 502",
+		},
+		{
+			name: "list_oversized_body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				// Exceed maxListBodyBytes with a single oversized payload.
+				writeTestResponse(t, w, strings.Repeat("a", maxListBodyBytes+1))
+			},
+			wantErr: "exceeds",
+		},
+		{
+			name: "info_non_200",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/@v/list") {
+					writeTestResponse(t, w, "v1.0.0\n")
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			},
+			wantErr: "proxy HTTP 404",
+		},
+		{
+			name: "info_oversized_body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/@v/list") {
+					writeTestResponse(t, w, "v1.0.0\n")
+					return
+				}
+				writeTestResponse(t, w, strings.Repeat("b", maxInfoBodyBytes+1))
+			},
+			wantErr: "exceeds",
+		},
+		{
+			name: "info_malformed_json",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/@v/list") {
+					writeTestResponse(t, w, "v1.0.0\n")
+					return
+				}
+				writeTestResponse(t, w, "{not-valid-json")
+			},
+			wantErr: "decode info",
+		},
+		{
+			name: "info_missing_time",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/@v/list") {
+					writeTestResponse(t, w, "v1.0.0\n")
+					return
+				}
+				writeTestResponse(t, w, `{"Version":"v1.0.0","Time":""}`)
+			},
+			wantErr: "missing timestamp",
+		},
+		{
+			name: "info_invalid_time",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/@v/list") {
+					writeTestResponse(t, w, "v1.0.0\n")
+					return
+				}
+				writeTestResponse(t, w, `{"Version":"v1.0.0","Time":"not-a-timestamp"}`)
+			},
+			wantErr: "parse timestamp",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+
+			client := &Client{
+				HTTPClient: srv.Client(),
+				BaseURL:    srv.URL,
+			}
+			_, err := client.SelectEligible(context.Background(), "github.com/example/mod", 7*24*time.Hour, now)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("SelectEligible error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestClientSelectEligibleMaxVersionsToInspectCap(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	tooNew := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	eligible := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)
+
+	var mu sync.Mutex
+	var requested []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/github.com/example/mod/@v/list" {
+			writeTestResponse(t, w, "v1.0.1\nv1.0.2\nv1.0.3\nv1.0.4\nv1.0.5\n")
+			return
+		}
+		mu.Lock()
+		requested = append(requested, r.URL.Path)
+		mu.Unlock()
+
+		ts := eligible
+		if strings.HasSuffix(r.URL.Path, "v1.0.5.info") || strings.HasSuffix(r.URL.Path, "v1.0.4.info") {
+			ts = tooNew
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(versionInfo{Version: "ignored", Time: ts}); err != nil {
+			t.Errorf("encode test info response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	client := &Client{
+		HTTPClient:           srv.Client(),
+		BaseURL:              srv.URL,
+		MaxVersionsToInspect: 2,
+	}
+
+	_, err := client.SelectEligible(context.Background(), "github.com/example/mod", 7*24*time.Hour, now)
+	if err == nil || !strings.Contains(err.Error(), "met minimum age") {
+		t.Fatalf("expected minimum age error when cap stops before eligible version, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requested) != 2 {
+		t.Fatalf("expected 2 info requests due to MaxVersionsToInspect=2, got %v", requested)
+	}
+	if requested[0] != "/github.com/example/mod/@v/v1.0.5.info" || requested[1] != "/github.com/example/mod/@v/v1.0.4.info" {
+		t.Fatalf("unexpected inspection order: %v", requested)
 	}
 }

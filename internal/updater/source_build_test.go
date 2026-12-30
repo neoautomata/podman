@@ -669,6 +669,61 @@ func TestStageBuildSecretsCleanupLogsWarningAndDetachesCancel(t *testing.T) {
 	}
 }
 
+func TestStageBuildSecretsWarnsOnPermissiveHostFile(t *testing.T) {
+	tmp := t.TempDir()
+	permissivePath := filepath.Join(tmp, "wide.keystore")
+	if err := os.WriteFile(permissivePath, []byte("secret-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(permissivePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	strictPath := filepath.Join(tmp, "strict.keystore")
+	if err := os.WriteFile(strictPath, []byte("secret-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	user := execx.TargetUser{Name: "pm", UID: 1003, GID: 1003, Home: tmp}
+	stateDir := filepath.Join(tmp, "state")
+	build := config.UpdateBuildSpec{
+		BuildSecretFiles: []config.UpdateBuildSecretFileSpec{
+			{ID: "android_keystore", HostVar: "android_keystore_path"},
+		},
+	}
+
+	var warnOut bytes.Buffer
+	updWarn := &Updater{
+		Runner: &secretStageMockRunner{files: make(map[string][]byte)},
+		Out:    &warnOut,
+	}
+	_, cleanupWarn, err := updWarn.stageBuildSecrets(context.Background(), user, stateDir, build, map[string]string{
+		"android_keystore_path": permissivePath,
+	})
+	if err != nil {
+		t.Fatalf("stageBuildSecrets permissive failed: %v", err)
+	}
+	cleanupWarn()
+	if !strings.Contains(warnOut.String(), "[WARN]") || !strings.Contains(warnOut.String(), "0644") {
+		t.Fatalf("expected [WARN] with mode 0644, got %q", warnOut.String())
+	}
+
+	var strictOut bytes.Buffer
+	updStrict := &Updater{
+		Runner: &secretStageMockRunner{files: make(map[string][]byte)},
+		Out:    &strictOut,
+	}
+	_, cleanupStrict, err := updStrict.stageBuildSecrets(context.Background(), user, stateDir, build, map[string]string{
+		"android_keystore_path": strictPath,
+	})
+	if err != nil {
+		t.Fatalf("stageBuildSecrets strict failed: %v", err)
+	}
+	cleanupStrict()
+	if strings.Contains(strictOut.String(), "[WARN]") {
+		t.Fatalf("unexpected [WARN] for 0600 file: %q", strictOut.String())
+	}
+}
+
 func TestUpdateStackSourceBuildSubtreeVersions(t *testing.T) {
 	srcRepo := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(srcRepo, ".git"), 0o755); err != nil {

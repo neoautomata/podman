@@ -81,11 +81,17 @@ func (s *Store) Load(stackName string) (*StackState, error) {
 	if !exists {
 		return nil, nil
 	}
-	var st StackState
+	var st *StackState
 	if err := json.Unmarshal(data, &st); err != nil {
 		return nil, fmt.Errorf("parse state for %s: %w", stackName, err)
 	}
-	return &st, nil
+	if st == nil {
+		return nil, fmt.Errorf("state for %s must be a JSON object", stackName)
+	}
+	if st.Stack != stackName {
+		return nil, fmt.Errorf("state for %s has mismatched stack name %q", stackName, st.Stack)
+	}
+	return st, nil
 }
 
 // Save writes a stack's state manifest atomically with 0600 permissions.
@@ -115,6 +121,9 @@ func (s *Store) Delete(stackName string) error {
 	path, err := s.stackPath(stackName)
 	if err != nil {
 		return err
+	}
+	if err := fsutil.ValidateNoSymlinkAncestors(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("validate state directory for %s: %w", stackName, err)
 	}
 	err = os.Remove(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

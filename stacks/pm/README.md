@@ -85,8 +85,11 @@ Pull and rebuild immediately when new commits exist in `phone_mon`:
 sudo podctl update run pm
 ```
 
-`podctl` pulls the `main` branch and streams `phone_mon` and `pm-server.containerfile` to `podman build` with `BUILD_VERSION`, `SOURCE_COMMIT`, and build secrets.
-The build packages the server, desktop binaries, desktop install bundles, and signed Android APK into `/opt/phonemon/updates`.
+`podctl` pulls the `main` branch and streams `phone_mon` and `pm-server.containerfile` to `podman build`.
+It passes subtree version build args (`SERVER_VERSION`, `LINUX_VERSION`, `WINDOWS_VERSION`, `ANDROID_VERSION`).
+It also mounts `android_keystore`, `android_keystore_pass`, `android_key_alias`, and `android_key_pass` as build secrets.
+The build installs `phonemon-server` to `/usr/local/bin/phonemon-server`.
+It packages desktop binaries, desktop install bundles, and the signed Android APK into `/opt/phonemon/updates`.
 `podctl` then restarts `pm-pm.service`.
 If restart fails, `podctl` restores the previous image tag.
 

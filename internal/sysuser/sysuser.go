@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	subIDBlockSize = 65536
-	subIDMinStart  = 100000
+	subIDBlockSize    = 65536
+	subIDMinStart     = 100000
+	maxSubIDFileBytes = 1 << 20
 )
 
 // Provisioner creates and hardens rootless service accounts.
@@ -248,10 +249,10 @@ func (p *Provisioner) ensureSubIDFile(ctx context.Context, filePath, flag string
 	if present {
 		return nil
 	}
-	end := int64(nextStart) + subIDBlockSize - 1
-	if nextStart < 0 || end > math.MaxUint32 {
-		return fmt.Errorf("subid range %d-%d exceeds uint32 maximum for %s", nextStart, end, user.Name)
+	if nextStart < 0 || nextStart > math.MaxUint32-(subIDBlockSize-1) {
+		return fmt.Errorf("subid start %d exceeds uint32 maximum for %s", nextStart, user.Name)
 	}
+	end := nextStart + subIDBlockSize - 1
 	rangeArg := fmt.Sprintf("%d-%d", nextStart, end)
 	if _, err := p.Runner.Run(ctx, execx.RunOptions{}, "usermod", flag, rangeArg, "--", user.Name); err != nil {
 		return fmt.Errorf("allocate %s %s for %s: %w", flag, rangeArg, user.Name, err)
@@ -261,8 +262,8 @@ func (p *Provisioner) ensureSubIDFile(ctx context.Context, filePath, flag string
 
 // InspectSubIDFile reports whether username or uid already has a range and computes
 // the next non-overlapping starting ID.
-func InspectSubIDFile(filePath, username string, uid int) (bool, int, error) {
-	data, err := os.ReadFile(filePath)
+func InspectSubIDFile(filePath, username string, uid int) (bool, int64, error) {
+	data, err := fsutil.ReadRegularFileLimited(filePath, maxSubIDFileBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, subIDMinStart, nil
@@ -270,7 +271,7 @@ func InspectSubIDFile(filePath, username string, uid int) (bool, int, error) {
 		return false, 0, fmt.Errorf("read %s: %w", filePath, err)
 	}
 	uidStr := strconv.Itoa(uid)
-	maxEnd := subIDMinStart
+	var maxEnd int64 = subIDMinStart
 	found := false
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -281,15 +282,15 @@ func InspectSubIDFile(filePath, username string, uid int) (bool, int, error) {
 		if len(parts) < 3 {
 			continue
 		}
-		start, err1 := strconv.Atoi(parts[1])
-		count, err2 := strconv.Atoi(parts[2])
+		start, err1 := strconv.ParseInt(parts[1], 10, 64)
+		count, err2 := strconv.ParseInt(parts[2], 10, 64)
 		if (errors.Is(err1, strconv.ErrRange) && !strings.HasPrefix(parts[1], "-")) ||
 			(errors.Is(err2, strconv.ErrRange) && !strings.HasPrefix(parts[2], "-")) {
-			return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
+			return false, 0, fmt.Errorf("subid range overflows int64 in %s", filePath)
 		}
 		if err1 == nil && err2 == nil && start >= 0 && count > 0 {
-			if start > math.MaxInt-count {
-				return false, 0, fmt.Errorf("subid range overflows integer in %s", filePath)
+			if start > math.MaxInt64-count {
+				return false, 0, fmt.Errorf("subid range overflows int64 in %s", filePath)
 			}
 			if (parts[0] == username || parts[0] == uidStr) && count >= subIDBlockSize {
 				found = true

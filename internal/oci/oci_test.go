@@ -2,8 +2,10 @@ package oci
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -445,21 +447,52 @@ func TestReadBodyLimitedAndContextCancel(t *testing.T) {
 		t.Fatalf("unexpected readBodyLimited result: %q err=%v", string(got), err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2/org/app/tags/list" {
 			writeResponse(t, w, `{"tags":["v1.0.0","v1.1.0"]}`)
+			cancel()
 			return
 		}
+		t.Errorf("unexpected request after context cancel: %s", r.URL.Path)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
 	host := strings.TrimPrefix(srv.URL, "http://")
 	c := &Client{HTTPClient: srv.Client(), Scheme: "http"}
-	if _, err := c.SelectEligible(ctx, host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, time.Hour, time.Now()); err == nil {
-		t.Fatal("expected error for cancelled context")
+	if _, err := c.SelectEligible(ctx, host+"/org/app", `^v[0-9]+\.[0-9]+\.[0-9]+$`, time.Hour, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
+	}
+}
+
+func TestClientWaitRealTimerAndCancel(t *testing.T) {
+	c := &Client{}
+
+	if err := c.wait(context.Background(), 0); err != nil {
+		t.Fatalf("wait(0) returned error: %v", err)
+	}
+
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := c.wait(cancelledCtx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait(0) with cancelled context = %v, want context.Canceled", err)
+	}
+
+	if err := c.wait(context.Background(), 5*time.Millisecond); err != nil {
+		t.Fatalf("wait(5ms) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.wait(ctx, 10*time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait(10s) with 20ms timeout = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("wait did not cancel promptly: elapsed %v", elapsed)
 	}
 }
 
@@ -729,6 +762,7 @@ func TestParseRetryAfterAndComputeRetryDelay(t *testing.T) {
 		{name: "seconds", header: "5", wantDelay: 5 * time.Second, wantParsed: true},
 		{name: "zero_seconds", header: "0", wantDelay: 0, wantParsed: true},
 		{name: "negative_seconds", header: "-3", wantDelay: 0, wantParsed: false},
+		{name: "oversized_seconds", header: "999999999999", wantDelay: time.Duration(math.MaxInt64), wantParsed: true},
 		{name: "http_date_future", header: "Tue, 29 Dec 2026 12:00:12 GMT", wantDelay: 12 * time.Second, wantParsed: true},
 		{name: "http_date_past", header: "Tue, 29 Dec 2026 11:59:50 GMT", wantDelay: 0, wantParsed: true},
 		{name: "invalid", header: "not-a-delay", wantDelay: 0, wantParsed: false},
@@ -750,6 +784,9 @@ func TestParseRetryAfterAndComputeRetryDelay(t *testing.T) {
 	}
 	if d := computeRetryDelay(0, "120", now, base, maxDelay); d != maxDelay {
 		t.Fatalf("expected Retry-After capped at %v, got %v", maxDelay, d)
+	}
+	if d := computeRetryDelay(0, "999999999999", now, base, maxDelay); d != maxDelay {
+		t.Fatalf("expected oversized Retry-After capped at %v, got %v", maxDelay, d)
 	}
 	if d := computeRetryDelay(0, "0", now, base, maxDelay); d != base {
 		t.Fatalf("expected zero Retry-After to use base %v, got %v", base, d)

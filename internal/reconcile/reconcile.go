@@ -4,6 +4,7 @@ package reconcile
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -610,6 +611,8 @@ func (e *Engine) ensureHostVars(
 				dirty = true
 				val = prompted
 			}
+		} else if err := validateHostVarValue(st.Name, hvSpec, val, opts.VarsPath); err != nil {
+			return nil, err
 		}
 		stackHostVars[hvSpec.Name] = val
 	}
@@ -619,6 +622,26 @@ func (e *Engine) ensureHostVars(
 		}
 	}
 	return stackHostVars, nil
+}
+
+func validateHostVarValue(stackName string, hvSpec config.HostVarSpec, val, varsPath string) error {
+	source := varsPath
+	if source == "" {
+		source = config.DefaultVarsPath
+	}
+	if val == "" {
+		return fmt.Errorf("host variable %s for stack %s in %s is empty", hvSpec.Name, stackName, source)
+	}
+	if hvSpec.Pattern != "" {
+		re, err := regexp.Compile(hvSpec.Pattern)
+		if err != nil {
+			return fmt.Errorf("invalid validation pattern for %s: %w", hvSpec.Name, err)
+		}
+		if !re.MatchString(val) {
+			return fmt.Errorf("host variable %s for stack %s in %s does not match pattern %q", hvSpec.Name, stackName, source, hvSpec.Pattern)
+		}
+	}
+	return nil
 }
 
 func (e *Engine) ensureDropSlotDirs(ctx context.Context, st *config.Stack, user execx.TargetUser) error {
@@ -1314,6 +1337,7 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 		return receiverKeys[i].slot < receiverKeys[j].slot
 	})
 
+	var reloadErrs []error
 	for _, key := range receiverKeys {
 		targetStack, ok := allStacks[key.stack]
 		if !ok {
@@ -1334,8 +1358,15 @@ func (e *Engine) Remove(ctx context.Context, allStacks map[string]*config.Stack,
 			return err
 		}
 		if _, err := e.Runner.RunAsUser(ctx, targetUser, execx.RunOptions{}, slot.ReloadCmd[0], slot.ReloadCmd[1:]...); err != nil {
-			return fmt.Errorf("reload %s after removing %s drops: %w", key.stack, stackName, err)
+			reloadErrs = append(reloadErrs, fmt.Errorf("reload %s after removing %s drops: %w", key.stack, stackName, err))
 		}
+	}
+	if len(reloadErrs) > 0 {
+		reloadErr := errors.Join(reloadErrs...)
+		if delErr := e.StateStore.Delete(stackName); delErr != nil {
+			return fmt.Errorf("removed stack %s files, but state delete and receiver reload failed: %w", stackName, errors.Join(reloadErr, delErr))
+		}
+		return fmt.Errorf("removed stack %s state, but drop receiver reload failed: %w", stackName, reloadErr)
 	}
 
 	if purgeUser && !prevState.Rootful && user.UID != 0 {
@@ -1438,17 +1469,12 @@ func (e *Engine) promptValidated(ctx context.Context, name, label string, sensit
 }
 
 func (e *Engine) applyFile(ctx context.Context, user execx.TargetUser, dst string, content []byte, perm fs.FileMode, dryRun bool) (string, error) {
-	existing, _, exists, err := fsutil.ReadFileNoFollowLimited(dst, maxManagedFileBytes)
+	existing, existingMode, exists, err := fsutil.ReadFileNoFollowLimited(dst, maxManagedFileBytes)
 	if err != nil {
 		return "", fmt.Errorf("read existing file %s: %w", dst, err)
 	}
 	if exists {
-		if bytes.Equal(existing, content) {
-			if !dryRun {
-				if _, wErr := fsutil.WriteFileAsUser(ctx, e.Runner, user, dst, content, perm); wErr != nil {
-					return "", wErr
-				}
-			}
+		if bytes.Equal(existing, content) && existingMode == perm.Perm() {
 			return "unchanged", nil
 		}
 		if !dryRun {

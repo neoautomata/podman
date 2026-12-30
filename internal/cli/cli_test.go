@@ -1178,34 +1178,6 @@ func TestCLIImagePrune(t *testing.T) {
 	})
 }
 
-func TestNewDefaultApp(t *testing.T) {
-	app := NewDefaultApp()
-	if app == nil {
-		t.Fatal("NewDefaultApp returned nil")
-	}
-	if app.Runner == nil {
-		t.Fatal("expected non-nil Runner")
-	}
-	if app.Selector == nil {
-		t.Fatal("expected non-nil Selector")
-	}
-	if app.ModuleSelector == nil {
-		t.Fatal("expected non-nil ModuleSelector")
-	}
-	if app.Prompter == nil {
-		t.Fatal("expected non-nil Prompter")
-	}
-	if app.Stdin == nil {
-		t.Fatal("expected non-nil Stdin")
-	}
-	if app.Stdout == nil {
-		t.Fatal("expected non-nil Stdout")
-	}
-	if app.Stderr == nil {
-		t.Fatal("expected non-nil Stderr")
-	}
-}
-
 func TestSecretSetNilPrompterFailsClosed(t *testing.T) {
 	repo := makeTestRepo(t)
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
@@ -1474,5 +1446,20 @@ mode = "none"
 		if !strings.Contains(psOut.String(), want) {
 			t.Fatalf("expected %q in ps output:\n%s", want, psOut.String())
 		}
+	}
+}
+
+func TestNewDefaultAppRunsVersion(t *testing.T) {
+	app := NewDefaultApp()
+	var stdout, stderr bytes.Buffer
+	app.Stdout = &stdout
+	app.Stderr = &stderr
+
+	code := app.Run(context.Background(), []string{"version"})
+	if code != 0 {
+		t.Fatalf("version command failed with code %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) == "" {
+		t.Fatal("expected non-empty version output")
 	}
 }

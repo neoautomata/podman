@@ -326,7 +326,7 @@ To bootstrap a stack that uses `source_repo_var` on a new host:
 When you run `podctl update run` (or `podctl update check`) without stack arguments, `podctl` updates only installed stacks whose persisted `update_mode` in `/var/lib/podctl/state/<stack>.json` is `delayed`.
 Pass explicit stack names to check or update specific stacks regardless of persisted `update_mode`.
 
-- **`delayed` (default)**: Installs one host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` when any stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` in Go. It selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure. After all updates in a stack succeed with active services, `podctl` runs `podman image prune --all --force` for that stack user.
+- **`delayed` (default)**: Installs one host-wide `podctl-update.timer` and `podctl-update.service` in `/etc/systemd/system/` when any stack uses delayed updates. Each run queries OCI Registry v2 and `proxy.golang.org` in Go. It selects the newest SemVer releases aged at least `min_age_days`. For `[[update.images]]`, it pulls by immutable `@sha256:...` digest with a per-pull timeout (default `5m`) and retags locally. For `[[update.builds]]`, it runs `podman build` with pinned `--build-arg` values and a per-build timeout (default `15m`). Both paths restart active services and revert the local image tag on restart failure. When every tracked service is active, `podctl` runs `podman image prune --all --force` for that stack user. When any tracked service is inactive, it runs `podman image prune --force` to prune only dangling images.
 - **`podman`**: Injects `AutoUpdate=registry` into installed `.container` units and enables the per-user `podman-auto-update.timer`. Removes `podctl-update.timer` when no installed stack uses `delayed`.
 - **`none`**: Skips update timers for the stack. Removes `podctl-update.timer` when no installed stack uses `delayed`.
 
@@ -335,8 +335,8 @@ If a newer major tag meets `min_age_days`, `podctl` prints a `[WARN]` message wi
 It also shows the tag in the `NEWER_MAJOR` column and sets `newer_major_tag` in `--json` output.
 
 > [!WARNING]
-> Post-update pruning runs `podman image prune --all --force` for the stack user.
-> This assumes all stack containers stay running and no rootful containers share UID `0`, because `--all` removes tagged images of stopped services.
+> When every tracked service is active, post-update pruning runs `podman image prune --all --force`.
+> That removes tagged images of stopped unmanaged or rootful containers that share the user UID.
 
 Override the mode for a single run with `podctl apply --update-mode <delayed|podman|none>`.
 

@@ -167,3 +167,64 @@ func TestStorePendingDropReloadsPersistence(t *testing.T) {
 		t.Fatalf("unexpected PendingDropReloads: %+v", loaded.PendingDropReloads)
 	}
 }
+
+func TestStoreLoadRejectsInvalidManifestJSON(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		wantErr string
+	}{
+		{
+			name:    "top-level null",
+			payload: "null\n",
+			wantErr: "JSON object",
+		},
+		{
+			name:    "empty object missing stack",
+			payload: "{}\n",
+			wantErr: "mismatched stack name",
+		},
+		{
+			name:    "mismatched stack name",
+			payload: `{"stack":"other","user":"other"}`,
+			wantErr: "mismatched stack name",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewStore(dir)
+			if err := os.WriteFile(filepath.Join(dir, "vw.json"), []byte(tc.payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Load("vw"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load(vw) with %q error = %v, want substring %q", tc.payload, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestStoreDeleteRejectsSymlinkAncestors(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(realDir, "vw.json")
+	if err := os.WriteFile(target, []byte(`{"stack":"vw"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(linkDir)
+	if err := store.Delete("vw"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink ancestor error, got %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("expected target file preserved after rejected delete, stat err=%v", err)
+	}
+}
